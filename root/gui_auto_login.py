@@ -20,6 +20,7 @@ import os
 import queue
 import re
 import shutil
+import socket
 import sys
 import tempfile
 import threading
@@ -448,6 +449,44 @@ def safe_activate_tab(page, tab_or_idx=0):
 
 # LỚP WORKER THREAD CHẠY TỪNG TÀI KHOẢN TRONG POOL
 # ============================================================================
+def _pick_free_local_port(preferred: int = 0) -> int:
+    """Chọn cổng loopback còn trống cho Chrome (tránh dùng co.auto_port() của DrissionPage vì
+    DrissionPage ghi đè user_data_path sang %TEMP%\\DrissionPage\\autoPortData\\<port> rồi quên xóa)."""
+    if preferred and 1024 <= int(preferred) <= 65535:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", int(preferred)))
+                return int(preferred)
+        except OSError:
+            pass
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _cleanup_stale_drission_temp(max_age_sec: int = 1800) -> int:
+    """Dọn các thư mục rác %TEMP%\\DrissionPage\\autoPortData\\* cũ bị rò từ phiên trước (bỏ qua thư mục đang khóa)."""
+    removed = 0
+    auto_dir = os.path.join(tempfile.gettempdir(), "DrissionPage", "autoPortData")
+    if not os.path.isdir(auto_dir):
+        return 0
+    cutoff = time.time() - max(60, int(max_age_sec))
+    try:
+        for entry in os.scandir(auto_dir):
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+            try:
+                if entry.stat(follow_symlinks=False).st_mtime < cutoff:
+                    shutil.rmtree(entry.path, ignore_errors=True)
+                    if not os.path.exists(entry.path):
+                        removed += 1
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return removed
+
+
 class LoginWorker(threading.Thread):
     def __init__(
         self,
@@ -476,10 +515,11 @@ class LoginWorker(threading.Thread):
         self.daemon = True
 
     def _build_options(self, prof: dict | None = None) -> "ChromiumOptions":
+        self.port = _pick_free_local_port(self.port)
         co = ChromiumOptions()
         co.set_browser_path(self.chrome_path)
+        co.set_local_port(self.port)
         co.set_user_data_path(self.profile_dir)
-        co.auto_port()
         co.remove_extensions()
         co.set_argument("--no-first-run")
         co.set_argument("--no-default-browser-check")
@@ -488,6 +528,9 @@ class LoginWorker(threading.Thread):
         co.set_argument("--disable-component-extensions-with-background-pages")
         co.set_argument("--disable-default-apps")
         co.set_argument("--disable-sync")
+        co.set_argument("--disk-cache-size=33554432")
+        co.set_argument("--media-cache-size=33554432")
+        co.set_argument("--disable-gpu-shader-disk-cache")
         co.set_argument("--disable-blink-features=AutomationControlled")
         if self.proxy_str:
             try:
@@ -555,19 +598,20 @@ class LoginWorker(threading.Thread):
             time.sleep(2)
         except Exception:
             try:
-                page.quit(timeout=2, force=True)
+                page.quit(timeout=2, force=True, del_data=True)
             except Exception:  # noqa: BLE001
                 pass
+            self._wipe_profile()
             raise
         return page, dongvan_tab
 
     def _close_browser(self, page):
-        """Tắt hẳn Chrome của luồng rồi xoá hồ sơ (xoá hết cookie)."""
+        """Tắt hẳn Chrome của luồng rồi xoá sạch hồ sơ tạm (không để phình %TEMP%)."""
         try:
-            page.quit(timeout=2, force=True)
+            page.quit(timeout=2, force=True, del_data=True)
         except Exception:  # noqa: BLE001
             pass
-        time.sleep(1)
+        time.sleep(0.6)
         self._wipe_profile()
 
     def run(self):
@@ -2355,6 +2399,7 @@ class MainWindow(QMainWindow):
 
 
 def main():
+    threading.Thread(target=_cleanup_stale_drission_temp, args=(1800,), daemon=True).start()
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     win = MainWindow()

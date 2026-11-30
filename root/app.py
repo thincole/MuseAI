@@ -2601,6 +2601,7 @@ def _open_manual_browser(aid: str) -> dict:
             f"--remote-debugging-port={port}",
             f"--remote-allow-origins=http://127.0.0.1:{port},http://localhost:{port}",
             "--no-first-run", "--no-default-browser-check",
+            "--disk-cache-size=67108864", "--media-cache-size=67108864", "--disable-gpu-shader-disk-cache",
             "--disable-blink-features=AutomationControlled",
             "--webrtc-ip-handling-policy=disable_non_proxied_udp", "--force-webrtc-ip-handling-policy",
             "--lang=en-US,en", f"--user-agent={_MANUAL_UA}",
@@ -3344,6 +3345,43 @@ def cleanup_temp_files(
 
         breakdown: dict[str, dict[str, int]] = {}
         total_files = total_dirs = total_freed = total_in_use = 0
+        # Dọn profile trình duyệt thủ công (data/manual_profiles/<aid>) của các TK đã bị xóa khỏi kho
+        manual_prof_root = os.path.join(CFG.data_dir, "manual_profiles")
+        if os.path.isdir(manual_prof_root) and time.monotonic() < deadline and not store.is_hub_client():
+            try:
+                live_aids = {str(a.get("id") or "") for a in store.list_accounts()}
+                open_aids = {aid for aid, (pr, _p) in list(_MANUAL_BROWSERS.items()) if pr.poll() is None}
+                mp_st = {"removed_files": 0, "removed_dirs": 0, "freed_bytes": 0, "skipped_recent": 0, "skipped_in_use": 0, "skipped_protected": 0, "budget_hit": 0}
+                for ent in os.scandir(manual_prof_root):
+                    if time.monotonic() >= deadline:
+                        mp_st["budget_hit"] = 1
+                        break
+                    if not ent.is_dir(follow_symlinks=False):
+                        continue
+                    if ent.name in live_aids or ent.name in open_aids:
+                        continue
+                    _clean_directory_safe(
+                        ent.path,
+                        cutoff_ts=app_cutoff,
+                        deadline=deadline,
+                        dry_run=dry_run,
+                        protect_profiles=True,
+                        stats=mp_st,
+                    )
+                    if not dry_run:
+                        try:
+                            if not any(os.scandir(ent.path)):
+                                os.rmdir(ent.path)
+                                mp_st["removed_dirs"] += 1
+                        except OSError:
+                            pass
+                breakdown["orphan_manual_profiles"] = mp_st
+                total_files += mp_st["removed_files"]
+                total_dirs += mp_st["removed_dirs"]
+                total_freed += mp_st["freed_bytes"]
+                total_in_use += mp_st["skipped_in_use"]
+            except Exception as exc:  # noqa: BLE001
+                log.debug("Quét orphan manual_profiles lỗi: %s", exc)
         for label, path, cutoff, prot_prof, skip_set in targets:
             if time.monotonic() >= deadline:
                 break

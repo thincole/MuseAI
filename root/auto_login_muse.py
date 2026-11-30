@@ -23,6 +23,7 @@ import os
 import queue
 import re
 import shutil
+import socket
 import sys
 import tempfile
 import threading
@@ -234,6 +235,32 @@ def _update_export_txt(file_path: str, email: str, cstr: str):
         f.write("\n".join(lines) + "\n")
 
 
+def _pick_free_local_port(preferred: int = 0) -> int:
+    if preferred and 1024 <= int(preferred) <= 65535:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", int(preferred)))
+                return int(preferred)
+        except OSError:
+            pass
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _wipe_dir_safe(path: str) -> None:
+    if not path or not os.path.exists(path):
+        return
+    for _ in range(5):
+        try:
+            shutil.rmtree(path, ignore_errors=True)
+            if not os.path.exists(path):
+                return
+        except Exception:
+            pass
+        time.sleep(0.4)
+
+
 class MuseAutoLogin:
     def __init__(self, headless: bool = False, chrome_path: str = ""):
         self.headless = headless
@@ -246,8 +273,10 @@ class MuseAutoLogin:
     def start_browser(self):
         """Khởi động trình duyệt độc lập với Profile riêng để tránh xung đột với trình duyệt đang mở."""
         log_info(f"Đang khởi động trình duyệt Chrome ({'Ẩn danh / Headless' if self.headless else 'Hiển thị giao diện'})...")
+        _wipe_dir_safe(self.profile_dir)
         co = ChromiumOptions()
         co.set_browser_path(self.chrome_path)
+        co.set_local_port(_pick_free_local_port(9315))
         co.set_user_data_path(self.profile_dir)
         co.remove_extensions()
         co.set_argument("--no-first-run")
@@ -256,6 +285,9 @@ class MuseAutoLogin:
         co.set_argument("--disable-component-extensions-with-background-pages")
         co.set_argument("--disable-default-apps")
         co.set_argument("--disable-sync")
+        co.set_argument("--disk-cache-size=33554432")
+        co.set_argument("--media-cache-size=33554432")
+        co.set_argument("--disable-gpu-shader-disk-cache")
         co.set_argument("--disable-blink-features=AutomationControlled")
         if self.headless:
             co.headless(True)
@@ -269,13 +301,14 @@ class MuseAutoLogin:
         log_success("Trình duyệt đã sẵn sàng với Muse.ai (OTP đọc trực tiếp qua API DongVanFB OAuth2)")
 
     def stop_browser(self):
-        """Đóng trình duyệt an toàn."""
+        """Đóng trình duyệt an toàn và dọn sạch hồ sơ tạm trong %TEMP%."""
         if self.page:
             try:
-                self.page.quit()
+                self.page.quit(timeout=2, force=True, del_data=True)
             except Exception:
                 pass
             self.page = None
+        _wipe_dir_safe(self.profile_dir)
 
     def clear_muse_session(self):
         """Xóa sạch Session, Cookies và Local Storage trên Muse.ai để chuẩn bị cho tài khoản mới."""
@@ -609,12 +642,13 @@ class MuseAutoLogin:
 
             def worker_loop(wid: int):
                 nonlocal success_count, failed_count
-                port = 9320 + wid * 5
+                port = _pick_free_local_port(9320 + wid * 5)
                 pdir = os.path.join(tempfile.gettempdir(), f"muse_cli_worker_{wid}")
+                _wipe_dir_safe(pdir)
                 co = ChromiumOptions()
                 co.set_browser_path(self.chrome_path)
-                co.set_user_data_path(pdir)
                 co.set_local_port(port)
+                co.set_user_data_path(pdir)
                 co.remove_extensions()
                 co.set_argument("--no-first-run")
                 co.set_argument("--no-default-browser-check")
@@ -622,6 +656,9 @@ class MuseAutoLogin:
                 co.set_argument("--disable-component-extensions-with-background-pages")
                 co.set_argument("--disable-default-apps")
                 co.set_argument("--disable-sync")
+                co.set_argument("--disk-cache-size=33554432")
+                co.set_argument("--media-cache-size=33554432")
+                co.set_argument("--disable-gpu-shader-disk-cache")
                 co.set_argument("--disable-blink-features=AutomationControlled")
                 if self.headless:
                     co.headless(True)
@@ -843,9 +880,10 @@ class MuseAutoLogin:
 
                 finally:
                     try:
-                        wpage.quit()
+                        wpage.quit(timeout=2, force=True, del_data=True)
                     except Exception:
                         pass
+                    _wipe_dir_safe(pdir)
 
             threads = []
             actual_w = min(num_threads, total)
