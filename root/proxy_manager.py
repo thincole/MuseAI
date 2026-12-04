@@ -40,7 +40,25 @@ _proxy_enabled_mem: bool | None = None
 PROVIDER_HOMEPROXY = "homeproxy"
 PROVIDER_WEBSHARE = "webshare"
 PROVIDER_MANUAL = "manual"      # danh sách proxy người dùng tự dán tay (lưu trong proxy_settings.json)
+PROVIDER_HMA = "hma"            # cầu nối VPN cục bộ (OpenVPN/WireGuard 127.0.0.1:18888, chỉ riêng MuseAI)
 WEBSHARE_API = "https://proxy.webshare.io/api/v2"
+HMA_PROXY_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hma_proxy.py")
+DEFAULT_HMA_PORT = 18888
+VPN_DATA_DIR = os.path.join(CFG.data_dir, "vpn")
+OVPN_RAW_FILE = os.path.join(VPN_DATA_DIR, "active.ovpn")
+OVPN_RUN_FILE = os.path.join(VPN_DATA_DIR, "run.ovpn")
+OVPN_AUTH_FILE = os.path.join(VPN_DATA_DIR, "auth.txt")
+OVPN_LOG_FILE = os.path.join(VPN_DATA_DIR, "openvpn.log")
+WG_TUNNEL_NAME = "museai_wg"
+WG_CONF_FILE = os.path.join(VPN_DATA_DIR, f"{WG_TUNNEL_NAME}.conf")
+VPN_META_FILE = os.path.join(VPN_DATA_DIR, "meta.json")
+
+_hma_lock = threading.Lock()
+_hma_proc: subprocess.Popen | None = None
+_hma_port: int | None = None
+_hma_meta: dict = {}
+_ovpn_proc: subprocess.Popen | None = None
+_wg_service_installed: bool = False
 
 
 def _read_settings() -> dict:
@@ -68,9 +86,9 @@ def _update_settings(**changes) -> bool:
 
 
 def get_provider() -> str:
-    """Nguồn proxy đang dùng để fake IP cho các luồng: 'homeproxy' (mặc định) hoặc 'webshare'."""
+    """Nguồn proxy đang dùng để fake IP cho các luồng: 'homeproxy', 'webshare', 'manual' hoặc 'hma'."""
     p = str(_read_settings().get("provider") or PROVIDER_HOMEPROXY).strip().lower()
-    return p if p in (PROVIDER_HOMEPROXY, PROVIDER_WEBSHARE, PROVIDER_MANUAL) else PROVIDER_HOMEPROXY
+    return p if p in (PROVIDER_HOMEPROXY, PROVIDER_WEBSHARE, PROVIDER_MANUAL, PROVIDER_HMA) else PROVIDER_HOMEPROXY
 
 
 def get_webshare_key() -> str:
@@ -80,15 +98,15 @@ def get_webshare_key() -> str:
 def set_provider(provider: str, webshare_key: str | None = None) -> bool:
     """Chọn nguồn proxy. Có webshare_key thì lưu (file data/proxy_settings.json, không đưa lên git)."""
     provider = (provider or "").strip().lower()
-    if provider not in (PROVIDER_HOMEPROXY, PROVIDER_WEBSHARE, PROVIDER_MANUAL):
-        raise ValueError("Nguồn proxy phải là 'homeproxy', 'webshare' hoặc 'manual'")
+    if provider not in (PROVIDER_HOMEPROXY, PROVIDER_WEBSHARE, PROVIDER_MANUAL, PROVIDER_HMA):
+        raise ValueError("Nguồn proxy phải là 'homeproxy', 'webshare', 'manual' hoặc 'hma'")
     changes: dict = {"provider": provider}
     if webshare_key is not None and webshare_key.strip():
         changes["webshare_key"] = webshare_key.strip()
     ok = _update_settings(**changes)
     if ok:
         log.info("🌐 [Proxy Manager] Nguồn proxy đã chuyển sang: %s",
-                 {PROVIDER_WEBSHARE: "Webshare", PROVIDER_MANUAL: "Nhập tay"}.get(provider, "HomeProxy"))
+                 {PROVIDER_WEBSHARE: "Webshare", PROVIDER_MANUAL: "Nhập tay", PROVIDER_HMA: "HMA VPN riêng MuseAI"}.get(provider, "HomeProxy"))
     return ok
 
 
@@ -276,6 +294,18 @@ def start_local_forwarder(proxy_str: str) -> int:
     if not p:
         raise ValueError(f"Proxy không hợp lệ: {proxy_str}")
 
+    # Nếu đang trỏ thẳng tới cầu nối HMA cục bộ do chính app quản lý -> dùng trực tiếp, không qua 2 lần forwarder
+    with _hma_lock:
+        if (
+            _hma_proc is not None
+            and _hma_proc.poll() is None
+            and _hma_port
+            and p["host"] in ("127.0.0.1", "localhost")
+            and int(p["port"]) == int(_hma_port)
+            and not p["user"]
+        ):
+            return int(_hma_port)
+
     clean_key = f"{p['host']}:{p['port']}:{p['user']}:{p['pass']}"
     with _forwarder_lock:
         proc = _forwarder_procs.get(clean_key)
@@ -450,21 +480,652 @@ def _kill_forwarder_procs():
             proc.kill()
         except Exception:
             pass
+    try:
+        stop_hma_bridge(restore_routes=False)
+    except Exception:
+        pass
 
 
 # Tiến trình con cũng tự thoát khi app đóng stdin; atexit để chắc chắn khi app thoát bình thường
 atexit.register(_kill_forwarder_procs)
 
 
+# ==================== HMA VPN Local Bridge (chỉ riêng MuseAI đi HMA) ====================
+
+def _hma_is_running_unlocked() -> bool:
+    return _hma_proc is not None and _hma_proc.poll() is None and bool(_hma_port)
+
+
+def _ovpn_is_running_unlocked() -> bool:
+    return _ovpn_proc is not None and _ovpn_proc.poll() is None
+
+
+def _read_vpn_meta() -> dict:
+    try:
+        with open(VPN_META_FILE, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_vpn_meta(**changes) -> None:
+    d = _read_vpn_meta()
+    d.update(changes)
+    d["updated_at"] = int(time.time())
+    os.makedirs(VPN_DATA_DIR, exist_ok=True)
+    try:
+        with open(VPN_META_FILE, "w", encoding="utf-8") as f:
+            json.dump(d, f, indent=2, ensure_ascii=False)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Lỗi lưu VPN meta: %s", exc)
+
+
+def _tail_text_file(path: str, max_lines: int = 25) -> str:
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            lines = f.readlines()
+        return "".join(lines[-max_lines:]).strip()
+    except Exception:
+        return ""
+
+
+def _summarize_ovpn_error(log_text: str) -> str:
+    low = (log_text or "").lower()
+    if "auth_failed" in low or "auth-failure" in low:
+        return "Sai tài khoản hoặc mật khẩu OpenVPN (AUTH_FAILED)."
+    if "cannot resolve host address" in low or "resolve:" in low:
+        return "Không phân giải được tên miền máy chủ VPN trong file .ovpn (kiểm tra mạng/DNS)."
+    if "tls key negotiation failed" in low or "tls handshake failed" in low:
+        return "Bắt tay TLS với máy chủ OpenVPN thất bại (máy chủ không phản hồi hoặc cổng UDP/TCP bị chặn)."
+    if "all tap-windows adapters on this system are currently in use" in low:
+        return "Card ảo OpenVPN đang bị tiến trình khác chiếm dụng (tắt OpenVPN GUI khác rồi thử lại)."
+    if "administrator" in low or "access is denied" in low or "createfile failed" in low:
+        return "OpenVPN cần quyền Administrator để mở card mạng ảo Wintun/DCO/TAP."
+    lines = [ln.strip() for ln in (log_text or "").splitlines() if ln.strip()]
+    key_lines = [
+        ln for ln in lines
+        if any(k in ln.lower() for k in ("error", "fatal", "failed", "exiting", "cannot", "auth_"))
+    ]
+    pick = key_lines[-3:] if key_lines else lines[-4:]
+    return " | ".join(pick)[:360] if pick else "Không rõ nguyên nhân (xem data/vpn/openvpn.log)"
+
+
+def stop_managed_vpn() -> dict:
+    """Dừng sạch openvpn.exe do MuseAI khởi chạy và gỡ dịch vụ WireGuard museai_wg (nếu đang bật)."""
+    global _ovpn_proc, _wg_service_installed
+    stopped_ovpn = False
+    stopped_wg = False
+    proc = None
+    uninstall_wg = False
+    with _hma_lock:
+        proc = _ovpn_proc
+        _ovpn_proc = None
+        uninstall_wg = _wg_service_installed
+        _wg_service_installed = False
+
+    if proc is not None:
+        stopped_ovpn = True
+        try:
+            proc.terminate()
+            proc.wait(timeout=3.0)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        log.info("🛡️ [OpenVPN] Đã dừng tiến trình openvpn.exe của MuseAI")
+
+    # Luôn kiểm tra gỡ dịch vụ museai_wg nếu đã cài trong phiên này (hoặc sót từ lần trước)
+    if uninstall_wg or os.path.isfile(WG_CONF_FILE):
+        try:
+            import hma_proxy
+            wg_exe = hma_proxy.find_wireguard_exe()
+            if wg_exe and hma_proxy.is_admin():
+                flags = 0x08000000 if os.name == "nt" else 0
+                r = subprocess.run(
+                    [wg_exe, "/uninstalltunnelservice", WG_TUNNEL_NAME],
+                    capture_output=True,
+                    text=True,
+                    timeout=12,
+                    creationflags=flags,
+                )
+                if r.returncode == 0 or uninstall_wg:
+                    stopped_wg = True
+                    log.info("🛡️ [WireGuard] Đã gỡ tunnel service %s", WG_TUNNEL_NAME)
+        except Exception as exc:  # noqa: BLE001
+            if uninstall_wg:
+                log.warning("Lỗi gỡ WireGuard tunnel %s: %s", WG_TUNNEL_NAME, exc)
+
+    return {"stopped_ovpn": stopped_ovpn, "stopped_wg": stopped_wg}
+
+
+def get_hma_adapter_pref() -> str:
+    return str(_read_settings().get("hma_adapter") or "").strip()
+
+
+def get_hma_port_pref() -> int:
+    try:
+        p = int(_read_settings().get("hma_port") or DEFAULT_HMA_PORT)
+        return p if 1024 <= p <= 65535 else DEFAULT_HMA_PORT
+    except Exception:
+        return DEFAULT_HMA_PORT
+
+
+def start_hma_bridge(
+    adapter_name: str = "",
+    port: int | None = None,
+    isolate: bool = True,
+    allow_uac: bool = True,
+    persist_adapter: bool = True,
+) -> dict:
+    """Phát hiện card VPN (OpenVPN / WireGuard chuẩn), cô lập route để không fake toàn máy,
+    và khởi chạy cầu nối proxy cục bộ 127.0.0.1:<port>."""
+    global _hma_proc, _hma_port, _hma_meta
+    import hma_proxy
+
+    pref_name = (adapter_name or "").strip() or get_hma_adapter_pref()
+    req_port = int(port or get_hma_port_pref() or DEFAULT_HMA_PORT)
+
+    det = hma_proxy.detect_hma_adapter(pref_name)
+    if not det.get("found") or not det.get("adapter"):
+        raise RuntimeError(det.get("reason") or "Không tìm thấy card mạng ảo VPN (OpenVPN / WireGuard) đang kết nối")
+
+    ad = det["adapter"]
+    if_idx = int(ad["if_index"])
+    local_ip = str(ad["ip"])
+    isolated = not bool(det.get("hijacking_system"))
+    isolate_msg = ""
+
+    # Cô lập route nếu card đang chiếm default route HOẶC chưa có route 0.0.0.0/0 metric thấp trên card ảo
+    if isolate and (det.get("hijacking_system") or not det.get("has_default_route")):
+        ok_iso, iso_err = hma_proxy.isolate_hma_routes(if_idx, allow_uac=allow_uac)
+        if not ok_iso:
+            raise RuntimeError(f"Không tách được route VPN khỏi toàn máy: {iso_err}")
+        time.sleep(0.4)
+        det2 = hma_proxy.detect_hma_adapter(ad.get("name") or pref_name)
+        if det2.get("found") and det2.get("adapter"):
+            ad = det2["adapter"]
+            if_idx = int(ad["if_index"])
+            local_ip = str(ad["ip"])
+            isolated = not bool(det2.get("hijacking_system"))
+        else:
+            isolated = True
+        isolate_msg = "Đã cô lập route VPN (toàn máy giữ mạng gốc VN)"
+
+    with _hma_lock:
+        # Nếu bridge đang chạy đúng card & IP -> giữ nguyên luôn
+        if (
+            _hma_is_running_unlocked()
+            and _hma_meta.get("if_index") == if_idx
+            and _hma_meta.get("local_ip") == local_ip
+        ):
+            _hma_meta.update(isolated=isolated, adapter=ad, updated_at=int(time.time()))
+            return {
+                "ok": True,
+                "running": True,
+                "port": _hma_port,
+                "proxy": f"127.0.0.1:{_hma_port}",
+                "adapter": ad,
+                "isolated": isolated,
+                "is_admin": hma_proxy.is_admin(),
+                "is_hma_desktop_app": bool(det.get("is_hma_desktop_app")),
+                "message": isolate_msg or f"Cầu nối VPN đang chạy tại 127.0.0.1:{_hma_port}",
+            }
+        # Dừng tiến trình cũ (nếu có) trước khi mở tiến trình mới
+        if _hma_proc is not None:
+            try:
+                _hma_proc.kill()
+            except Exception:
+                pass
+            _hma_proc = None
+            _hma_port = None
+
+        if not os.path.isfile(HMA_PROXY_SCRIPT):
+            raise FileNotFoundError(HMA_PROXY_SCRIPT)
+        flags = 0x08000000 if os.name == "nt" else 0
+        proc = subprocess.Popen(
+            [sys.executable, "-u", HMA_PROXY_SCRIPT, "--managed"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            creationflags=flags,
+        )
+        try:
+            cfg = {
+                "port": req_port,
+                "if_index": if_idx,
+                "local_ip": local_ip,
+                "adapter_name": ad.get("name") or pref_name,
+                "auto_reisolate": bool(isolate),
+                "stats_file": os.path.join(BW_DIR, f"hma_{proc.pid}.json"),
+                "block_hosts": load_block_hosts(),
+            }
+            proc.stdin.write((json.dumps(cfg) + "\n").encode())
+            proc.stdin.flush()
+            result: list[bytes] = []
+            reader = threading.Thread(target=lambda: result.append(proc.stdout.readline()), daemon=True)
+            reader.start()
+            reader.join(12)
+            line = (result[0] if result else b"").decode(errors="replace").strip()
+            if not line.startswith("PORT "):
+                raise RuntimeError(f"hma_proxy không mở được cổng (nhận: {line!r})")
+            actual_port = int(line.split()[1])
+        except BaseException:
+            proc.kill()
+            raise
+
+        _hma_proc = proc
+        _hma_port = actual_port
+        _hma_meta = {
+            "if_index": if_idx,
+            "local_ip": local_ip,
+            "adapter": ad,
+            "isolated": isolated,
+            "started_at": int(time.time()),
+            "updated_at": int(time.time()),
+        }
+
+    if persist_adapter and adapter_name:
+        _update_settings(hma_adapter=adapter_name.strip(), hma_port=actual_port)
+    else:
+        _update_settings(hma_port=actual_port)
+
+    log.info("🛡️ [VPN Local] Đã bật cầu nối 127.0.0.1:%d -> %s (ifIndex=%d, IP=%s, isolated=%s)",
+             actual_port, ad.get("name"), if_idx, local_ip, isolated)
+    return {
+        "ok": True,
+        "running": True,
+        "port": actual_port,
+        "proxy": f"127.0.0.1:{actual_port}",
+        "adapter": ad,
+        "isolated": isolated,
+        "is_admin": hma_proxy.is_admin(),
+        "is_hma_desktop_app": bool(det.get("is_hma_desktop_app")),
+        "message": isolate_msg or f"Đã bật cầu nối VPN tại 127.0.0.1:{actual_port}",
+    }
+
+
+def start_managed_openvpn(
+    ovpn_content: str = "",
+    filename: str = "",
+    username: str = "",
+    password: str = "",
+    port: int | None = None,
+    timeout: float = 30.0,
+) -> dict:
+    """Khởi chạy openvpn.exe chính chủ ở chế độ cô lập hoàn toàn (không chiếm default route/DNS Windows),
+    sau đó gắn cầu nối 127.0.0.1:18888 vào đúng card OpenVPN vừa mở."""
+    global _ovpn_proc
+    import hma_proxy
+
+    ovpn_exe = hma_proxy.find_openvpn_exe()
+    if not ovpn_exe:
+        raise RuntimeError(
+            "Chưa cài OpenVPN chuẩn trên máy này. Chạy lệnh PowerShell (Admin): "
+            "winget install --id OpenVPNTechnologies.OpenVPN -e --silent --accept-package-agreements --accept-source-agreements"
+        )
+    if not hma_proxy.is_admin():
+        raise RuntimeError(
+            "Cần chạy MuseAI bằng quyền Administrator để khởi chạy openvpn.exe trực tiếp "
+            "(hoặc tự kết nối bằng OpenVPN GUI rồi bấm nút 'Nối card VPN đang bật')."
+        )
+
+    eth_ok, eth_err = hma_proxy.probe_ethernet_unblocked(0)
+    if not eth_ok:
+        raise RuntimeError(
+            f"Card mạng gốc đang bị tường lửa WFP chặn ({eth_err}) — thường do app HMA Desktop vẫn đang bật. "
+            "Hãy TẮT hẳn app HMA Desktop trước khi bật OpenVPN riêng cho MuseAI."
+        )
+
+    os.makedirs(VPN_DATA_DIR, exist_ok=True)
+    meta = _read_vpn_meta()
+
+    raw_text = (ovpn_content or "").strip()
+    saved_name = (filename or "").strip()
+    if raw_text:
+        with open(OVPN_RAW_FILE, "w", encoding="utf-8", newline="\n") as f:
+            f.write(raw_text + "\n")
+        saved_name = saved_name or "active.ovpn"
+        _write_vpn_meta(ovpn_filename=saved_name)
+    elif os.path.isfile(OVPN_RAW_FILE):
+        with open(OVPN_RAW_FILE, "r", encoding="utf-8", errors="replace") as f:
+            raw_text = f.read()
+        saved_name = saved_name or meta.get("ovpn_filename") or "active.ovpn"
+    else:
+        raise RuntimeError("Chưa chọn file .ovpn (hãy chọn file .ovpn chính chủ trước khi kết nối)")
+
+    user_clean = (username or "").replace("\r", "").replace("\n", "").strip()
+    pass_clean = (password or "").replace("\r", "").replace("\n", "")
+    auth_path: str | None = None
+    if user_clean and pass_clean:
+        with open(OVPN_AUTH_FILE, "w", encoding="utf-8", newline="\n") as f:
+            f.write(f"{user_clean}\n{pass_clean}\n")
+        auth_path = OVPN_AUTH_FILE
+    elif os.path.isfile(OVPN_AUTH_FILE):
+        auth_path = OVPN_AUTH_FILE
+
+    clean_ovpn, ovpn_info = hma_proxy.sanitize_ovpn_config(raw_text, strip_auth_user_pass=bool(auth_path))
+    if ovpn_info.get("needs_auth") and not auth_path:
+        raise RuntimeError(
+            "File .ovpn này yêu cầu Username & Password OpenVPN — nhập tài khoản VPN vào 2 ô bên cạnh rồi bấm Kết nối lại."
+        )
+    with open(OVPN_RUN_FILE, "w", encoding="utf-8", newline="\n") as f:
+        f.write(clean_ovpn)
+
+    # Dừng cầu nối / VPN cũ nếu có
+    stop_hma_bridge(restore_routes=False, stop_managed=True)
+    time.sleep(0.3)
+
+    before_ads = {
+        (int(a["if_index"]), str(a.get("ip") or ""))
+        for a in hma_proxy.list_ipv4_adapters()
+        if a.get("ip")
+    }
+    try:
+        with open(OVPN_LOG_FILE, "w", encoding="utf-8") as f:
+            f.write("")
+    except OSError:
+        pass
+
+    cmd = hma_proxy.build_openvpn_command(ovpn_exe, OVPN_RUN_FILE, OVPN_LOG_FILE, auth_path)
+    flags = 0x08000000 if os.name == "nt" else 0
+    proc = subprocess.Popen(
+        cmd,
+        cwd=VPN_DATA_DIR,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=flags,
+    )
+    with _hma_lock:
+        _ovpn_proc = proc
+
+    deadline = time.time() + max(10.0, float(timeout))
+    connected = False
+    while time.time() < deadline:
+        log_txt = _tail_text_file(OVPN_LOG_FILE, max_lines=60)
+        if "Initialization Sequence Completed" in log_txt:
+            connected = True
+            break
+        if proc.poll() is not None:
+            with _hma_lock:
+                if _ovpn_proc is proc:
+                    _ovpn_proc = None
+            raise RuntimeError(f"OpenVPN dừng sớm (mã {proc.returncode}): {_summarize_ovpn_error(log_txt)}")
+        time.sleep(0.5)
+
+    if not connected:
+        log_txt = _tail_text_file(OVPN_LOG_FILE, max_lines=60)
+        stop_managed_vpn()
+        raise RuntimeError(f"Quá thời gian kết nối OpenVPN ({int(timeout)}s): {_summarize_ovpn_error(log_txt)}")
+
+    # Chờ Windows cấp IPv4 cho card OpenVPN mới mở
+    chosen_ad = None
+    ad_deadline = time.time() + 6.0
+    while time.time() < ad_deadline:
+        cur_ads = hma_proxy.list_ipv4_adapters()
+        for a in cur_ads:
+            if not a.get("ip"):
+                continue
+            blob = f"{a.get('name', '')} {a.get('description', '')}"
+            if hma_proxy._HMA_DESKTOP_RE.search(blob) or hma_proxy._NON_VPN_EXCLUDE_RE.search(blob):
+                continue
+            key = (int(a["if_index"]), str(a["ip"]))
+            if key not in before_ads and hma_proxy._STANDARD_VPN_RE.search(blob):
+                chosen_ad = a
+                break
+        if chosen_ad is not None:
+            break
+        det_std = hma_proxy.detect_hma_adapter("")
+        if det_std.get("found") and det_std.get("match_kind") == "standard_vpn":
+            chosen_ad = det_std["adapter"]
+            break
+        time.sleep(0.4)
+
+    if chosen_ad is None:
+        stop_managed_vpn()
+        raise RuntimeError("OpenVPN đã báo kết nối nhưng không thấy card mạng ảo IPv4 (OpenVPN DCO/Wintun/TAP) lên IP.")
+
+    try:
+        br = start_hma_bridge(
+            adapter_name=str(chosen_ad.get("name") or ""),
+            port=port,
+            isolate=True,
+            allow_uac=True,
+            persist_adapter=False,
+        )
+    except Exception:
+        stop_managed_vpn()
+        raise
+
+    br["vpn_mode"] = "managed_openvpn"
+    br["ovpn_filename"] = saved_name
+    br["remotes"] = ovpn_info.get("remotes") or []
+    log.info("🛡️ [OpenVPN] Kết nối cô lập thành công (%s) -> bridge %s", saved_name, br.get("proxy"))
+    return br
+
+
+def start_managed_wireguard(
+    wg_content: str = "",
+    filename: str = "",
+    port: int | None = None,
+    timeout: float = 20.0,
+) -> dict:
+    """Chuẩn hoá file WireGuard (.conf) (đổi 0.0.0.0/0 -> 0.0.0.0/1, 128.0.0.0/1, bỏ DNS để tắt WFP Kill-Switch),
+    bật tunnel service museai_wg, cô lập route và gắn cầu nối 127.0.0.1:18888 chỉ riêng cho MuseAI."""
+    global _wg_service_installed
+    import hma_proxy
+
+    wg_exe = hma_proxy.find_wireguard_exe()
+    if not wg_exe:
+        raise RuntimeError(
+            "Chưa cài WireGuard chuẩn trên máy này. Chạy lệnh PowerShell (Admin): "
+            "winget install --id WireGuard.WireGuard -e --silent --accept-package-agreements --accept-source-agreements"
+        )
+    if not hma_proxy.is_admin():
+        raise RuntimeError(
+            "Cần chạy MuseAI bằng quyền Administrator để bật dịch vụ WireGuard trực tiếp "
+            "(hoặc dùng nút chuẩn hoá .conf rồi nhập vào app WireGuard GUI và bấm 'Nối card VPN đang bật')."
+        )
+
+    eth_ok, eth_err = hma_proxy.probe_ethernet_unblocked(0)
+    if not eth_ok:
+        raise RuntimeError(
+            f"Card mạng gốc đang bị tường lửa WFP chặn ({eth_err}) — thường do app HMA Desktop vẫn đang bật. "
+            "Hãy TẮT hẳn app HMA Desktop trước khi bật WireGuard riêng cho MuseAI."
+        )
+
+    os.makedirs(VPN_DATA_DIR, exist_ok=True)
+    meta = _read_vpn_meta()
+    raw_text = (wg_content or "").strip()
+    saved_name = (filename or "").strip()
+    if raw_text:
+        clean_conf, wg_info = hma_proxy.sanitize_wireguard_conf(raw_text)
+        with open(WG_CONF_FILE, "w", encoding="utf-8", newline="\n") as f:
+            f.write(clean_conf)
+        saved_name = saved_name or "museai_wg.conf"
+        _write_vpn_meta(wg_filename=saved_name)
+    elif os.path.isfile(WG_CONF_FILE):
+        with open(WG_CONF_FILE, "r", encoding="utf-8", errors="replace") as f:
+            clean_conf, wg_info = hma_proxy.sanitize_wireguard_conf(f.read())
+        with open(WG_CONF_FILE, "w", encoding="utf-8", newline="\n") as f:
+            f.write(clean_conf)
+        saved_name = saved_name or meta.get("wg_filename") or "museai_wg.conf"
+    else:
+        raise RuntimeError("Chưa chọn file WireGuard .conf")
+
+    stop_hma_bridge(restore_routes=False, stop_managed=True)
+    time.sleep(0.4)
+
+    flags = 0x08000000 if os.name == "nt" else 0
+    r = subprocess.run(
+        [wg_exe, "/installtunnelservice", WG_CONF_FILE],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=15,
+        creationflags=flags,
+    )
+    if r.returncode != 0:
+        err = (r.stderr or r.stdout or "").strip() or f"mã {r.returncode}"
+        raise RuntimeError(f"Không khởi động được WireGuard tunnel service ({err})")
+
+    with _hma_lock:
+        _wg_service_installed = True
+
+    chosen_ad = None
+    deadline = time.time() + max(8.0, float(timeout))
+    while time.time() < deadline:
+        det = hma_proxy.detect_hma_adapter(WG_TUNNEL_NAME)
+        if det.get("found") and det.get("adapter") and WG_TUNNEL_NAME in str(det["adapter"].get("name") or "").lower():
+            chosen_ad = det["adapter"]
+            break
+        time.sleep(0.4)
+
+    if chosen_ad is None:
+        stop_managed_vpn()
+        raise RuntimeError(f"Đã cài dịch vụ WireGuard '{WG_TUNNEL_NAME}' nhưng card mạng ảo không lên IP trong {int(timeout)}s.")
+
+    try:
+        br = start_hma_bridge(
+            adapter_name=str(chosen_ad.get("name") or WG_TUNNEL_NAME),
+            port=port,
+            isolate=True,
+            allow_uac=True,
+            persist_adapter=False,
+        )
+    except Exception:
+        stop_managed_vpn()
+        raise
+
+    br["vpn_mode"] = "managed_wireguard"
+    br["wg_filename"] = saved_name
+    br["wg_info"] = wg_info
+    log.info("🛡️ [WireGuard] Kết nối cô lập thành công (%s) -> bridge %s", saved_name, br.get("proxy"))
+    return br
+
+
+def stop_hma_bridge(restore_routes: bool = False, stop_managed: bool = True) -> dict:
+    """Dừng cầu nối VPN cục bộ (và dừng openvpn.exe / WireGuard tunnel service nếu do MuseAI bật)."""
+    global _hma_proc, _hma_port, _hma_meta
+    if_idx = None
+    with _hma_lock:
+        if_idx = _hma_meta.get("if_index")
+        if _hma_proc is not None:
+            try:
+                if _hma_proc.stdin:
+                    _hma_proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                _hma_proc.terminate()
+                _hma_proc.wait(timeout=2)
+            except Exception:
+                try:
+                    _hma_proc.kill()
+                except Exception:
+                    pass
+        _hma_proc = None
+        _hma_port = None
+        _hma_meta = {}
+
+    managed_res = stop_managed_vpn() if stop_managed else {"stopped_ovpn": False, "stopped_wg": False}
+
+    restored = False
+    if restore_routes and if_idx and not (managed_res["stopped_ovpn"] or managed_res["stopped_wg"]):
+        try:
+            import hma_proxy
+            restored, _ = hma_proxy.restore_hma_routes(int(if_idx), allow_uac=False)
+        except Exception:
+            pass
+    log.info(
+        "🛡️ [VPN Local] Đã dừng cầu nối cục bộ (restore_routes=%s, stopped_ovpn=%s, stopped_wg=%s)",
+        restored,
+        managed_res["stopped_ovpn"],
+        managed_res["stopped_wg"],
+    )
+    return {
+        "ok": True,
+        "running": False,
+        "restored_routes": restored,
+        "stopped_ovpn": managed_res["stopped_ovpn"],
+        "stopped_wg": managed_res["stopped_wg"],
+    }
+
+
+def get_hma_status(check_ip: bool = False) -> dict:
+    """Trạng thái cầu nối VPN cục bộ + kiểm tra OpenVPN/WireGuard, card mạng ảo và (tuỳ chọn) so sánh IP gốc vs IP VPN."""
+    import hma_proxy
+
+    det = hma_proxy.detect_hma_adapter(get_hma_adapter_pref())
+    ovpn_exe = hma_proxy.find_openvpn_exe()
+    wg_exe = hma_proxy.find_wireguard_exe()
+    meta_file = _read_vpn_meta()
+    with _hma_lock:
+        running = _hma_is_running_unlocked()
+        port = _hma_port if running else None
+        meta = dict(_hma_meta)
+        ovpn_running = _ovpn_is_running_unlocked()
+        wg_running = bool(_wg_service_installed)
+    proxy_str = f"127.0.0.1:{port}" if (running and port) else ""
+    out = {
+        "ok": True,
+        "running": running,
+        "port": port,
+        "proxy": proxy_str,
+        "provider_active": get_provider() == PROVIDER_HMA and is_proxy_enabled(),
+        "is_admin": hma_proxy.is_admin(),
+        "openvpn_installed": bool(ovpn_exe),
+        "openvpn_path": ovpn_exe or "",
+        "wireguard_installed": bool(wg_exe),
+        "wireguard_path": wg_exe or "",
+        "managed_ovpn_running": ovpn_running,
+        "managed_wg_running": wg_running,
+        "ovpn_saved_name": (meta_file.get("ovpn_filename") or "active.ovpn") if os.path.isfile(OVPN_RAW_FILE) else "",
+        "ovpn_has_auth": os.path.isfile(OVPN_AUTH_FILE),
+        "wg_saved_name": (meta_file.get("wg_filename") or "museai_wg.conf") if os.path.isfile(WG_CONF_FILE) else "",
+        "adapter_found": bool(det.get("found")),
+        "adapter": det.get("adapter") or meta.get("adapter"),
+        "match_kind": det.get("match_kind") or "",
+        "is_hma_desktop_app": bool(det.get("is_hma_desktop_app")),
+        "hijacking_system": bool(det.get("hijacking_system")),
+        "isolated": bool(det.get("found") and not det.get("hijacking_system")),
+        "all_adapters": det.get("all_adapters") or [],
+        "reason": det.get("reason") or "",
+        "hma_ip": None,
+        "host_ip": None,
+        "hma_error": None,
+    }
+    if check_ip:
+        try:
+            r_host = requests.get("https://api.ipify.org?format=json", timeout=5)
+            if r_host.status_code == 200:
+                out["host_ip"] = r_host.json().get("ip")
+        except Exception:
+            pass
+        if proxy_str:
+            ok_p, ip_or_err = test_proxy(proxy_str, timeout=7.0)
+            if ok_p:
+                out["hma_ip"] = ip_or_err
+            else:
+                out["hma_error"] = ip_or_err
+    return out
+
+
 POOL_SOURCE_HOMEPROXY = "homeproxy_api"
 POOL_SOURCE_WEBSHARE = "webshare_api"
 POOL_SOURCE_MANUAL = "manual"
+POOL_SOURCE_HMA = "hma_local"
 
 
 def _pool_source() -> str:
     prov = get_provider()
     if prov == PROVIDER_WEBSHARE:
         return POOL_SOURCE_WEBSHARE
+    if prov == PROVIDER_HMA:
+        return POOL_SOURCE_HMA
     return POOL_SOURCE_MANUAL if prov == PROVIDER_MANUAL else POOL_SOURCE_HOMEPROXY
 
 
@@ -576,9 +1237,21 @@ def load_proxies_from_webshare() -> list[str]:
 
 
 def load_proxies_from_thinaptm() -> list[str]:
-    if get_provider() == PROVIDER_MANUAL:
+    prov = get_provider()
+    if prov == PROVIDER_HMA:
+        with _hma_lock:
+            if _hma_is_running_unlocked() and _hma_port:
+                return [f"127.0.0.1:{_hma_port}"]
+        try:
+            res = start_hma_bridge(isolate=True, allow_uac=False)
+            if res.get("proxy"):
+                return [res["proxy"]]
+        except Exception as exc:  # noqa: BLE001
+            log.warning("🐴 [HMA Local] Chưa khởi động được cầu nối HMA: %s", exc)
+        return []
+    if prov == PROVIDER_MANUAL:
         return get_manual_proxies()
-    if get_provider() == PROVIDER_WEBSHARE:
+    if prov == PROVIDER_WEBSHARE:
         return load_proxies_from_webshare()
     return _load_proxies_homeproxy()
 
@@ -756,9 +1429,14 @@ def fetch_proxies_from_homeproxy_api(token: str) -> list[str]:
 
 
 def get_cached_proxy_pool() -> list[str]:
-    """Danh sách proxy lấy được lần gần nhất của NGUỒN ĐANG CHỌN (HomeProxy hoặc Webshare). Cache của nguồn khác hoặc
-    cache cũ không ghi nguồn có thể lẫn proxy khác -> bỏ qua. Nguồn nhập tay: luôn là danh sách người dùng đã dán."""
-    if get_provider() == PROVIDER_MANUAL:
+    """Danh sách proxy lấy được lần gần nhất của NGUỒN ĐANG CHỌN (HomeProxy, Webshare, Manual hoặc HMA Local)."""
+    prov = get_provider()
+    if prov == PROVIDER_HMA:
+        with _hma_lock:
+            if _hma_is_running_unlocked() and _hma_port:
+                return [f"127.0.0.1:{_hma_port}"]
+        return []
+    if prov == PROVIDER_MANUAL:
         return get_manual_proxies()
     if os.path.isfile(PROXY_CACHE_FILE):
         try:

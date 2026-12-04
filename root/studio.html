@@ -1356,6 +1356,9 @@
               <button class="btn-header" id="btnImportProxyTxtAcc" onclick="triggerImportProxyTxt(this)" style="background:rgba(14,165,233,0.18);border:1px solid #0ea5e9;color:#38bdf8;" title="Chọn file .txt chứa danh sách proxy (mỗi dòng 1 proxy) để nạp và chia đều cho toàn bộ tài khoản đang có">
                 📂 Nhập Proxy TXT
               </button>
+              <button class="btn-header" id="btnHmaLocalAcc" onclick="toggleHmaLocalProxy()" style="background:rgba(249,115,22,0.16);border:1px solid #f97316;color:#fdba74;" title="Chạy OpenVPN (.ovpn) hoặc WireGuard (.conf) chuẩn CHỈ RIÊNG cho các luồng MuseAI (cô lập route để không fake toàn máy, giữ nguyên Tailscale &amp; LAN DB)">
+                🛡️ VPN riêng MuseAI
+              </button>
               <input type="file" id="proxyTxtFileInput" accept=".txt,text/plain" style="display:none;" onchange="onProxyTxtFileSelected(event)">
               <button class="btn-header" id="btnEnableAllAccs" onclick="toggleAllAccountsEnabled(true)" style="background:rgba(16,185,129,0.18);border:1px solid #10b981;color:#34d399;" title="Bật giao việc cho TOÀN BỘ tài khoản trong hệ thống">
                 🟢 Bật Tất Cả TK
@@ -1529,6 +1532,9 @@
               <button type="button" class="shopee-btn" id="btnImportProxyTxtShopee" onclick="event.stopPropagation(); triggerImportProxyTxt(this);" style="background:#0284c7; color:#fff; font-size:11px; padding:4px 10px; font-weight:600;" title="Chọn file .txt chứa danh sách proxy và tự động chia đều cho các tài khoản">
                 📂 Nhập Proxy TXT
               </button>
+              <button type="button" class="shopee-btn" id="btnHmaLocalShopee" onclick="event.stopPropagation(); toggleHmaLocalProxy();" style="background:#c2410c; color:#fff; font-size:11px; padding:4px 10px; font-weight:600;" title="Chạy OpenVPN (.ovpn) hoặc WireGuard (.conf) chuẩn CHỈ RIÊNG cho MuseAI (không fake toàn máy, giữ nguyên Tailscale &amp; LAN DB)">
+                🛡️ VPN riêng MuseAI
+              </button>
               <button type="button" class="shopee-btn" onclick="event.stopPropagation(); recycleBrowserSessions();" style="background:#475569; color:#f8fafc; font-size:11px; padding:4px 10px; font-weight:600;" title="Giải phóng RAM và tái sinh phiên trình duyệt sạch">
                 ♻️ Làm Mới / Dọn RAM Trình Duyệt
               </button>
@@ -1566,9 +1572,46 @@
                 <option value="homeproxy" selected>🏠 HomeProxy</option>
                 <option value="webshare">🔗 Webshare</option>
                 <option value="manual">✍️ Nhập tay</option>
+                <option value="hma">🛡️ VPN riêng MuseAI (OpenVPN / WireGuard)</option>
               </select>
               <input type="password" id="sp_webshare_key" class="shopee-input" placeholder="Webshare API key" autocomplete="off" style="display:none; width:230px; font-size:12px;" title="API key lấy ở webshare.io → API. Lưu trong data/proxy_settings.json trên máy này, không đưa lên GitHub.">
               <button type="button" class="shopee-btn" id="btnApplyProxyProvider" onclick="applyProxyProvider()" style="display:none; background:#0f766e; color:#fff; font-size:11px; padding:4px 10px; font-weight:600;" title="Đổi nguồn proxy: nạp proxy mới, gán lại cho các TK và làm mới trình duyệt">✔ Áp dụng nguồn</button>
+              <div id="sp_hma_proxy_wrap" style="display:none; flex-basis:100%; margin-top:4px; background:rgba(249,115,22,0.08); border:1px solid rgba(249,115,22,0.35); border-radius:8px; padding:10px 12px;">
+                <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px; margin-bottom:6px;">
+                  <span style="font-size:12px; color:#fdba74; font-weight:700;">🛡️ VPN riêng cho MuseAI — OpenVPN (.ovpn) / WireGuard (.conf) chuẩn (tách route, không fake toàn máy)</span>
+                  <span id="sp_vpn_bins_badge" style="font-size:11px; color:var(--text-dim);"></span>
+                </div>
+                <input type="file" id="ovpnFileInput" accept=".ovpn,.conf,.txt" style="display:none;" onchange="onOvpnFileSelected(event)">
+                <input type="file" id="wgFileInput" accept=".conf,.txt" style="display:none;" onchange="onWgFileSelected(event)">
+                <!-- Dòng 1: OpenVPN (.ovpn) chạy cô lập 100% -->
+                <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap; margin-bottom:6px; padding-bottom:6px; border-bottom:1px dashed rgba(249,115,22,0.25);">
+                  <span style="font-size:11.5px; color:#fed7aa; font-weight:700; min-width:92px;">1. OpenVPN:</span>
+                  <button type="button" class="shopee-btn" onclick="document.getElementById('ovpnFileInput').click()" style="background:#1e293b; color:#fde68a; border:1px solid rgba(251,191,36,0.45); font-size:11px; padding:4px 9px; font-weight:600;">📂 Chọn file .ovpn</button>
+                  <span id="sp_ovpn_file_lbl" style="font-size:11px; color:#94a3b8; max-width:190px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">Chưa chọn file</span>
+                  <input type="text" id="sp_ovpn_user" class="shopee-input" placeholder="User VPN (nếu cần)" autocomplete="off" style="width:135px; font-size:11.5px;">
+                  <input type="password" id="sp_ovpn_pass" class="shopee-input" placeholder="Pass VPN (nếu cần)" autocomplete="off" style="width:135px; font-size:11.5px;">
+                  <button type="button" class="shopee-btn" id="btnConnectOvpn" onclick="connectManagedOvpn()" style="background:#ea580c; color:#fff; font-size:11px; padding:4px 10px; font-weight:700;">▶ Kết nối OpenVPN riêng</button>
+                </div>
+                <!-- Dòng 2: WireGuard (.conf) tự bỏ WFP Kill-Switch -->
+                <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap; margin-bottom:6px; padding-bottom:6px; border-bottom:1px dashed rgba(249,115,22,0.25);">
+                  <span style="font-size:11.5px; color:#fed7aa; font-weight:700; min-width:92px;">2. WireGuard:</span>
+                  <button type="button" class="shopee-btn" onclick="document.getElementById('wgFileInput').click()" style="background:#1e293b; color:#93c5fd; border:1px solid rgba(56,189,248,0.45); font-size:11px; padding:4px 9px; font-weight:600;">📂 Chọn file .conf</button>
+                  <span id="sp_wg_file_lbl" style="font-size:11px; color:#94a3b8; max-width:190px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">Chưa chọn file</span>
+                  <button type="button" class="shopee-btn" id="btnConnectWg" onclick="connectManagedWg()" style="background:#0284c7; color:#fff; font-size:11px; padding:4px 10px; font-weight:700;">▶ Bật WireGuard riêng</button>
+                  <button type="button" class="shopee-btn" onclick="exportCleanWgConf()" style="background:#1e293b; color:#cbd5e1; border:1px solid rgba(148,163,184,0.4); font-size:11px; padding:4px 9px;" title="Tải file .conf đã đổi AllowedIPs=0.0.0.0/1, 128.0.0.0/1 &amp; bỏ DNS để nhập tay vào WireGuard GUI mà không bị WFP Kill-Switch">⬇ Xuất .conf sạch</button>
+                </div>
+                <!-- Dòng 3: Nối card OpenVPN GUI / WireGuard đang bật sẵn + Kiểm tra & Tắt -->
+                <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+                  <span style="font-size:11.5px; color:#fed7aa; font-weight:700; min-width:92px;">3. Card có sẵn:</span>
+                  <input type="text" id="sp_hma_adapter" class="shopee-input" placeholder="Tên card VPN (để trống = tự nhận)" style="width:205px; font-size:11.5px;">
+                  <button type="button" class="shopee-btn" id="btnHmaEnablePanel" onclick="enableHmaLocalProxy()" style="background:#0f766e; color:#fff; font-size:11px; padding:4px 10px; font-weight:600;">🔌 Nối card VPN đang bật</button>
+                  <button type="button" class="shopee-btn" onclick="checkHmaLocalStatus(true)" style="background:#1e293b; color:#fdba74; border:1px solid rgba(249,115,22,0.5); font-size:11px; padding:4px 10px; font-weight:600;">🔍 Kiểm tra IP (VPN vs Máy)</button>
+                  <button type="button" class="shopee-btn" onclick="disableHmaLocalProxy()" style="background:#475569; color:#f8fafc; font-size:11px; padding:4px 10px; font-weight:600;">⏹ Tắt VPN riêng</button>
+                </div>
+                <div id="sp_hma_status_text" style="font-size:11.5px; color:var(--text-dim); margin-top:6px; line-height:1.45;">
+                  Chọn file <b>.ovpn</b> (OpenVPN) hoặc <b>.conf</b> (WireGuard) chính chủ (ví dụ Singapore) — MuseAI sẽ tự chạy VPN ở chế độ cô lập (không chạm default route/DNS của Windows, không gắn WFP chặn mạng) rồi chỉ chuyển luồng MuseAI đi qua cầu nối <code>127.0.0.1:18888</code>. Toàn bộ máy tính, Tailscale và DB Shopee giữ nguyên mạng gốc VN. <b>Nhớ tắt app HMA Desktop trước khi bật.</b>
+                </div>
+              </div>
               <div id="sp_manual_proxy_wrap" style="display:none; flex-basis:100%; margin-top:2px;">
                 <textarea id="sp_manual_proxies" class="shopee-input" rows="5" spellcheck="false" oninput="this.dataset.dirty=1; onManualProxyInput()" placeholder="Dán proxy vào đây, mỗi dòng 1 proxy:&#10;host:port:user:pass&#10;user:pass@host:port&#10;host:port" style="width:100%; max-width:560px; font-family:monospace; font-size:12px; resize:vertical;"></textarea>
                 <div style="display:flex; gap:8px; align-items:center; margin-top:4px; flex-wrap:wrap;">
@@ -6713,6 +6756,12 @@
   let activeProxyProvider = "homeproxy";
   let webshareKeySet = false;
   let manualProxiesSaved = [];
+  let hmaLocalRunning = false;
+  let pendingOvpnContent = "";
+  let pendingOvpnName = "";
+  let pendingWgContent = "";
+  let pendingWgName = "";
+  let lastHmaStatusData = null;
 
   function _parseManualProxyLines() {
     const el = document.getElementById("sp_manual_proxies");
@@ -6727,13 +6776,330 @@
   function onProxyProviderChange(val) {
     const wrap = document.getElementById("sp_manual_proxy_wrap");
     if (wrap) wrap.style.display = val === "manual" ? "" : "none";
+    const hmaWrap = document.getElementById("sp_hma_proxy_wrap");
+    if (hmaWrap) hmaWrap.style.display = val === "hma" ? "" : "none";
     // Hiện ô nhập API key + nút Áp dụng khi chọn khác nguồn đang chạy (hoặc Webshare chưa có key)
     const keyEl = document.getElementById("sp_webshare_key");
     const btn = document.getElementById("btnApplyProxyProvider");
     const changed = val !== activeProxyProvider;
     if (keyEl) keyEl.style.display = (val === "webshare" && (!webshareKeySet || changed)) ? "" : "none";
-    if (btn) btn.style.display = (changed && val !== "manual") ? "" : "none";
+    if (btn) btn.style.display = (changed && val !== "manual" && val !== "hma") ? "" : "none";
     if (keyEl && webshareKeySet) keyEl.placeholder = "Đã lưu API key — để trống để dùng key cũ";
+    if (val === "hma") checkHmaLocalStatus(false);
+  }
+
+  function _updateHmaButtonsUI(running, active, extraIp) {
+    hmaLocalRunning = !!(running && active);
+    const btnAcc = document.getElementById("btnHmaLocalAcc");
+    const btnSp = document.getElementById("btnHmaLocalShopee");
+    const ipSuffix = extraIp ? ` (${extraIp})` : "";
+    if (btnAcc) {
+      if (hmaLocalRunning) {
+        btnAcc.innerText = `🛡️ VPN MuseAI: BẬT${ipSuffix}`;
+        btnAcc.style.background = "rgba(234,88,12,0.32)";
+        btnAcc.style.borderColor = "#fb923c";
+        btnAcc.style.color = "#ffedd5";
+      } else {
+        btnAcc.innerText = "🛡️ VPN riêng MuseAI";
+        btnAcc.style.background = "rgba(249,115,22,0.16)";
+        btnAcc.style.borderColor = "#f97316";
+        btnAcc.style.color = "#fdba74";
+      }
+    }
+    if (btnSp) {
+      btnSp.innerText = hmaLocalRunning ? `🛡️ VPN MuseAI: BẬT${ipSuffix}` : "🛡️ VPN riêng MuseAI";
+      btnSp.style.background = hmaLocalRunning ? "#ea580c" : "#c2410c";
+    }
+  }
+
+  function openLocalVpnPanel() {
+    switchTab("shopee");
+    const body = document.getElementById("bodyBrowserProtection");
+    if (body && body.style.display === "none") toggleBrowserProtectionCard();
+    const psel = document.getElementById("sp_proxy_provider");
+    if (psel) psel.value = "hma";
+    onProxyProviderChange("hma");
+    const wrap = document.getElementById("sp_hma_proxy_wrap");
+    if (wrap) {
+      wrap.style.display = "";
+      wrap.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }
+
+  function onOvpnFileSelected(ev) {
+    const f = ev && ev.target && ev.target.files && ev.target.files[0];
+    if (!f) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      pendingOvpnContent = String(reader.result || "");
+      pendingOvpnName = f.name || "active.ovpn";
+      const lbl = document.getElementById("sp_ovpn_file_lbl");
+      if (lbl) {
+        lbl.textContent = pendingOvpnName;
+        lbl.style.color = "#fde68a";
+      }
+      showToast(`Đã nạp file ${pendingOvpnName} — bấm "Kết nối OpenVPN riêng" để chạy`, "info");
+    };
+    reader.readAsText(f, "utf-8");
+    ev.target.value = "";
+  }
+
+  function onWgFileSelected(ev) {
+    const f = ev && ev.target && ev.target.files && ev.target.files[0];
+    if (!f) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      pendingWgContent = String(reader.result || "");
+      pendingWgName = f.name || "museai_wg.conf";
+      const lbl = document.getElementById("sp_wg_file_lbl");
+      if (lbl) {
+        lbl.textContent = pendingWgName;
+        lbl.style.color = "#93c5fd";
+      }
+      showToast(`Đã nạp file ${pendingWgName} — bấm "Bật WireGuard riêng" hoặc "Xuất .conf sạch"`, "info");
+    };
+    reader.readAsText(f, "utf-8");
+    ev.target.value = "";
+  }
+
+  async function connectManagedOvpn() {
+    const userEl = document.getElementById("sp_ovpn_user");
+    const passEl = document.getElementById("sp_ovpn_pass");
+    const btn = document.getElementById("btnConnectOvpn");
+    const btnAcc = document.getElementById("btnHmaLocalAcc");
+    const btnSp = document.getElementById("btnHmaLocalShopee");
+    const username = userEl ? userEl.value.trim() : "";
+    const password = passEl ? passEl.value : "";
+    const hasSaved = !!(lastHmaStatusData && lastHmaStatusData.ovpn_saved_name);
+    if (!pendingOvpnContent && !hasSaved) {
+      showToast("Hãy bấm 'Chọn file .ovpn' trước rồi mới kết nối", "warning");
+      return;
+    }
+    if (btn) { btn.disabled = true; btn.innerText = "⏳ Đang nối OpenVPN (tối đa 30s)..."; }
+    if (btnAcc) { btnAcc.disabled = true; btnAcc.innerText = "⏳ Đang bật OpenVPN..."; }
+    if (btnSp) { btnSp.disabled = true; btnSp.innerText = "⏳ Đang bật OpenVPN..."; }
+    try {
+      const res = await fetch("/api/proxy/hma/ovpn-connect", {
+        method: "POST",
+        headers: { ...getHeaders(), "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ovpn_content: pendingOvpnContent,
+          filename: pendingOvpnName,
+          username,
+          password
+        })
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(d.detail || `HTTP ${res.status}`);
+      _updateHmaButtonsUI(true, true, d.hma_ip || "");
+      showToast(
+        `✓ OpenVPN riêng MuseAI đã bật (${d.proxy} -> IP ${d.hma_ip}${d.host_ip ? `, IP gốc máy: ${d.host_ip}` : ""})`,
+        "success"
+      );
+      await fetchProxyStatus();
+      await loadAccounts();
+      await checkHmaLocalStatus(false);
+    } catch (e) {
+      showToast(`Lỗi kết nối OpenVPN riêng: ${e.message}`, "danger");
+      await checkHmaLocalStatus(false);
+    } finally {
+      if (btn) { btn.disabled = false; btn.innerText = "▶ Kết nối OpenVPN riêng"; }
+      if (btnAcc) btnAcc.disabled = false;
+      if (btnSp) btnSp.disabled = false;
+      if (!hmaLocalRunning) _updateHmaButtonsUI(false, false, "");
+    }
+  }
+
+  async function connectManagedWg() {
+    const btn = document.getElementById("btnConnectWg");
+    const btnAcc = document.getElementById("btnHmaLocalAcc");
+    const btnSp = document.getElementById("btnHmaLocalShopee");
+    const hasSaved = !!(lastHmaStatusData && lastHmaStatusData.wg_saved_name);
+    if (!pendingWgContent && !hasSaved) {
+      showToast("Hãy bấm 'Chọn file .conf' WireGuard trước", "warning");
+      return;
+    }
+    if (btn) { btn.disabled = true; btn.innerText = "⏳ Đang bật WireGuard..."; }
+    if (btnAcc) { btnAcc.disabled = true; btnAcc.innerText = "⏳ Đang bật WireGuard..."; }
+    if (btnSp) { btnSp.disabled = true; btnSp.innerText = "⏳ Đang bật WireGuard..."; }
+    try {
+      const res = await fetch("/api/proxy/hma/wg-connect", {
+        method: "POST",
+        headers: { ...getHeaders(), "Content-Type": "application/json" },
+        body: JSON.stringify({ wg_content: pendingWgContent, filename: pendingWgName })
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(d.detail || `HTTP ${res.status}`);
+      _updateHmaButtonsUI(true, true, d.hma_ip || "");
+      showToast(
+        `✓ WireGuard riêng MuseAI đã bật (${d.proxy} -> IP ${d.hma_ip}${d.host_ip ? `, IP gốc máy: ${d.host_ip}` : ""})`,
+        "success"
+      );
+      await fetchProxyStatus();
+      await loadAccounts();
+      await checkHmaLocalStatus(false);
+    } catch (e) {
+      showToast(`Lỗi bật WireGuard riêng: ${e.message}`, "danger");
+      await checkHmaLocalStatus(false);
+    } finally {
+      if (btn) { btn.disabled = false; btn.innerText = "▶ Bật WireGuard riêng"; }
+      if (btnAcc) btnAcc.disabled = false;
+      if (btnSp) btnSp.disabled = false;
+      if (!hmaLocalRunning) _updateHmaButtonsUI(false, false, "");
+    }
+  }
+
+  async function exportCleanWgConf() {
+    if (!pendingWgContent) {
+      showToast("Chọn file WireGuard .conf trước rồi bấm Xuất .conf sạch", "warning");
+      return;
+    }
+    try {
+      const res = await fetch("/api/proxy/hma/wg-prepare", {
+        method: "POST",
+        headers: { ...getHeaders(), "Content-Type": "application/json" },
+        body: JSON.stringify({ wg_content: pendingWgContent })
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(d.detail || `HTTP ${res.status}`);
+      const blob = new Blob([d.clean_conf || ""], { type: "text/plain;charset=utf-8" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      const base = (pendingWgName || "museai_wg.conf").replace(/\.conf$/i, "");
+      a.download = `${base}_no_killswitch.conf`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      showToast("Đã xuất file .conf bỏ Kill-Switch WFP (AllowedIPs=0.0.0.0/1, 128.0.0.0/1)", "success");
+    } catch (e) {
+      showToast(`Lỗi chuẩn hoá .conf: ${e.message}`, "danger");
+    }
+  }
+
+  async function checkHmaLocalStatus(checkIp) {
+    const infoEl = document.getElementById("sp_hma_status_text");
+    const badgeEl = document.getElementById("sp_vpn_bins_badge");
+    if (infoEl && checkIp) infoEl.innerHTML = "⏳ Đang kiểm tra card VPN và so sánh IP gốc của máy với IP đi qua cầu nối 127.0.0.1:18888...";
+    try {
+      const res = await fetch(`/api/proxy/hma/status?check_ip=${checkIp ? "true" : "false"}`, { headers: getHeaders() });
+      if (!res.ok) return null;
+      const d = await res.json();
+      lastHmaStatusData = d;
+      _updateHmaButtonsUI(d.running, d.provider_active, d.hma_ip || "");
+      if (badgeEl) {
+        const ovpnB = d.openvpn_installed ? `<span style="color:#34d399;">OpenVPN ✓</span>` : `<span style="color:#f87171;">OpenVPN ✗</span>`;
+        const wgB = d.wireguard_installed ? `<span style="color:#34d399;">WireGuard ✓</span>` : `<span style="color:#f87171;">WireGuard ✗</span>`;
+        const admB = d.is_admin ? `<span style="color:#34d399;">Admin ✓</span>` : `<span style="color:#fbbf24;">Admin ✗</span>`;
+        badgeEl.innerHTML = `${ovpnB} · ${wgB} · ${admB}`;
+      }
+      const ovpnLbl = document.getElementById("sp_ovpn_file_lbl");
+      if (ovpnLbl && !pendingOvpnName && d.ovpn_saved_name) {
+        ovpnLbl.textContent = `Đã lưu: ${d.ovpn_saved_name}${d.ovpn_has_auth ? " (+user)" : ""}`;
+        ovpnLbl.style.color = "#86efac";
+      }
+      const wgLbl = document.getElementById("sp_wg_file_lbl");
+      if (wgLbl && !pendingWgName && d.wg_saved_name) {
+        wgLbl.textContent = `Đã lưu: ${d.wg_saved_name}`;
+        wgLbl.style.color = "#86efac";
+      }
+      if (!infoEl) return d;
+      if (!d.adapter_found) {
+        const ads = (d.all_adapters || []).map(a => `${a.name} (${a.ip || "no-ip"})`).join(", ");
+        infoEl.innerHTML = `<span style="color:#fbbf24;">ℹ ${d.reason || "Chưa có card mạng ảo VPN nào đang kết nối"}</span>${ads ? `<br><span style="color:var(--text-dim);">Card mạng hiện có: ${ads}</span>` : ""}`;
+        return d;
+      }
+      const ad = d.adapter || {};
+      const hmaWarn = d.is_hma_desktop_app
+        ? `<br><span style="color:#f87171;font-weight:700;">⚠ Đang phát hiện app HMA Desktop (${ad.name}) — app này gắn tường lửa WFP 'IPv4 Block Out' chặn Ethernet/Tailscale. Hãy TẮT app HMA Desktop rồi nạp file .ovpn / .conf chuẩn ở trên.</span>`
+        : "";
+      const routeState = d.isolated
+        ? `<span style="color:#34d399;font-weight:700;">✓ Đã tách route (toàn máy đi mạng gốc)</span>`
+        : `<span style="color:#fbbf24;font-weight:700;">⚠ Card VPN đang kéo toàn máy (bấm Nối card để cô lập)</span>`;
+      const bridgeState = d.running
+        ? `<span style="color:#38bdf8;font-weight:700;">Cầu nối: 127.0.0.1:${d.port}${d.managed_ovpn_running ? " (OpenVPN)" : d.managed_wg_running ? " (WireGuard)" : ""}</span>`
+        : `<span style="color:var(--text-dim);">Cầu nối: chưa bật</span>`;
+      let ipLine = "";
+      if (d.hma_ip || d.host_ip || d.hma_error) {
+        const splitOk = d.host_ip && d.hma_ip && d.host_ip !== d.hma_ip;
+        ipLine = `<br>IP gốc máy: <b>${d.host_ip || "?"}</b> · IP MuseAI (qua VPN): <b style="color:${d.hma_ip ? "#34d399" : "#f87171"};">${d.hma_ip || d.hma_error || "?"}</b>${splitOk ? ` <span style="color:#34d399;">(✓ đã tách riêng thành công)</span>` : ""}`;
+      }
+      infoEl.innerHTML = `Card VPN: <b>${ad.name || "?"}</b> (${ad.description || ""}, IP ảo ${ad.ip || "?"}) · ${routeState} · ${bridgeState}${ipLine}${hmaWarn}`;
+      return d;
+    } catch (e) {
+      if (infoEl) infoEl.innerHTML = `<span style="color:#f87171;">Lỗi kiểm tra VPN: ${e.message}</span>`;
+      return null;
+    }
+  }
+
+  async function enableHmaLocalProxy() {
+    const adapterInp = document.getElementById("sp_hma_adapter");
+    const adapter_name = adapterInp ? adapterInp.value.trim() : "";
+    const btnAcc = document.getElementById("btnHmaLocalAcc");
+    const btnSp = document.getElementById("btnHmaLocalShopee");
+    const btnP = document.getElementById("btnHmaEnablePanel");
+    if (btnAcc) { btnAcc.disabled = true; btnAcc.innerText = "⏳ Đang tách route VPN..."; }
+    if (btnSp) { btnSp.disabled = true; btnSp.innerText = "⏳ Đang bật VPN..."; }
+    if (btnP) { btnP.disabled = true; btnP.innerText = "⏳ Đang tách route & mở bridge..."; }
+    try {
+      const res = await fetch("/api/proxy/hma/enable", {
+        method: "POST",
+        headers: { ...getHeaders(), "Content-Type": "application/json" },
+        body: JSON.stringify({ adapter_name, isolate: true })
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(d.detail || `HTTP ${res.status}`);
+      _updateHmaButtonsUI(true, true, d.hma_ip || "");
+      showToast(
+        `✓ Đã bật VPN riêng cho MuseAI (${d.proxy} -> IP ${d.hma_ip}${d.host_ip ? `, IP gốc máy: ${d.host_ip}` : ""})`,
+        "success"
+      );
+      await fetchProxyStatus();
+      await loadAccounts();
+      await checkHmaLocalStatus(false);
+    } catch (e) {
+      showToast(`Không bật được VPN riêng MuseAI: ${e.message}`, "danger");
+      await fetchProxyStatus();
+    } finally {
+      if (btnAcc) btnAcc.disabled = false;
+      if (btnSp) btnSp.disabled = false;
+      if (btnP) { btnP.disabled = false; btnP.innerText = "🔌 Nối card VPN đang bật"; }
+      if (!hmaLocalRunning) _updateHmaButtonsUI(false, false, "");
+    }
+  }
+
+  async function disableHmaLocalProxy() {
+    try {
+      const res = await fetch("/api/proxy/hma/disable", {
+        method: "POST",
+        headers: { ...getHeaders(), "Content-Type": "application/json" },
+        body: JSON.stringify({ restore_routes: false })
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(d.detail || `HTTP ${res.status}`);
+      _updateHmaButtonsUI(false, false, "");
+      showToast(d.message || "Đã tắt VPN riêng cho MuseAI", "info");
+      await fetchProxyStatus();
+      await loadAccounts();
+      await checkHmaLocalStatus(false);
+    } catch (e) {
+      showToast(`Lỗi tắt VPN riêng: ${e.message}`, "danger");
+    }
+  }
+
+  async function toggleHmaLocalProxy() {
+    if (hmaLocalRunning) {
+      if (!confirm("Tắt VPN riêng cho MuseAI (dừng openvpn/WireGuard & cầu nối 127.0.0.1:18888) và quay lại nguồn proxy trước đó?")) return;
+      return disableHmaLocalProxy();
+    }
+    const st = await checkHmaLocalStatus(false);
+    if (st && st.adapter_found && !st.is_hma_desktop_app) {
+      const adName = (st.adapter && st.adapter.name) || "VPN";
+      if (confirm(`Phát hiện card chuẩn '${adName}' đang bật. Nối cầu 127.0.0.1:18888 và tách route chỉ riêng cho MuseAI ngay?`)) {
+        return enableHmaLocalProxy();
+      }
+    }
+    openLocalVpnPanel();
+    showToast("Chọn file .ovpn (OpenVPN) hoặc .conf (WireGuard) ở bảng bên dưới để bật VPN riêng cho MuseAI", "info");
   }
 
   async function applyProxyProvider() {
@@ -6795,6 +7161,7 @@
         const psel = document.getElementById("sp_proxy_provider");
         if (psel) psel.value = activeProxyProvider;
         onProxyProviderChange(activeProxyProvider);
+        _updateHmaButtonsUI(!!data.hma_running, activeProxyProvider === "hma" && isProxyEnabled, "");
         updateProxyModeUI(isProxyEnabled, data.assigned_accounts || 0, data.total_proxies || 0);
       }
     } catch (_) {}

@@ -5688,12 +5688,19 @@ def get_proxy_status(request: Request):
     accounts = [] if _is_worker_view(request) else store.list_accounts()
     assigned = sum(1 for a in accounts if a.get("proxy"))
     alive = sum(1 for a in accounts if a.get("proxy_status") == "alive")
+    with proxy_manager._hma_lock:
+        hma_running = proxy_manager._hma_is_running_unlocked()
+        hma_port = proxy_manager._hma_port if hma_running else None
+        hma_ad = (proxy_manager._hma_meta.get("adapter") or {}) if hma_running else None
     return {
         "success": True,
         "enabled": proxy_manager.is_proxy_enabled(),
         "provider": proxy_manager.get_provider(),
         "webshare_key_set": bool(proxy_manager.get_webshare_key()),
         "manual_proxies": proxy_manager.get_manual_proxies(),
+        "hma_running": hma_running,
+        "hma_port": hma_port,
+        "hma_adapter": hma_ad,
         "total_proxies": len(pool),
         "proxies": pool[:30],
         "assigned_accounts": assigned,
@@ -5737,14 +5744,12 @@ def get_proxy_bandwidth():
 
 @app.post("/api/proxy/provider")
 def set_proxy_provider(req: dict):
-    """Chọn nguồn proxy fake IP cho các luồng: HomeProxy, Webshare (cần API key) hoặc Nhập tay (dán danh sách proxy,
-    mỗi dòng 1 proxy). Nạp thử danh sách proxy của nguồn mới TRƯỚC khi chuyển: không lấy được proxy nào thì giữ nguồn cũ. Chuyển xong gán lại proxy cố định cho các TK
-    (TK đang dùng proxy của nguồn cũ được chuyển sang proxy của nguồn mới) và làm mới các phiên trình duyệt."""
+    """Chọn nguồn proxy fake IP cho các luồng: HomeProxy, Webshare, Nhập tay hoặc HMA Local (chỉ riêng MuseAI đi HMA)."""
     import proxy_manager
     provider = str((req or {}).get("provider") or "").strip().lower()
     key = str((req or {}).get("webshare_key") or "").strip()
-    if provider not in (proxy_manager.PROVIDER_HOMEPROXY, proxy_manager.PROVIDER_WEBSHARE, proxy_manager.PROVIDER_MANUAL):
-        raise HTTPException(400, "Nguồn proxy phải là 'homeproxy', 'webshare' hoặc 'manual'")
+    if provider not in (proxy_manager.PROVIDER_HOMEPROXY, proxy_manager.PROVIDER_WEBSHARE, proxy_manager.PROVIDER_MANUAL, proxy_manager.PROVIDER_HMA):
+        raise HTTPException(400, "Nguồn proxy phải là 'homeproxy', 'webshare', 'manual' hoặc 'hma'")
     old = proxy_manager.get_provider()
     invalid: list[str] = []
     if provider == proxy_manager.PROVIDER_MANUAL:
@@ -5757,6 +5762,20 @@ def set_proxy_provider(req: dict):
         key = key or proxy_manager.get_webshare_key()
         if not key:
             raise HTTPException(400, "Chưa có API key Webshare")
+    if provider == proxy_manager.PROVIDER_HMA:
+        try:
+            proxy_manager.start_hma_bridge(
+                adapter_name=str((req or {}).get("hma_adapter") or "").strip(),
+                isolate=bool((req or {}).get("isolate", True)),
+                allow_uac=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(502, str(exc)) from exc
+    elif old == proxy_manager.PROVIDER_HMA:
+        try:
+            proxy_manager.stop_hma_bridge(restore_routes=False)
+        except Exception:
+            pass
     proxy_manager.set_provider(provider, key or None)
     try:
         pool = proxy_manager.load_proxies_from_thinaptm()
@@ -5766,8 +5785,8 @@ def set_proxy_provider(req: dict):
     if not pool:
         proxy_manager.set_provider(old)
         raise HTTPException(502, "Không lấy được proxy nào từ nguồn "
-                                 f"{'Webshare (kiểm tra API key / mạng)' if provider == 'webshare' else 'HomeProxy'} -> giữ nguồn cũ")
-    res = proxy_manager.sync_all_accounts_with_homeproxy()
+                                 f"{'Webshare (kiểm tra API key / mạng)' if provider == 'webshare' else provider} -> giữ nguồn cũ")
+    res = proxy_manager.sync_all_accounts_with_homeproxy(rebalance=(provider == proxy_manager.PROVIDER_HMA))
     try:
         engine.close_all_sessions()
     except Exception as exc:  # noqa: BLE001
@@ -5776,6 +5795,189 @@ def set_proxy_provider(req: dict):
             "alive_proxies": res.get("alive_proxies", 0), "newly_assigned": res.get("newly_assigned", 0),
             "rebalanced": res.get("rebalanced", 0), "total_accounts": res.get("total_accounts", 0),
             "invalid_lines": invalid[:20]}
+
+
+def _finalize_local_vpn_activation(br: dict, cleanup_on_fail: bool = False) -> dict:
+    """Kiểm tra IP thực tế đi qua cầu nối 127.0.0.1:18888, so với IP gốc máy, rồi gán cho toàn bộ TK Muse."""
+    import proxy_manager
+    proxy_str = br["proxy"]
+    ok_p, ip_or_err = proxy_manager.test_proxy(proxy_str, timeout=10.0)
+    if not ok_p:
+        if cleanup_on_fail:
+            try:
+                proxy_manager.stop_hma_bridge(restore_routes=False, stop_managed=True)
+            except Exception:
+                pass
+        raise RuntimeError(
+            f"Cầu nối VPN ({proxy_str}) đã mở nhưng chưa ra được internet qua card ảo ({ip_or_err}). "
+            "Kiểm tra cấu hình VPN (.ovpn / .conf) hoặc tắt app HMA Desktop nếu đang mở."
+        )
+    host_ip = None
+    try:
+        import requests as _req
+        rh = _req.get("https://api.ipify.org?format=json", timeout=5)
+        if rh.status_code == 200:
+            host_ip = rh.json().get("ip")
+    except Exception:
+        pass
+    proxy_manager.set_provider(proxy_manager.PROVIDER_HMA)
+    proxy_manager.set_proxy_enabled(True)
+    sync_res = proxy_manager.sync_all_accounts_with_homeproxy(rebalance=True)
+    try:
+        engine.close_all_sessions()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Làm mới phiên trình duyệt sau khi bật VPN riêng lỗi: %s", exc)
+    return {
+        "success": True,
+        "running": True,
+        "proxy": proxy_str,
+        "port": br["port"],
+        "adapter": br["adapter"],
+        "isolated": br["isolated"],
+        "is_admin": br["is_admin"],
+        "vpn_mode": br.get("vpn_mode") or "bridge",
+        "ovpn_filename": br.get("ovpn_filename") or "",
+        "wg_filename": br.get("wg_filename") or "",
+        "hma_ip": ip_or_err,
+        "host_ip": host_ip,
+        "split_verified": bool(host_ip and ip_or_err and host_ip != ip_or_err),
+        "assigned_accounts": sync_res.get("total_accounts", 0),
+        "message": (
+            f"Đã bật VPN riêng cho MuseAI ({proxy_str} -> IP {ip_or_err}"
+            + (f", IP gốc máy: {host_ip})" if host_ip else ")")
+        ),
+    }
+
+
+@app.get("/api/proxy/hma/status")
+async def get_hma_proxy_status(check_ip: bool = False):
+    """Kiểm tra OpenVPN/WireGuard, card mạng ảo VPN, trạng thái cô lập route, cổng bridge 127.0.0.1:18888 và IP."""
+    import proxy_manager
+    return await asyncio.to_thread(proxy_manager.get_hma_status, bool(check_ip))
+
+
+@app.post("/api/proxy/hma/enable")
+async def enable_hma_local_proxy(req: dict | None = None):
+    """Nối cầu 127.0.0.1:18888 vào card OpenVPN GUI / WireGuard đang bật sẵn: cô lập route (không fake toàn máy),
+    kiểm tra IP qua VPN rồi gán cho toàn bộ TK Muse và làm mới các phiên trình duyệt."""
+    import proxy_manager
+    req = req or {}
+    adapter_name = str(req.get("adapter_name") or "").strip()
+    isolate = bool(req.get("isolate", True))
+
+    def _do():
+        old_prov = proxy_manager.get_provider()
+        if old_prov != proxy_manager.PROVIDER_HMA:
+            proxy_manager._update_settings(hma_prev_provider=old_prov)
+        br = proxy_manager.start_hma_bridge(adapter_name=adapter_name, isolate=isolate, allow_uac=True)
+        return _finalize_local_vpn_activation(br, cleanup_on_fail=False)
+
+    try:
+        return await asyncio.to_thread(_do)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(502, str(exc)) from exc
+
+
+@app.post("/api/proxy/hma/ovpn-connect")
+async def connect_managed_openvpn(req: dict | None = None):
+    """Tự khởi chạy openvpn.exe chuẩn bằng file .ovpn ở chế độ cô lập hoàn toàn (không chạm default route/DNS
+    của Windows), gắn cầu nối 127.0.0.1:18888 và chuyển toàn bộ luồng MuseAI qua VPN."""
+    import proxy_manager
+    req = req or {}
+    ovpn_content = str(req.get("ovpn_content") or "")
+    filename = str(req.get("filename") or "").strip()
+    username = str(req.get("username") or "").strip()
+    password = str(req.get("password") or "")
+
+    def _do():
+        old_prov = proxy_manager.get_provider()
+        if old_prov != proxy_manager.PROVIDER_HMA:
+            proxy_manager._update_settings(hma_prev_provider=old_prov)
+        br = proxy_manager.start_managed_openvpn(
+            ovpn_content=ovpn_content,
+            filename=filename,
+            username=username,
+            password=password,
+        )
+        return _finalize_local_vpn_activation(br, cleanup_on_fail=True)
+
+    try:
+        return await asyncio.to_thread(_do)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(502, str(exc)) from exc
+
+
+@app.post("/api/proxy/hma/wg-connect")
+async def connect_managed_wireguard(req: dict | None = None):
+    """Chuẩn hoá file WireGuard .conf (tắt Kill-Switch WFP bằng 0.0.0.0/1 + 128.0.0.0/1, bỏ DNS),
+    khởi chạy tunnel service riêng cho MuseAI, cô lập route và nối 127.0.0.1:18888."""
+    import proxy_manager
+    req = req or {}
+    wg_content = str(req.get("wg_content") or "")
+    filename = str(req.get("filename") or "").strip()
+
+    def _do():
+        old_prov = proxy_manager.get_provider()
+        if old_prov != proxy_manager.PROVIDER_HMA:
+            proxy_manager._update_settings(hma_prev_provider=old_prov)
+        br = proxy_manager.start_managed_wireguard(
+            wg_content=wg_content,
+            filename=filename,
+        )
+        return _finalize_local_vpn_activation(br, cleanup_on_fail=True)
+
+    try:
+        return await asyncio.to_thread(_do)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(502, str(exc)) from exc
+
+
+@app.post("/api/proxy/hma/wg-prepare")
+def prepare_wireguard_config(req: dict | None = None):
+    """Chuẩn hoá file WireGuard .conf (bỏ 0.0.0.0/0 Kill-Switch WFP và DNS) để người dùng tự tải về nhập vào WireGuard GUI."""
+    import hma_proxy
+    raw = str((req or {}).get("wg_content") or "")
+    try:
+        clean_conf, info = hma_proxy.sanitize_wireguard_conf(raw)
+        return {"success": True, "clean_conf": clean_conf, "info": info}
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.post("/api/proxy/hma/disable")
+async def disable_hma_local_proxy(req: dict | None = None):
+    """Tắt cầu nối VPN riêng (và dừng openvpn.exe / WireGuard tunnel do MuseAI mở) rồi quay lại nguồn proxy trước đó."""
+    import proxy_manager
+    req = req or {}
+    restore_routes = bool(req.get("restore_routes", False))
+
+    def _do():
+        res = proxy_manager.stop_hma_bridge(restore_routes=restore_routes, stop_managed=True)
+        prev = str(proxy_manager._read_settings().get("hma_prev_provider") or "").strip().lower()
+        switched_to = None
+        if proxy_manager.get_provider() == proxy_manager.PROVIDER_HMA:
+            target = prev if prev in (proxy_manager.PROVIDER_HOMEPROXY, proxy_manager.PROVIDER_WEBSHARE, proxy_manager.PROVIDER_MANUAL) else proxy_manager.PROVIDER_HOMEPROXY
+            proxy_manager.set_provider(target)
+            switched_to = target
+            try:
+                proxy_manager.sync_all_accounts_with_homeproxy()
+            except Exception:
+                pass
+        try:
+            engine.close_all_sessions()
+        except Exception:
+            pass
+        return {
+            "success": True,
+            "running": False,
+            "switched_to": switched_to,
+            "restored_routes": res.get("restored_routes", False),
+            "stopped_ovpn": res.get("stopped_ovpn", False),
+            "stopped_wg": res.get("stopped_wg", False),
+            "message": "Đã tắt VPN riêng cho MuseAI" + (f" (chuyển lại nguồn {switched_to})" if switched_to else ""),
+        }
+
+    return await asyncio.to_thread(_do)
 
 
 @app.post("/api/proxy/sync-thinaptm")
