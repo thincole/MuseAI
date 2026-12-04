@@ -28,6 +28,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from datetime import datetime
 
 # Đảm bảo UTF-8 cho Windows console
@@ -265,7 +266,7 @@ class MuseAutoLogin:
     def __init__(self, headless: bool = False, chrome_path: str = ""):
         self.headless = headless
         self.chrome_path = chrome_path or find_chrome_path()
-        self.profile_dir = os.path.join(tempfile.gettempdir(), "muse_autologin_isolated_profile")
+        self.profile_dir = os.path.join(tempfile.gettempdir(), f"muse_autologin_{os.getpid()}_{uuid.uuid4().hex[:6]}")
         self.page: ChromiumPage | None = None
         self.dongvan_tab = None
         self.store = Store(CFG) if (Store and CFG) else None
@@ -274,9 +275,10 @@ class MuseAutoLogin:
         """Khởi động trình duyệt độc lập với Profile riêng để tránh xung đột với trình duyệt đang mở."""
         log_info(f"Đang khởi động trình duyệt Chrome ({'Ẩn danh / Headless' if self.headless else 'Hiển thị giao diện'})...")
         _wipe_dir_safe(self.profile_dir)
+        self.profile_dir = os.path.join(tempfile.gettempdir(), f"muse_autologin_{os.getpid()}_{uuid.uuid4().hex[:6]}")
         co = ChromiumOptions()
         co.set_browser_path(self.chrome_path)
-        co.set_local_port(_pick_free_local_port(9315))
+        co.set_local_port(_pick_free_local_port(0))
         co.set_user_data_path(self.profile_dir)
         co.remove_extensions()
         co.set_argument("--no-first-run")
@@ -642,8 +644,8 @@ class MuseAutoLogin:
 
             def worker_loop(wid: int):
                 nonlocal success_count, failed_count
-                port = _pick_free_local_port(9320 + wid * 5)
-                pdir = os.path.join(tempfile.gettempdir(), f"muse_cli_worker_{wid}")
+                port = _pick_free_local_port(0)
+                pdir = os.path.join(tempfile.gettempdir(), f"muse_cli_w{wid}_{os.getpid()}_{uuid.uuid4().hex[:6]}")
                 _wipe_dir_safe(pdir)
                 co = ChromiumOptions()
                 co.set_browser_path(self.chrome_path)

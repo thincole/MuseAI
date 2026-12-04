@@ -1375,6 +1375,12 @@
               <button class="btn-header" id="btnInviteCodes" onclick="collectInviteCodes(event)" style="background:rgba(168,85,247,0.15);border:1px solid #a855f7;color:#c084fc;" title="Lấy mã mời (Invite friends) của TẤT CẢ tài khoản rồi lưu ra data/invite_codes.txt dạng user|code. Giữ Shift khi bấm = lấy lại cả TK đã có mã.">
                 🎁 Lấy mã mời
               </button>
+              <div style="display:inline-flex;align-items:center;gap:4px;">
+                <button class="btn-header" id="btnResetMuse" onclick="startResetMuseAll(event)" style="background:rgba(244,63,94,0.16);border:1px solid #f43f5e;color:#fda4af;" title="Reset Muse song song nhiều luồng (bỏ qua TK đang trạng thái xanh khoẻ). Giữ Shift khi bấm để reset cả TK xanh. Bấm lại khi đang chạy để dừng.">
+                  🧹 Reset Muse
+                </button>
+                <input type="number" id="resetMuseWorkers" value="10" min="1" max="20" title="Số luồng chạy Reset Muse song song (1-20)" onchange="localStorage.setItem('reset_muse_workers', this.value)" style="width:46px;height:30px;padding:0 5px;border-radius:7px;border:1px solid rgba(244,63,94,0.45);background:#0d1117;color:#fda4af;font-size:12px;font-weight:700;text-align:center;">
+              </div>
               <button class="btn-header" id="btnDeleteLockedAccs" onclick="deleteLockedAccounts()" style="background:rgba(239,68,68,0.18);border:1px solid #ef4444;color:#f87171;" title="Xóa toàn bộ các tài khoản đang bị khoá (Muse is disconnected) khỏi hệ thống">
                 🗑 Xóa TK bị khoá
               </button>
@@ -1388,6 +1394,7 @@
           </div>
 
           <div id="accQuotaSummary" style="font-size:12.5px;margin-bottom:6px;"></div>
+          <div id="resetMuseStatusBar" style="display:none;font-size:12.5px;margin-bottom:8px;"></div>
           <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:#fbbf24;cursor:pointer;margin-bottom:10px;" title="Khi bật: không giao việc cho TK đã hết sạch token (theo lần kiểm tra hạn mức gần nhất). Mặc định TẮT vì đo thực tế các TK '0 token' vẫn render được. Nếu mọi TK đều hết token thì vẫn giao như cũ. Luôn có sẵn: nếu Muse TỪ CHỐI vì hết hạn ngạch, TK tự nghỉ 6 giờ.">
             <input type="checkbox" id="skipExhausted" onchange="saveShopeeSettings(); renderQuotaSummary(); updateShopeeThreadsHint();">
             🔋 Tự động bỏ qua TK hết token khi giao việc <span style="color:var(--text-dim);">(mặc định tắt — xem gợi ý khi rê chuột)</span>
@@ -2204,6 +2211,7 @@
     await loadShopeeSettings();
     initBrowserProtectionCollapse();
     fetchBrowserTtlStatus(); // gồm cả trạng thái Proxy thật -> nút Proxy không hiện sai lúc mới mở
+    syncResetMuseStatusOnLoad(); // khôi phục tiến độ Reset Muse nếu đang chạy nền
     fetchMachineCapacity(); // cảnh báo số luồng vượt sức máy
     setInterval(fetchMachineCapacity, 60000); // cập nhật % RAM đang dùng
 
@@ -3462,11 +3470,13 @@
         if (a.quota.checked_at) oldest = Math.min(oldest, a.quota.checked_at);
       }
     });
+    const resetDoneCount = allAccs.filter(a => !!a.muse_reset_at).length;
     const stDetails = [
       `<span style="color:#34d399;">🟢 Bật ${enabledCount}</span>`,
       runningCount ? `<span style="color:#60a5fa;">⚡ đang chạy ${runningCount}</span>` : "",
       cooldownCount ? `<span style="color:#fbbf24;">⏸ đang nghỉ ${cooldownCount}</span>` : "",
       lockedCount ? `<span style="color:#f87171;">🔒 khoá ${lockedCount}</span>` : "",
+      resetDoneCount ? `<span style="color:#fda4af;">🧹 đã Reset Muse ${resetDoneCount}</span>` : "",
       `<span style="color:#cbd5e1;">⚪ Tắt ${disabledCount}</span>`,
     ].filter(Boolean).join(" · ");
     const parts = [
@@ -3745,6 +3755,193 @@
       const r = await (await fetch("/admin/invite-codes/open", { method: "POST", headers: getHeaders() })).json();
       if (r && r.file) showToast(`Đã mở ${r.file} (${r.lines} dòng user|code)`, "info");
     } catch (e) { showToast(`Không mở được file: ${e.message}`, "danger"); }
+  }
+
+  let resetMusePollTimer = null;
+  let resetMuseRunning = false;
+
+  function _isAccountGreenHealthy(a) {
+    if (!a || a.muse_locked) return false;
+    if (a.ok !== true) return false;
+    const note = String(a.note || "").trim();
+    if (/Tác vụ gián đoạn|hết hạn ngạch|hết sạch|hết mức sử dụng|chỉ phản hồi văn bản|chặn khu vực|403 Region|Chưa xác nhận|HTTP 5|thất bại|timeout|kẹt VM|lỗi/i.test(note)) {
+      return false;
+    }
+    return true;
+  }
+
+  function _getResetMuseWorkers() {
+    const inp = document.getElementById("resetMuseWorkers");
+    const raw = parseInt((inp && inp.value) || localStorage.getItem("reset_muse_workers") || "10", 10);
+    const val = Number.isFinite(raw) ? Math.max(1, Math.min(20, raw)) : 10;
+    if (inp) inp.value = String(val);
+    return val;
+  }
+
+  function _renderResetMuseStatusBar(s) {
+    const bar = document.getElementById("resetMuseStatusBar");
+    if (!bar) return;
+    if (!s || (!s.running && !s.total)) {
+      bar.style.display = "none";
+      return;
+    }
+    const esc = (v) => String(v || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    const cur = Array.isArray(s.current) ? s.current : [];
+    const errs = Array.isArray(s.errors) ? s.errors : [];
+    const okN = Number(s.ok || 0);
+    const failN = Number(s.failed || 0);
+    const doneN = Number(s.done || 0);
+    const totalN = Number(s.total || 0);
+    const skipN = Number(s.skipped || 0);
+    const greenN = Number(s.skipped_green || 0);
+    const header = s.running
+      ? (s.stopping ? `⏹ <b>Đang dừng Reset Muse</b>` : `🧹 <b>Đang chạy Reset Muse</b>`)
+      : `🧹 <b>Kết quả Reset Muse gần nhất</b>`;
+    const curHtml = s.running && cur.length
+      ? `<div style="margin-top:4px;font-size:11.5px;color:#93c5fd;">⚡ Đang xử lý (${cur.length} luồng): ${esc(cur.slice(0, 6).join(", "))}${cur.length > 6 ? ` (+${cur.length - 6} TK)` : ""}</div>`
+      : "";
+    const errHtml = errs.length
+      ? `<div style="margin-top:4px;font-size:11.5px;color:#fca5a5;">⚠ Lỗi gần nhất: ${esc(errs[errs.length - 1])}</div>`
+      : "";
+    const closeBtn = s.running
+      ? ""
+      : `<button class="btn-tiny" onclick="document.getElementById('resetMuseStatusBar').style.display='none'" style="margin-left:auto;padding:1px 7px;">✕</button>`;
+    bar.style.display = "block";
+    bar.innerHTML = `
+      <div style="background:rgba(244,63,94,0.08);border:1px solid rgba(244,63,94,0.35);border-radius:8px;padding:8px 12px;">
+        <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:center;">
+          ${header}
+          <span>Tiến độ: <b>${doneN}/${totalN}</b></span>
+          <span style="color:#34d399;font-weight:700;">✓ Đã reset thành công: ${okN}</span>
+          <span style="color:#f87171;font-weight:700;">✗ Lỗi: ${failN}</span>
+          ${greenN ? `<span style="color:#6ee7b7;">⏭ Bỏ qua TK xanh: ${greenN}</span>` : ""}
+          ${skipN ? `<span style="color:#fbbf24;">⏹ Dừng bỏ qua: ${skipN}</span>` : ""}
+          ${closeBtn}
+        </div>
+        ${curHtml}
+        ${errHtml}
+      </div>
+    `;
+  }
+
+  function _renderResetMuseBtn(s) {
+    const btn = document.getElementById("btnResetMuse");
+    if (btn) {
+      if (s && s.running) {
+        resetMuseRunning = true;
+        const activeN = Array.isArray(s.current) ? s.current.length : 0;
+        if (s.stopping) {
+          btn.innerText = `⏹ Đang dừng ${s.done}/${s.total} (✓${s.ok} ✗${s.failed})`;
+        } else {
+          btn.innerText = `⏹ Reset Muse ${s.done}/${s.total} · ⚡${activeN} luồng (✓${s.ok} ✗${s.failed})`;
+        }
+      } else {
+        resetMuseRunning = false;
+        btn.innerText = "🧹 Reset Muse";
+      }
+    }
+    _renderResetMuseStatusBar(s);
+  }
+
+  function _startResetMusePolling() {
+    if (resetMusePollTimer) clearInterval(resetMusePollTimer);
+    resetMusePollTimer = setInterval(async () => {
+      try {
+        const res = await fetch("/admin/reset-muse/status", { headers: getHeaders() });
+        if (!res.ok) return;
+        const s = await res.json();
+        _renderResetMuseBtn(s);
+        loadAccounts();
+        if (!s.running) {
+          clearInterval(resetMusePollTimer);
+          resetMusePollTimer = null;
+          const skippedPart = s.skipped ? `, dừng bỏ qua ${s.skipped}` : "";
+          const greenPart = s.skipped_green ? `, bỏ qua ${s.skipped_green} TK xanh` : "";
+          const errHint = (s.errors && s.errors.length) ? ` — lỗi gần nhất: ${s.errors[s.errors.length - 1]}` : "";
+          showToast(
+            `🧹 Reset Muse xong: ${s.ok}/${s.total} TK về trang chủ trắng (${s.failed} lỗi${skippedPart}${greenPart})${errHint}`,
+            s.failed ? "warning" : "success"
+          );
+        }
+      } catch (_) { /* thử lại nhịp sau */ }
+    }, 2500);
+  }
+
+  async function syncResetMuseStatusOnLoad() {
+    try {
+      const savedW = localStorage.getItem("reset_muse_workers");
+      const inp = document.getElementById("resetMuseWorkers");
+      if (inp && savedW) inp.value = String(Math.max(1, Math.min(20, parseInt(savedW, 10) || 10)));
+      const res = await fetch("/admin/reset-muse/status", { headers: getHeaders() });
+      if (!res.ok) return;
+      const s = await res.json();
+      _renderResetMuseBtn(s);
+      if (s && s.running) _startResetMusePolling();
+    } catch (_) {}
+  }
+
+  async function startResetMuseAll(ev) {
+    if (resetMuseRunning) {
+      try {
+        const res = await fetch("/admin/reset-muse/stop", { method: "POST", headers: getHeaders() });
+        const d = await res.json().catch(() => ({}));
+        if (d.stopping) {
+          const btn = document.getElementById("btnResetMuse");
+          if (btn) btn.innerText = "⏹ Đang dừng Reset Muse...";
+          showToast("Đã gửi lệnh dừng Reset Muse (chờ các TK đang dở hoàn tất)...", "info");
+        }
+      } catch (e) {
+        showToast(`Lỗi dừng Reset Muse: ${e.message}`, "danger");
+      }
+      return;
+    }
+
+    const skipGreen = !(ev && ev.shiftKey);
+    const workers = _getResetMuseWorkers();
+    const eligible = (cachedAccounts || []).filter(a => !a.muse_locked && a.cookie_count !== 0);
+    const greenSkipped = skipGreen ? eligible.filter(_isAccountGreenHealthy).length : 0;
+    const targets = skipGreen ? eligible.filter(a => !_isAccountGreenHealthy(a)) : eligible;
+
+    if (!targets.length) {
+      showToast(
+        greenSkipped
+          ? `Tất cả ${greenSkipped} TK đang ở trạng thái xanh khoẻ — không có TK nào cần Reset Muse (giữ Shift + bấm nếu vẫn muốn reset).`
+          : "Chưa có tài khoản hợp lệ nào để Reset Muse!",
+        "info"
+      );
+      return;
+    }
+    const skipLine = skipGreen && greenSkipped ? `Bỏ qua ${greenSkipped} TK đang trạng thái xanh khoẻ.\n` : "";
+    if (!confirm(
+      `Reset Muse cho ${targets.length} tài khoản (${workers} luồng song song)?\n${skipLine}\n` +
+      `Phần mềm sẽ tự vào từng TK -> Trang chủ -> Settings -> Data controls -> Reset Muse -> nhập xác nhận -> bấm Reset và chờ về trang chủ trắng tinh.\n` +
+      `Bấm lại nút khi đang chạy để dừng giữa chừng.`
+    )) return;
+
+    try {
+      const res = await fetch("/admin/reset-muse/start", {
+        method: "POST",
+        headers: { ...getHeaders(), "Content-Type": "application/json" },
+        body: JSON.stringify({ workers, skip_green: skipGreen })
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showToast(`Không bắt đầu được Reset Muse: ${d.detail || res.status}`, "danger");
+        return;
+      }
+      if (!d.started && !d.running) {
+        showToast(d.message || "Không bắt đầu được Reset Muse", "warning");
+        return;
+      }
+      _renderResetMuseBtn(d);
+      showToast(
+        `🧹 Bắt đầu Reset Muse cho ${d.total} TK (${d.workers || workers} luồng song song${d.skipped_green ? `, bỏ qua ${d.skipped_green} TK xanh` : ""})...`,
+        "info"
+      );
+      _startResetMusePolling();
+    } catch (e) {
+      showToast(`Lỗi bắt đầu Reset Muse: ${e.message}`, "danger");
+    }
   }
 
   async function openAccountBrowser(aid) {

@@ -25,6 +25,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from datetime import datetime, timedelta
 
 # Đảm bảo UTF-8 cho Windows
@@ -464,24 +465,61 @@ def _pick_free_local_port(preferred: int = 0) -> int:
         return int(s.getsockname()[1])
 
 
+_GUI_PROFILE_ROOT = os.path.join(tempfile.gettempdir(), "muse_gui_profiles")
+
+
 def _cleanup_stale_drission_temp(max_age_sec: int = 1800) -> int:
-    """Dọn các thư mục rác %TEMP%\\DrissionPage\\autoPortData\\* cũ bị rò từ phiên trước (bỏ qua thư mục đang khóa)."""
+    """Dọn các thư mục profile tạm cũ (DrissionPage autoPortData + muse_gui_profiles + muse_gui_worker_*)
+    bị sót từ phiên trước (bỏ qua thư mục đang bị tiến trình sống khóa)."""
     removed = 0
-    auto_dir = os.path.join(tempfile.gettempdir(), "DrissionPage", "autoPortData")
-    if not os.path.isdir(auto_dir):
-        return 0
     cutoff = time.time() - max(60, int(max_age_sec))
+    tmp_root = tempfile.gettempdir()
+
+    # 1. Thư mục autoPortData cũ do DrissionPage rò rỉ trước đây
+    auto_dir = os.path.join(tmp_root, "DrissionPage", "autoPortData")
+    if os.path.isdir(auto_dir):
+        try:
+            for entry in os.scandir(auto_dir):
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+                try:
+                    if entry.stat(follow_symlinks=False).st_mtime < cutoff:
+                        shutil.rmtree(entry.path, ignore_errors=True)
+                        if not os.path.exists(entry.path):
+                            removed += 1
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
+    # 2. Thư mục con cũ trong %TEMP%\muse_gui_profiles (chỉ xóa của PID cũ đã thoát hoặc quá cũ)
+    my_pid_tag = f"_{os.getpid()}_"
+    if os.path.isdir(_GUI_PROFILE_ROOT):
+        try:
+            for entry in os.scandir(_GUI_PROFILE_ROOT):
+                if not entry.is_dir(follow_symlinks=False) or my_pid_tag in entry.name:
+                    continue
+                try:
+                    if entry.stat(follow_symlinks=False).st_mtime < cutoff:
+                        shutil.rmtree(entry.path, ignore_errors=True)
+                        if not os.path.exists(entry.path):
+                            removed += 1
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
+    # 3. Thư mục muse_gui_worker_* cũ còn sót lại
     try:
-        for entry in os.scandir(auto_dir):
-            if not entry.is_dir(follow_symlinks=False):
-                continue
-            try:
-                if entry.stat(follow_symlinks=False).st_mtime < cutoff:
-                    shutil.rmtree(entry.path, ignore_errors=True)
-                    if not os.path.exists(entry.path):
-                        removed += 1
-            except OSError:
-                pass
+        for entry in os.scandir(tmp_root):
+            if entry.is_dir(follow_symlinks=False) and entry.name.startswith("muse_gui_worker_"):
+                try:
+                    if entry.stat(follow_symlinks=False).st_mtime < cutoff:
+                        shutil.rmtree(entry.path, ignore_errors=True)
+                        if not os.path.exists(entry.path):
+                            removed += 1
+                except OSError:
+                    pass
     except OSError:
         pass
     return removed
@@ -510,12 +548,18 @@ class LoginWorker(threading.Thread):
         self.chrome_path = chrome_path
         self.delay_between = delay_between
         self.proxy_str = proxy_str
-        self.profile_dir = os.path.join(tempfile.gettempdir(), f"muse_gui_worker_{worker_id}")
+        self.profile_dir = self._fresh_profile_dir()
         self.port = 9310 + worker_id * 5
         self.daemon = True
 
+    def _fresh_profile_dir(self) -> str:
+        """Tạo thư mục profile riêng cho mỗi lần mở Chrome (không bao giờ đụng khóa với Chrome cũ còn sót)."""
+        os.makedirs(_GUI_PROFILE_ROOT, exist_ok=True)
+        return os.path.join(_GUI_PROFILE_ROOT, f"w{self.worker_id}_{os.getpid()}_{uuid.uuid4().hex[:6]}")
+
     def _build_options(self, prof: dict | None = None) -> "ChromiumOptions":
-        self.port = _pick_free_local_port(self.port)
+        self.port = _pick_free_local_port(0)
+        self.profile_dir = self._fresh_profile_dir()
         co = ChromiumOptions()
         co.set_browser_path(self.chrome_path)
         co.set_local_port(self.port)
@@ -580,6 +624,7 @@ class LoginWorker(threading.Thread):
                 page = ChromiumPage(co)
                 break
             except Exception as exc:
+                self._wipe_profile()
                 if attempt >= 3:
                     raise
                 self.controller.log(f"[Luồng {self.worker_id}] Khởi động Chrome lần {attempt} chưa thành công ({exc}), thử lại...")

@@ -2883,6 +2883,233 @@ def reset_all_accounts_api(_=Depends(admin_auth)):
     return {"ok": True, "reset_count": count, "alive_count": store.get_alive_accounts_count()}
 
 
+# ---------- Reset Muse (Settings -> Data controls -> Reset Muse -> nhập 'Muse' -> Reset) ----------
+_RESET_MUSE_JOB: dict = {
+    "running": False,
+    "stopping": False,
+    "total": 0,
+    "done": 0,
+    "ok": 0,
+    "failed": 0,
+    "skipped": 0,
+    "skipped_green": 0,
+    "workers": 10,
+    "started_at": 0,
+    "finished_at": 0,
+    "current": [],
+    "errors": [],
+}
+_RESET_MUSE_LOCK = threading.Lock()
+_RESET_MUSE_STOP = threading.Event()
+_RESET_MUSE_WARN_RE = re.compile(
+    r"Tác vụ gián đoạn|hết hạn ngạch|hết sạch|hết mức sử dụng|chỉ phản hồi văn bản|"
+    r"chặn khu vực|403 Region|Chưa xác nhận|HTTP 5|thất bại|timeout|kẹt VM|lỗi",
+    re.I,
+)
+
+
+def _is_account_green_healthy(acc: dict) -> bool:
+    """TK đang ở trạng thái xanh khoẻ (VD: 'Phiên hợp lệ · Tự động duy trì', 'Phiên hợp lệ · Sẵn sàng',
+    'Đã Reset Muse về trang chủ trắng') -> bỏ qua không cần Reset Muse."""
+    if not acc or acc.get("muse_locked"):
+        return False
+    if acc.get("ok") is not True:
+        return False
+    note = str(acc.get("note") or "").strip()
+    if _RESET_MUSE_WARN_RE.search(note):
+        return False
+    return True
+
+
+def _reset_one_muse_account(acc: dict) -> dict:
+    """Thực hiện Reset Muse cho 1 tài khoản qua phiên worker riêng + proxy cố định của TK đó."""
+    aid = acc["id"]
+    label = acc.get("label") or aid
+    if not acc.get("cookies"):
+        return {"ok": False, "error": "Tài khoản chưa có cookie"}
+    try:
+        engine.close_session_for_account(aid)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        engine.start()
+        res = engine.reset_muse_worker(
+            cookies=acc["cookies"],
+            expires=acc.get("cookies_exp"),
+            account_id=aid,
+            agent_name="Muse",
+            timeout=90,
+            reset_wait_timeout=95,
+        )
+        now_ts = int(time.time())
+        live = res.get("cookies") or {}
+        upd: dict[str, Any] = {
+            "muse_reset_at": now_ts,
+            "note": "Đã Reset Muse về trang chủ trắng",
+            "ok": True,
+        }
+        if live:
+            cur = dict(acc.get("cookies") or {})
+            new_vals = {k: v["value"] for k, v in live.items() if isinstance(v, dict) and v.get("value")}
+            exps = dict(acc.get("cookies_exp") or {})
+            exps.update({k: v["expires"] for k, v in live.items()
+                         if isinstance(v, dict) and _pos(v.get("expires"))})
+            if new_vals:
+                upd["cookies"] = {**cur, **new_vals}
+                upd["cookies_exp"] = exps
+                upd["synced_at"] = now_ts
+        store.update_account(aid, **upd)
+        try:
+            engine.close_session_for_account(aid)
+        except Exception:  # noqa: BLE001
+            pass
+        log.info("🧹 [Reset Muse] %s -> thành công (về %s)", label, res.get("url") or "https://muse.ai/")
+        return {"ok": True, "url": res.get("url") or "https://muse.ai/", "reset_at": now_ts}
+    except MuseAccountDisconnectedError as exc:
+        msg = str(exc)[:200]
+        if getattr(exc, "kind", "") == "disconnected":
+            store.set_locked(aid, True, msg)
+        log.warning("🧹 [Reset Muse] %s -> lỗi tài khoản: %s", label, msg)
+        return {"ok": False, "error": msg}
+    except Exception as exc:  # noqa: BLE001
+        msg = f"{type(exc).__name__}: {str(exc)[:180]}"
+        log.warning("🧹 [Reset Muse] %s -> lỗi: %s", label, msg)
+        return {"ok": False, "error": msg}
+
+
+def _reset_muse_job(ids: list[str], workers: int):
+    import concurrent.futures
+
+    def one(aid: str):
+        if _RESET_MUSE_STOP.is_set():
+            with _RESET_MUSE_LOCK:
+                _RESET_MUSE_JOB["skipped"] += 1
+            return
+        acc = store.get_account(aid)
+        if not acc:
+            with _RESET_MUSE_LOCK:
+                _RESET_MUSE_JOB["done"] += 1
+                _RESET_MUSE_JOB["failed"] += 1
+            return
+        label = acc.get("label") or aid
+        with _RESET_MUSE_LOCK:
+            if _RESET_MUSE_STOP.is_set():
+                _RESET_MUSE_JOB["skipped"] += 1
+                return
+            _RESET_MUSE_JOB["current"].append(label)
+        ok = False
+        err_msg = ""
+        try:
+            res = _reset_one_muse_account(acc)
+            ok = bool(res.get("ok"))
+            err_msg = str(res.get("error") or "")
+        finally:
+            with _RESET_MUSE_LOCK:
+                _RESET_MUSE_JOB["done"] += 1
+                _RESET_MUSE_JOB["ok" if ok else "failed"] += 1
+                if not ok and err_msg:
+                    _RESET_MUSE_JOB["errors"].append(f"{label}: {err_msg}")
+                    if len(_RESET_MUSE_JOB["errors"]) > 20:
+                        _RESET_MUSE_JOB["errors"] = _RESET_MUSE_JOB["errors"][-20:]
+                if label in _RESET_MUSE_JOB["current"]:
+                    _RESET_MUSE_JOB["current"].remove(label)
+
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+            list(ex.map(one, ids))
+    finally:
+        with _RESET_MUSE_LOCK:
+            _RESET_MUSE_JOB["running"] = False
+            _RESET_MUSE_JOB["stopping"] = False
+            _RESET_MUSE_JOB["finished_at"] = int(time.time())
+            log.info(
+                "🧹 [Reset Muse] Hoàn tất: %d/%d thành công, %d lỗi, %d bỏ qua",
+                _RESET_MUSE_JOB["ok"], _RESET_MUSE_JOB["total"],
+                _RESET_MUSE_JOB["failed"], _RESET_MUSE_JOB["skipped"],
+            )
+
+
+@app.post("/admin/reset-muse/start")
+def start_reset_muse_all(req: dict | None = None, _=Depends(admin_auth)):
+    """Chạy nền Reset Muse (Settings -> Data controls -> Reset Muse) song song nhiều luồng.
+    Mặc định bỏ qua các TK đang ở trạng thái xanh khoẻ (skip_green=True); truyền skip_green=False để chạy cả TK xanh."""
+    req = req or {}
+    with _RESET_MUSE_LOCK:
+        if _RESET_MUSE_JOB["running"]:
+            return {"started": False, "message": "Đang chạy Reset Muse, chờ xong hoặc bấm Dừng", **_RESET_MUSE_JOB}
+        req_ids = req.get("account_ids")
+        req_set = set(req_ids) if isinstance(req_ids, list) and req_ids else None
+        skip_green = bool(req.get("skip_green", True))
+        ids = []
+        skipped_green = 0
+        for a in store.list_accounts():
+            if req_set is not None and a["id"] not in req_set:
+                continue
+            if a.get("muse_locked") or int(a.get("cookie_count") or 0) <= 0:
+                continue
+            if skip_green and _is_account_green_healthy(a):
+                skipped_green += 1
+                continue
+            ids.append(a["id"])
+        if not ids:
+            msg = (
+                f"Tất cả {skipped_green} tài khoản đang ở trạng thái xanh — không có TK nào cần Reset Muse"
+                if skipped_green else "Không có tài khoản hợp lệ nào để Reset Muse"
+            )
+            return {"started": False, "total": 0, "skipped_green": skipped_green, "message": msg}
+        workers = max(1, min(20, int(req.get("workers") or 10)))
+        _RESET_MUSE_STOP.clear()
+        _RESET_MUSE_JOB.update(
+            running=True,
+            stopping=False,
+            total=len(ids),
+            done=0,
+            ok=0,
+            failed=0,
+            skipped=0,
+            skipped_green=skipped_green,
+            workers=workers,
+            started_at=int(time.time()),
+            finished_at=0,
+            current=[],
+            errors=[],
+        )
+    threading.Thread(target=_reset_muse_job, args=(ids, workers), daemon=True, name="reset-muse-job").start()
+    return {"started": True, **_RESET_MUSE_JOB}
+
+
+@app.post("/admin/reset-muse/stop")
+def stop_reset_muse_all(_=Depends(admin_auth)):
+    """Dừng giữa chừng tiến trình Reset Muse hàng loạt (các TK đang chạy dở sẽ hoàn tất rồi dừng)."""
+    with _RESET_MUSE_LOCK:
+        if not _RESET_MUSE_JOB["running"]:
+            return {"ok": True, "running": False}
+        _RESET_MUSE_STOP.set()
+        _RESET_MUSE_JOB["stopping"] = True
+        return {"ok": True, "running": True, "stopping": True}
+
+
+@app.get("/admin/reset-muse/status")
+def reset_muse_status(_=Depends(admin_auth)):
+    with _RESET_MUSE_LOCK:
+        return {
+            **_RESET_MUSE_JOB,
+            "current": list(_RESET_MUSE_JOB["current"]),
+            "errors": list(_RESET_MUSE_JOB["errors"]),
+        }
+
+
+@app.post("/admin/accounts/{aid}/reset-muse")
+async def reset_single_muse_account(aid: str, _=Depends(admin_auth)):
+    """Reset Muse cho 1 tài khoản cụ thể."""
+    acc = store.get_account(aid)
+    if not acc:
+        raise HTTPException(404, "Tài khoản không tồn tại")
+    if not acc.get("cookies"):
+        raise HTTPException(400, "Tài khoản chưa có cookie")
+    return await asyncio.to_thread(_reset_one_muse_account, acc)
+
+
 @app.post("/admin/accounts/{aid}/quota-check")
 async def check_account_quota(aid: str, _=Depends(admin_auth)):
     """Đọc hạn mức (gói / % tuần / token phụ còn lại) của 1 tài khoản bằng PHIÊN WORKER RIÊNG đi qua proxy cố định

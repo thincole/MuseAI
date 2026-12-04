@@ -896,18 +896,19 @@ class MuseEngine:
                 except Exception:  # noqa: BLE001
                     pass
 
-    def read_cookies(self) -> dict[str, dict]:
+    def read_cookies(self, page: CDP | None = None) -> dict[str, dict]:
         """从当前页面读回 cookie（**包含 httpOnly**，这是网页 JS 做不到的）。
 
         返回 {name: {"value":..., "expires": unix秒 或 -1}}。
         用途：muse.ai 在访问时会续期部分 cookie，生成完读回来写进账号池，
         账号就不容易过期。
         """
-        if not self.page:
+        target_page = page or self.page
+        if not target_page:
             return {}
         try:
-            msg = self.page.send("Network.getCookies",
-                                 {"urls": [self.cfg.site_url]}, timeout=20)
+            msg = target_page.send("Network.getCookies",
+                                   {"urls": [self.cfg.site_url]}, timeout=20)
         except Exception:  # noqa: BLE001
             return {}
         out: dict[str, dict] = {}
@@ -1076,20 +1077,30 @@ class MuseEngine:
     #   Weekly limit resets on Sep 30
     #   1% used
     #   Additional tokens / Never expires / 0% used (2B tokens left)
+    def _get_ui_input_lock(self) -> threading.Lock:
+        lock = getattr(self, "_ui_input_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._ui_input_lock = lock
+        return lock
+
     def _click_point(self, x: int, y: int, page=None):
         p = page or self.page
         # Tab worker (Browser Context riêng) cần được đưa lên trước + di chuột thì menu mới nhận cú bấm
         # (headless nên không làm nhảy cửa sổ nào trên màn hình).
-        try:
-            p.send("Page.bringToFront")
-        except Exception:  # noqa: BLE001
-            pass
-        p.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
-        time.sleep(0.3)
-        for t in ("mousePressed", "mouseReleased"):
-            p.send("Input.dispatchMouseEvent",
-                   {"type": t, "x": x, "y": y,
-                    "button": "left", "clickCount": 1})
+        # Khoá nhẹ quanh cửa sổ bringToFront+click (~0.15s) để 10-20 luồng Reset/Quota song song trên cùng
+        # Chrome shard không cướp focus của nhau giữa mouseMoved và mousePressed.
+        with self._get_ui_input_lock():
+            try:
+                p.send("Page.bringToFront")
+            except Exception:  # noqa: BLE001
+                pass
+            p.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
+            time.sleep(0.15)
+            for t in ("mousePressed", "mouseReleased"):
+                p.send("Input.dispatchMouseEvent",
+                       {"type": t, "x": x, "y": y,
+                        "button": "left", "clickCount": 1})
 
     _CLICK_JS = (
         "(function(){var sel=%s;"
@@ -1201,6 +1212,434 @@ class MuseEngine:
             out["extra_expires"] = "never"
         out["found"] = bool(out.get("plan") or "weekly_used_pct" in out)
         return out
+
+    # ---------------- Reset Muse (Settings -> Data controls -> Reset Muse) ----------------
+    def reset_muse_worker(
+        self,
+        cookies: dict,
+        expires: dict | None = None,
+        account_id: str | None = None,
+        agent_name: str = "Muse",
+        timeout: int = 90,
+        reset_wait_timeout: int = 95,
+    ) -> dict:
+        """Mở phiên worker riêng (đi qua proxy cố định của TK), vào trang chủ muse.ai ->
+        Settings -> Data controls -> Reset Muse -> nhập 'Muse' -> bấm Reset và chờ về trang chủ trắng tinh.
+        Trả về {"ok": True, "url": ..., "agent_name": ..., "cookies": ...} hoặc raise lỗi chi tiết."""
+        sess = self.create_worker_session(
+            cookies=cookies,
+            expires=expires,
+            account_id=account_id,
+            timeout=timeout,
+            ttl_seconds=300,
+            max_tasks=1,
+        )
+        try:
+            return self._perform_reset_muse(
+                sess.page,
+                agent_name=agent_name,
+                reset_wait_timeout=reset_wait_timeout,
+            )
+        finally:
+            try:
+                sess.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _perform_reset_muse(self, p: CDP, agent_name: str = "Muse", reset_wait_timeout: int = 95) -> dict:
+        """Thực thi chuỗi Reset Muse trên trang CDP đã đăng nhập bằng cookie."""
+        # 1) Về trang chủ https://muse.ai/ và chờ React hydrate + hiện nút Settings
+        try:
+            cur_path = p.js("location.pathname") or ""
+        except Exception:
+            cur_path = ""
+        if cur_path != "/":
+            p.send("Page.navigate", {"url": "https://muse.ai/"})
+
+        t_home = time.time() + 45.0
+        hydrated = False
+        while time.time() < t_home:
+            time.sleep(0.6)
+            try:
+                raw = p.js(
+                    "(function(){"
+                    "var t=(document.body&&document.body.innerText)||'';"
+                    "if(/Muse is disconnected|disconnected Muse to protect/i.test(t))return JSON.stringify({err:'disconnected'});"
+                    "if(/(^|[.])instagram[.]com$/i.test(location.hostname)||/redirect-cycle/i.test(location.href))return JSON.stringify({err:'login'});"
+                    "var h=document.querySelector('[data-hatch-shell-hydration-state]');"
+                    "var hyd=h?h.getAttribute('data-hatch-shell-hydration-state'):null;"
+                    "var sb=[...document.querySelectorAll('button[aria-label=\"Settings\"],button[aria-label=\"Cài đặt\"]')]"
+                    ".filter(function(x){return x.offsetParent!==null;})[0];"
+                    "return JSON.stringify({hyd:hyd,hasSb:!!sb,hasTa:!!document.querySelector('textarea'),url:location.href});"
+                    "})()"
+                )
+                st = _parse_js_json(raw)
+            except Exception:
+                continue
+            if st.get("err") == "disconnected":
+                err = MuseAccountDisconnectedError(
+                    'Muse đã ngắt kết nối TK này ("Muse is disconnected") — không thể Reset Muse')
+                err.kind = "disconnected"
+                raise err
+            if st.get("err") == "login":
+                err = MuseAccountDisconnectedError(
+                    "Phiên TK hết hạn: Muse yêu cầu đăng nhập lại — cần lấy cookie mới")
+                err.kind = "login"
+                raise err
+            if st.get("hasSb") and st.get("hasTa") and st.get("hyd") in (None, "hydrated"):
+                hydrated = True
+                break
+        if not hydrated:
+            raise MuseGenerationError("Trang chủ muse.ai chưa tải xong hoặc chưa hydrate nút Settings")
+        time.sleep(0.8)
+
+        # 2) Bấm nút Settings góc trái dưới -> chọn mục Settings trong menu bật ra
+        menu_pt = None
+        for _ in range(5):
+            raw_sb = p.js(
+                "(function(){"
+                "var b=[...document.querySelectorAll('button[aria-label=\"Settings\"],button[aria-label=\"Cài đặt\"]')]"
+                ".filter(function(x){return x.offsetParent!==null;})[0];"
+                "if(!b)return null;var r=b.getBoundingClientRect();"
+                "return JSON.stringify({x:Math.round(r.x+r.width/2),y:Math.round(r.y+r.height/2)});})()"
+            )
+            if isinstance(raw_sb, str):
+                sb_pt = json.loads(raw_sb)
+                self._click_point(sb_pt["x"], sb_pt["y"], p)
+            for _ in range(8):
+                time.sleep(0.45)
+                raw_mi = p.js(
+                    "(function(){"
+                    "var e=[...document.querySelectorAll('[role=menuitem]')]"
+                    ".find(function(x){return x.offsetParent!==null&&/^(Settings|Cài đặt)/i.test((x.innerText||'').trim());});"
+                    "if(!e){"
+                    "  var els=[...document.querySelectorAll('div,span,li,button')].filter(function(x){"
+                    "    var t=(x.textContent||'').trim();"
+                    "    return x.offsetParent!==null&&(t==='Settings'||t==='Cài đặt')"
+                    "      &&x.getAttribute('aria-label')!=='Settings'&&x.getAttribute('aria-label')!=='Cài đặt'"
+                    "      &&x.children.length<=3;});"
+                    "  e=els.length?els[els.length-1]:null;"
+                    "}"
+                    "if(!e)return null;var r=e.getBoundingClientRect();"
+                    "return JSON.stringify({x:Math.round(r.x+r.width/2),y:Math.round(r.y+r.height/2)});})()"
+                )
+                if isinstance(raw_mi, str):
+                    menu_pt = json.loads(raw_mi)
+                    break
+            if menu_pt:
+                break
+            time.sleep(1.2)
+        if not menu_pt:
+            raise MuseGenerationError("Không mở được menu Settings trên trang chủ Muse")
+        self._click_point(menu_pt["x"], menu_pt["y"], p)
+
+        # 3) Chọn "Data controls" / "Kiểm soát dữ liệu" trong Settings modal.
+        # Lưu ý: Muse hiển thị bản khung skeleton trước trong khi tải chunk Settings thật (~815KB qua proxy),
+        # nút skeleton có onClick rỗng nên cần lặp bấm tới khi data-active="true" hoặc panel Data controls hiện ra.
+        dc_opened = False
+        t_dc = time.time() + 30.0
+        while time.time() < t_dc:
+            time.sleep(1.0)
+            raw_dc = p.js(
+                "(function(){"
+                "var dlgs=[...document.querySelectorAll('[role=dialog],[aria-modal=true]')];"
+                "var d=dlgs.length?dlgs[dlgs.length-1]:null;"
+                "if(!d)return JSON.stringify({open:false});"
+                "var dc=[...d.querySelectorAll('button,[role=tab],a')].find(function(x){"
+                "  return x.offsetParent!==null&&/^(Data controls|Data control|Kiểm soát dữ liệu|Quản lý dữ liệu)$/i.test((x.innerText||'').trim());});"
+                "var active=dc?dc.getAttribute('data-active'):null;"
+                "var txt=d.innerText||'';"
+                "var hasPanel=/Your privacy is important|Export your information|Import memory|Permanently deletes your|Reset Muse|Đặt lại Muse/i.test(txt);"
+                "var r=dc?dc.getBoundingClientRect():null;"
+                "return JSON.stringify({open:true,active:active,hasPanel:hasPanel,"
+                "pt:r?{x:Math.round(r.x+r.width/2),y:Math.round(r.y+r.height/2)}:null});})()"
+            )
+            st_dc = _parse_js_json(raw_dc)
+            if st_dc.get("active") == "true" or st_dc.get("hasPanel"):
+                dc_opened = True
+                break
+            if st_dc.get("pt"):
+                self._click_point(st_dc["pt"]["x"], st_dc["pt"]["y"], p)
+        if not dc_opened:
+            raise MuseGenerationError("Không chuyển được sang mục Data controls trong Settings")
+
+        # 4) Tìm và bấm "Reset Muse" (nút màu đỏ span.text-text-destructive nằm trong div[role=button]).
+        # QUAN TRỌNG: tìm span.text-text-destructive TRƯỚC rồi leo lên closest('[role=button],button') để
+        # không bấm nhầm div bọc ngoài; đồng thời lặp bấm tới khi gatewayUrl sẵn sàng và hộp thoại xác nhận bật ra.
+        confirm_dlg = None
+        t_rm = time.time() + 30.0
+        while time.time() < t_rm:
+            raw_conf = p.js(
+                "(function(){"
+                "var dlgs=[...document.querySelectorAll('[role=dialog],[role=alertdialog],[aria-modal=true]')];"
+                "var cd=[...dlgs].reverse().find(function(d){"
+                "  var inp=d.querySelector('input:not([type=file]):not([type=hidden])');"
+                "  if(!inp||inp.offsetParent===null)return false;"
+                "  var t=d.innerText||'';"
+                "  return /cannot be undone|permanently delete|agent.?s name|confirm the reset|reset|không thể hoàn tác|đặt lại/i.test(t);"
+                "});"
+                "if(cd){"
+                "  var inp=cd.querySelector('input:not([type=file]):not([type=hidden])');"
+                "  var ir=inp.getBoundingClientRect();"
+                "  var txt=cd.innerText||'';"
+                "  var lines=txt.split('\\n').map(function(s){return s.trim();}).filter(Boolean);"
+                "  return JSON.stringify({confirmOpen:true,title:lines[0]||'',text:txt.slice(0,500),"
+                "    placeholder:inp.placeholder||'',"
+                "    inp:{x:Math.round(ir.x+ir.width/2),y:Math.round(ir.y+ir.height/2)}});"
+                "}"
+                "var sd=dlgs.length?dlgs[dlgs.length-1]:null;"
+                "if(!sd)return JSON.stringify({confirmOpen:false,found:false});"
+                "var sp=[...sd.querySelectorAll('span.text-text-destructive,[class*=\"destructive\"]')].find(function(e){"
+                "  if(e.offsetParent===null)return false;"
+                "  var t=(e.innerText||'').trim();"
+                "  return /^(reset\\s+\\S+|đặt lại\\s+\\S+)$/i.test(t)&&t.length<40;});"
+                "if(!sp){"
+                "  sp=[...sd.querySelectorAll('button,[role=button]')].find(function(e){"
+                "    if(e.offsetParent===null)return false;"
+                "    var t=(e.innerText||'').trim();"
+                "    return /^(reset\\s+\\S+|đặt lại\\s+\\S+)$/i.test(t)&&t.length<40;});"
+                "}"
+                "if(!sp)return JSON.stringify({confirmOpen:false,found:false});"
+                "var row=sp.closest('[role=button],button')||sp;"
+                "try{row.scrollIntoView({block:'center'});}catch(e){}"
+                "var r=row.getBoundingClientRect();"
+                "return JSON.stringify({confirmOpen:false,found:true,txt:(sp.innerText||'').trim(),"
+                "  pt:{x:Math.round(r.x+r.width/2),y:Math.round(r.y+r.height/2)}});})()"
+            )
+            st_rm = _parse_js_json(raw_conf)
+            if st_rm.get("confirmOpen"):
+                confirm_dlg = st_rm
+                break
+            if st_rm.get("found") and st_rm.get("pt"):
+                self._click_point(st_rm["pt"]["x"], st_rm["pt"]["y"], p)
+                time.sleep(0.7)
+                # Dự phòng click DOM trực tiếp trên div[role=button] nếu dialog chưa hiện
+                p.js(
+                    "(function(){"
+                    "var dlgs=[...document.querySelectorAll('[role=dialog],[role=alertdialog],[aria-modal=true]')];"
+                    "if(dlgs.some(function(d){return !!d.querySelector('input:not([type=file]):not([type=hidden])');}))return;"
+                    "var sd=dlgs[dlgs.length-1];if(!sd)return;"
+                    "var sp=[...sd.querySelectorAll('span.text-text-destructive,[class*=\"destructive\"]')].find(function(e){"
+                    "  return e.offsetParent!==null&&/^(reset\\s+\\S+|đặt lại\\s+\\S+)$/i.test((e.innerText||'').trim());});"
+                    "var row=sp?(sp.closest('[role=button],button')||sp):null;"
+                    "if(row)row.click();})()"
+                )
+            time.sleep(0.7)
+        if not confirm_dlg:
+            raise MuseGenerationError("Không tìm thấy nút 'Reset Muse' hoặc hộp thoại xác nhận không bật ra")
+
+        # 5) Nhập đúng chuỗi xác nhận (Muse có 2 mẫu hộp thoại: yêu cầu nhập "Muse"/tên agent HOẶC nhập "Reset")
+        # rồi bấm nút Reset đỏ khi nút đã mở khoá.
+        expected_name = (agent_name or "Muse").strip() or "Muse"
+        dlg_text = str(confirm_dlg.get("text") or "")
+        ph_txt = str(confirm_dlg.get("placeholder") or "").strip()
+        title_txt = str(confirm_dlg.get("title") or "").strip()
+        candidates: list[str] = []
+        # Ưu tiên từ nằm trong ngoặc kép kiểu: Type “Reset” below to confirm / Type "Muse" below
+        m_quoted = re.search(r"Type\s+[“\"']([^”\"']{1,30})[”\"']", dlg_text, re.I)
+        if m_quoted:
+            candidates.append(m_quoted.group(1).strip())
+        # Placeholder ngắn 1-2 từ (vd: "Reset" hoặc "Muse", tránh câu gợi ý dài kiểu "Enter your agent's name...")
+        if ph_txt and len(ph_txt) <= 20 and len(ph_txt.split()) <= 2 and not re.search(r"enter|type|nhập", ph_txt, re.I):
+            candidates.append(ph_txt)
+        candidates.append(expected_name)
+        m_title = re.match(r"^(?:Reset|Đặt lại)\s+(.+)$", title_txt, re.I)
+        if m_title:
+            candidates.append(m_title.group(1).strip())
+        candidates.append("Reset")
+        # Lọc trùng giữ nguyên thứ tự ưu tiên
+        uniq_cands: list[str] = []
+        for c in candidates:
+            if c and c not in uniq_cands:
+                uniq_cands.append(c)
+
+        reset_btn_pt = None
+        used_name = expected_name
+        for cand in uniq_cands:
+            inp_pt = confirm_dlg.get("inp") or {}
+            with self._get_ui_input_lock():
+                try:
+                    p.send("Page.bringToFront")
+                except Exception:  # noqa: BLE001
+                    pass
+                if inp_pt:
+                    p.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": inp_pt["x"], "y": inp_pt["y"]})
+                    time.sleep(0.1)
+                    for t in ("mousePressed", "mouseReleased"):
+                        p.send("Input.dispatchMouseEvent",
+                               {"type": t, "x": inp_pt["x"], "y": inp_pt["y"], "button": "left", "clickCount": 1})
+                p.js(
+                    "(function(){"
+                    "var dlgs=[...document.querySelectorAll('[role=dialog],[role=alertdialog],[aria-modal=true]')];"
+                    "var cd=[...dlgs].reverse().find(function(d){return !!d.querySelector('input:not([type=file]):not([type=hidden])');});"
+                    "if(!cd)return;var inp=cd.querySelector('input:not([type=file]):not([type=hidden])');inp.focus();inp.select();})()"
+                )
+                time.sleep(0.1)
+                for t in ("keyDown", "keyUp"):
+                    p.send("Input.dispatchKeyEvent", {"type": t, "modifiers": 2, "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65})
+                for t in ("keyDown", "keyUp"):
+                    p.send("Input.dispatchKeyEvent", {"type": t, "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8})
+                p.send("Input.insertText", {"text": cand})
+            time.sleep(0.35)
+            chk = _parse_js_json(p.js(
+                "(function(val){"
+                "var dlgs=[...document.querySelectorAll('[role=dialog],[role=alertdialog],[aria-modal=true]')];"
+                "var cd=[...dlgs].reverse().find(function(d){return !!d.querySelector('input:not([type=file]):not([type=hidden])');});"
+                "if(!cd)return JSON.stringify({open:false});"
+                "var inp=cd.querySelector('input:not([type=file]):not([type=hidden])');"
+                "if((inp.value||'')!==val){"
+                "  var setter=Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,'value').set;"
+                "  setter.call(inp,val);inp.dispatchEvent(new Event('input',{bubbles:true}));inp.dispatchEvent(new Event('change',{bubbles:true}));"
+                "}"
+                "var btn=[...cd.querySelectorAll('button,[role=button]')].find(function(b){"
+                "  return b.offsetParent!==null&&/^(reset|đặt lại)$/i.test((b.innerText||'').trim());});"
+                "if(!btn)return JSON.stringify({open:true,val:inp.value,btnFound:false});"
+                "var dis=!!btn.disabled||btn.getAttribute('aria-disabled')==='true';"
+                "var r=btn.getBoundingClientRect();"
+                "return JSON.stringify({open:true,val:inp.value,btnFound:true,disabled:dis,"
+                "  pt:{x:Math.round(r.x+r.width/2),y:Math.round(r.y+r.height/2)}});})(%s)" % json.dumps(cand)
+            ))
+            if chk.get("btnFound") and not chk.get("disabled") and chk.get("pt"):
+                reset_btn_pt = chk["pt"]
+                used_name = cand
+                break
+            time.sleep(0.4)
+            chk2 = _parse_js_json(p.js(
+                "(function(){"
+                "var dlgs=[...document.querySelectorAll('[role=dialog],[role=alertdialog],[aria-modal=true]')];"
+                "var cd=[...dlgs].reverse().find(function(d){return !!d.querySelector('input:not([type=file]):not([type=hidden])');});"
+                "if(!cd)return JSON.stringify({btnFound:false});"
+                "var btn=[...cd.querySelectorAll('button,[role=button]')].find(function(b){"
+                "  return b.offsetParent!==null&&/^(reset|đặt lại)$/i.test((b.innerText||'').trim());});"
+                "if(!btn)return JSON.stringify({btnFound:false});"
+                "var dis=!!btn.disabled||btn.getAttribute('aria-disabled')==='true';"
+                "var r=btn.getBoundingClientRect();"
+                "return JSON.stringify({btnFound:true,disabled:dis,pt:{x:Math.round(r.x+r.width/2),y:Math.round(r.y+r.height/2)}});})()"
+            ))
+            if chk2.get("btnFound") and not chk2.get("disabled") and chk2.get("pt"):
+                reset_btn_pt = chk2["pt"]
+                used_name = cand
+                break
+
+        if not reset_btn_pt:
+            raise MuseGenerationError(f"Nút Reset vẫn bị khoá sau khi thử nhập {uniq_cands}")
+
+        self._click_point(reset_btn_pt["x"], reset_btn_pt["y"], p)
+        time.sleep(0.8)
+
+        # 6) Chờ quá trình Reset hoàn tất và quay về trang chủ trắng tinh
+        deadline = time.time() + max(30, int(reset_wait_timeout))
+        click_ts = time.time()
+        dialogs_closed_at = 0.0
+        clean_since = 0.0
+        re_navigated = False
+        final_url = "https://muse.ai/"
+        retried_reset_click = False
+
+        while time.time() < deadline:
+            time.sleep(1.0)
+            try:
+                raw_st = p.js(
+                    "(function(){"
+                    "var url=location.href, path=location.pathname;"
+                    "var body=(document.body&&document.body.innerText)||'';"
+                    "if(/Muse is disconnected|disconnected Muse to protect/i.test(body))return JSON.stringify({err:'disconnected'});"
+                    "var dlgs=[...document.querySelectorAll('[role=dialog],[role=alertdialog],[aria-modal=true]')]"
+                    "  .filter(function(d){return d.offsetParent!==null;});"
+                    "var resetDlg=dlgs.find(function(d){return !!d.querySelector('input:not([type=file]):not([type=hidden])')&&/reset|đặt lại|cannot be undone/i.test(d.innerText||'');});"
+                    "var settingsDlg=dlgs.find(function(d){return /Data controls|Kiểm soát dữ liệu|Settings|Cài đặt/i.test(d.innerText||'');});"
+                    "var resetting=/Resetting|Đang đặt lại|Setting up|Provisioning|Connecting\\.\\.\\.|Replacing/i.test(body);"
+                    "var ta=document.querySelector('textarea');"
+                    "var hasTa=!!(ta&&ta.offsetParent!==null);"
+                    "var userBubbles=document.querySelectorAll('[class*=\"chat-user-bubble\"],[data-testid*=\"user-message\"]').length;"
+                    "var freshWelcome=/Before we get started|personal agent, not just a regular assistant|what.?s your name/i.test(body);"
+                    "var connected=/\\bConnected\\b|Đã kết nối/i.test(body);"
+                    "var dlgErr='';"
+                    "if(resetDlg){"
+                    "  var errEl=[...resetDlg.querySelectorAll('[role=alert],[class*=\"destructive\"],[class*=\"error\"]')]"
+                    "    .find(function(e){return /failed|error|unable|try again|lỗi|không thể/i.test(e.innerText||'');});"
+                    "  if(errEl)dlgErr=(errEl.innerText||'').trim().slice(0,180);"
+                    "}"
+                    "return JSON.stringify({url:url,path:path,ready:document.readyState,"
+                    "  hasResetDlg:!!resetDlg,hasSettingsDlg:!!settingsDlg,resetting:resetting,"
+                    "  hasTa:hasTa,userBubbles:userBubbles,freshWelcome:freshWelcome,connected:connected,dlgErr:dlgErr});})()"
+                )
+                st = _parse_js_json(raw_st)
+            except Exception:
+                # Trang đang reload / điều hướng lại sau reset -> tiếp tục chờ
+                clean_since = 0.0
+                continue
+
+            if st.get("err") == "disconnected":
+                err = MuseAccountDisconnectedError('Muse ngắt kết nối TK trong lúc Reset ("Muse is disconnected")')
+                err.kind = "disconnected"
+                raise err
+            if st.get("dlgErr"):
+                raise MuseGenerationError(f"Muse từ chối Reset: {st['dlgErr']}")
+
+            if st.get("hasResetDlg"):
+                # Nếu sau 2.5s nút Reset vẫn chưa chạy (chưa đóng / chưa hiện Resetting), thử click DOM thêm 1 lần
+                if not retried_reset_click and not st.get("resetting") and (time.time() - click_ts) >= 2.5:
+                    retried_reset_click = True
+                    try:
+                        p.js(
+                            "(function(){"
+                            "var dlgs=[...document.querySelectorAll('[role=dialog],[role=alertdialog],[aria-modal=true]')];"
+                            "var cd=[...dlgs].reverse().find(function(d){return !!d.querySelector('input:not([type=file]):not([type=hidden])');});"
+                            "if(!cd)return;"
+                            "var btn=[...cd.querySelectorAll('button,[role=button]')].find(function(b){"
+                            "  return b.offsetParent!==null&&!b.disabled&&/^(reset|đặt lại)$/i.test((b.innerText||'').trim());});"
+                            "if(btn)btn.click();})()"
+                        )
+                    except Exception:
+                        pass
+                clean_since = 0.0
+                continue
+
+            if st.get("hasSettingsDlg"):
+                clean_since = 0.0
+                continue
+
+            if dialogs_closed_at == 0.0:
+                dialogs_closed_at = time.time()
+
+            if st.get("resetting"):
+                clean_since = 0.0
+                continue
+
+            on_home = (st.get("path") in ("/", ""))
+            if not on_home and not re_navigated and (time.time() - dialogs_closed_at) >= 12.0:
+                re_navigated = True
+                try:
+                    p.send("Page.navigate", {"url": "https://muse.ai/"})
+                except Exception:
+                    pass
+                clean_since = 0.0
+                continue
+
+            is_clean_home = (
+                on_home
+                and st.get("hasTa")
+                and int(st.get("userBubbles") or 0) == 0
+                and (st.get("freshWelcome") or st.get("connected") or (time.time() - dialogs_closed_at) >= 6.0)
+            )
+            if is_clean_home:
+                if clean_since == 0.0:
+                    clean_since = time.time()
+                if st.get("freshWelcome") or (time.time() - clean_since) >= 2.0:
+                    final_url = st.get("url") or "https://muse.ai/"
+                    live_cookies = self.read_cookies(p)
+                    return {
+                        "ok": True,
+                        "url": final_url,
+                        "agent_name": used_name,
+                        "fresh_welcome": bool(st.get("freshWelcome")),
+                        "cookies": live_cookies,
+                    }
+            else:
+                clean_since = 0.0
+
+        raise MuseGenerationError(f"Hết thời gian chờ ({reset_wait_timeout}s) sau khi bấm Reset — trang chủ trắng chưa xuất hiện")
 
     # ---------------- 附件（生成结果） ----------------
     _ATT_JS = (

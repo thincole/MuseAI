@@ -40,7 +40,8 @@ SHOPEE_SETTINGS_PATH = os.path.join(DATA_DIR, "shopee_settings.json")
 
 DEFAULT_MACHINES = ["XEON-CT2A", "XEON-may2"]
 DEFAULT_WINDOW_MIN = 3
-DEFAULT_POLL_SEC = 5
+DEFAULT_POLL_MIN = 5
+VALID_POLL_MINS = (5, 10, 30, 60)
 AUTORUN_REG_NAME = "MuseAITaskbarSpeedMonitor"
 
 
@@ -104,7 +105,7 @@ def _load_widget_config() -> dict:
     cfg = {
         "machines": list(DEFAULT_MACHINES),
         "window_minutes": DEFAULT_WINDOW_MIN,
-        "poll_seconds": DEFAULT_POLL_SEC,
+        "poll_minutes": DEFAULT_POLL_MIN,
         "custom_offset_x": None,
         "custom_offset_y": None,
         "drag_unlocked": False,
@@ -123,8 +124,8 @@ def _load_widget_config() -> dict:
         cfg["machines"].append(DEFAULT_MACHINES[1])
     wmin = int(cfg.get("window_minutes") or DEFAULT_WINDOW_MIN)
     cfg["window_minutes"] = wmin if wmin in (3, 5, 10) else DEFAULT_WINDOW_MIN
-    psec = int(cfg.get("poll_seconds") or DEFAULT_POLL_SEC)
-    cfg["poll_seconds"] = psec if psec in (3, 5, 10, 30) else DEFAULT_POLL_SEC
+    pmin = int(cfg.get("poll_minutes") or DEFAULT_POLL_MIN)
+    cfg["poll_minutes"] = pmin if pmin in VALID_POLL_MINS else DEFAULT_POLL_MIN
     return cfg
 
 
@@ -429,10 +430,10 @@ class _PollerSignals(QObject):
 
 
 class _DbPoller(threading.Thread):
-    def __init__(self, get_machines_fn, get_poll_sec_fn, signals: _PollerSignals):
+    def __init__(self, get_machines_fn, get_poll_min_fn, signals: _PollerSignals):
         super().__init__(daemon=True)
         self._get_machines = get_machines_fn
-        self._get_poll_sec = get_poll_sec_fn
+        self._get_poll_min = get_poll_min_fn
         self._signals = signals
         self._stop = threading.Event()
         self._wake = threading.Event()
@@ -445,28 +446,23 @@ class _DbPoller(threading.Thread):
         self._wake.set()
 
     def run(self) -> None:
-        conn = None
         while not self._stop.is_set():
             machines = self._get_machines()
+            conn = None
             try:
-                res, conn = fetch_machine_speeds(machines, conn=conn)
+                res, conn = fetch_machine_speeds(machines, conn=None)
                 self._signals.data_ready.emit(res)
             except Exception as exc:
+                self._signals.data_ready.emit({"ok": False, "error": str(exc)[:140], "ts": time.time()})
+            finally:
                 try:
                     if conn:
                         conn.close()
                 except Exception:
                     pass
-                conn = None
-                self._signals.data_ready.emit({"ok": False, "error": str(exc)[:140], "ts": time.time()})
-            wait_s = max(2, int(self._get_poll_sec() or DEFAULT_POLL_SEC))
-            self._wake.wait(wait_s)
+            wait_min = max(1, int(self._get_poll_min() or DEFAULT_POLL_MIN))
+            self._wake.wait(wait_min * 60)
             self._wake.clear()
-        try:
-            if conn:
-                conn.close()
-        except Exception:
-            pass
 
 
 # ==================== TASKBAR SPEED PILL WIDGET ====================
@@ -556,7 +552,7 @@ class TaskbarSpeedWidget(QWidget):
         self._signals.data_ready.connect(self._on_data)
         self._poller = _DbPoller(
             lambda: list(self.cfg["machines"]),
-            lambda: int(self.cfg.get("poll_seconds") or DEFAULT_POLL_SEC),
+            lambda: int(self.cfg.get("poll_minutes") or DEFAULT_POLL_MIN),
             self._signals,
         )
         self._poller.start()
@@ -610,10 +606,11 @@ class TaskbarSpeedWidget(QWidget):
             return
 
         wmin = int(self.cfg.get("window_minutes") or 3)
-        psec = int(self.cfg.get("poll_seconds") or DEFAULT_POLL_SEC)
+        pmin = int(self.cfg.get("poll_minutes") or DEFAULT_POLL_MIN)
+        ts_str = time.strftime("%H:%M:%S", time.localtime(data.get("ts") or time.time()))
         rate_key = {3: "r3", 5: "r5", 10: "r10"}.get(wmin, "r3")
         primary = data.get("primary") or []
-        tip_lines = [f"⚡ MuseAI — Tốc độ Video (cửa sổ {wmin} phút · cập nhật mỗi {psec}s)"]
+        tip_lines = [f"⚡ MuseAI — Tốc độ Video (cửa sổ {wmin}p · cập nhật mỗi {pmin} phút · lúc {ts_str})"]
         total_rate = 0.0
 
         for idx, pill in enumerate(self._pills):
@@ -747,10 +744,10 @@ class TaskbarSpeedWidget(QWidget):
         poll_menu = menu.addMenu("🔁 Chu kỳ cập nhật")
         pgrp = QActionGroup(poll_menu)
         pgrp.setExclusive(True)
-        for sval, label in ((3, "Mỗi 3 giây"), (5, "Mỗi 5 giây (mặc định)"), (10, "Mỗi 10 giây"), (30, "Mỗi 30 giây")):
+        for mval, label in ((5, "Mỗi 5 phút (mặc định)"), (10, "Mỗi 10 phút"), (30, "Mỗi 30 phút"), (60, "Mỗi 60 phút")):
             pa = QAction(label, poll_menu, checkable=True)
-            pa.setChecked(int(self.cfg.get("poll_seconds", DEFAULT_POLL_SEC)) == sval)
-            pa.triggered.connect(lambda checked, v=sval: self._set_poll_seconds(v))
+            pa.setChecked(int(self.cfg.get("poll_minutes", DEFAULT_POLL_MIN)) == mval)
+            pa.triggered.connect(lambda checked, v=mval: self._set_poll_minutes(v))
             pgrp.addAction(pa)
             poll_menu.addAction(pa)
 
@@ -784,8 +781,8 @@ class TaskbarSpeedWidget(QWidget):
         self._render_label()
         self._sync_taskbar_position()
 
-    def _set_poll_seconds(self, secs: int) -> None:
-        self.cfg["poll_seconds"] = int(secs)
+    def _set_poll_minutes(self, mins: int) -> None:
+        self.cfg["poll_minutes"] = int(mins)
         _save_widget_config(self.cfg)
         self._render_label()
         self._poller.trigger_now()
