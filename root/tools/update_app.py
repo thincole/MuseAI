@@ -326,6 +326,29 @@ def main():
         except Exception as e:
             print(f"[!] Cảnh báo kiểm tra thư viện: {e}")
 
+    # Tự kiểm tra và cài OpenVPN nếu máy chưa có (cài rồi thì bỏ qua ngay)
+    if sys.platform == "win32":
+        ovpn_ok = any(
+            os.path.isfile(p)
+            for p in (
+                r"C:\Program Files\OpenVPN\bin\openvpn.exe",
+                r"C:\Program Files (x86)\OpenVPN\bin\openvpn.exe",
+            )
+        ) or bool(shutil.which("openvpn"))
+        if not ovpn_ok and shutil.which("winget"):
+            print()
+            print("[*] Chưa thấy OpenVPN -> đang tự động cài đặt qua winget...")
+            try:
+                subprocess.run(
+                    [
+                        "winget", "install", "--id", "OpenVPNTechnologies.OpenVPN",
+                        "-e", "--silent", "--accept-package-agreements", "--accept-source-agreements",
+                    ],
+                    check=False,
+                )
+            except Exception as e:
+                print(f"[!] Cảnh báo cài OpenVPN: {e}")
+
     print()
     print("=" * 68)
     print(" [✓] TIẾN TRÌNH CẬP NHẬT HOÀN TẤT THÀNH CÔNG!")

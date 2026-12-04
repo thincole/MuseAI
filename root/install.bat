@@ -80,6 +80,18 @@ if errorlevel 1 (
 )
 
 echo.
+echo [*] Dang kiem tra OpenVPN (neu chua cai thi tu dong cai qua winget)...
+if not exist "C:\Program Files\OpenVPN\bin\openvpn.exe" if not exist "C:\Program Files (x86)\OpenVPN\bin\openvpn.exe" (
+    where openvpn >nul 2>nul
+    if errorlevel 1 (
+        where winget >nul 2>nul
+        if not errorlevel 1 (
+            winget install --id OpenVPNTechnologies.OpenVPN -e --silent --accept-package-agreements --accept-source-agreements
+        )
+    )
+)
+
+echo.
 echo [*] Dang khoi tao cac thu muc du lieu...
 if not exist "data" mkdir "data"
 if not exist "data\media" mkdir "data\media"

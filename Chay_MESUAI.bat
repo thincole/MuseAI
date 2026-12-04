@@ -54,6 +54,18 @@ pause > nul
 exit /b 1
 
 :py_found
+:: Kiem tra OpenVPN (neu chua cai thi tu cai qua winget, cai roi thi bo qua)
+if not exist "C:\Program Files\OpenVPN\bin\openvpn.exe" if not exist "C:\Program Files (x86)\OpenVPN\bin\openvpn.exe" (
+    where openvpn >nul 2>nul
+    if errorlevel 1 (
+        where winget >nul 2>nul
+        if not errorlevel 1 (
+            echo [*] Chua thay OpenVPN - dang tu dong cai dat qua winget...
+            winget install --id OpenVPNTechnologies.OpenVPN -e --silent --accept-package-agreements --accept-source-agreements
+        )
+    )
+)
+
 echo [*] Trinh thuc thi Python: %PY_EXE% %PY_ARGS%
 echo [*] Thu muc hoat dong: %CD%
 echo [*] Dang khoi dong ung dung Desktop...
