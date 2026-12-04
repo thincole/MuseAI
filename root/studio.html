@@ -1563,13 +1563,9 @@
 
               <span class="shopee-lbl" style="margin-left:8px;">Nguồn Proxy:</span>
               <select class="shopee-select" id="sp_proxy_provider" onchange="onProxyProviderChange(this.value)" style="font-weight:700; color:#38bdf8;">
-                <option value="homeproxy" selected>🏠 HomeProxy</option>
-                <option value="webshare">🔗 Webshare</option>
                 <option value="manual">✍️ Nhập tay</option>
-                <option value="hma">🛡️ VPN riêng MuseAI (OpenVPN / WireGuard)</option>
+                <option value="hma" selected>🛡️ OpenVPN riêng MuseAI</option>
               </select>
-              <input type="password" id="sp_webshare_key" class="shopee-input" placeholder="Webshare API key" autocomplete="off" style="display:none; width:230px; font-size:12px;" title="API key lấy ở webshare.io → API. Lưu trong data/proxy_settings.json trên máy này, không đưa lên GitHub.">
-              <button type="button" class="shopee-btn" id="btnApplyProxyProvider" onclick="applyProxyProvider()" style="display:none; background:#0f766e; color:#fff; font-size:11px; padding:4px 10px; font-weight:600;" title="Đổi nguồn proxy: nạp proxy mới, gán lại cho các TK và làm mới trình duyệt">✔ Áp dụng nguồn</button>
               <div id="sp_hma_proxy_wrap" style="display:none; flex-basis:100%; margin-top:4px; background:rgba(249,115,22,0.08); border:1px solid rgba(249,115,22,0.35); border-radius:8px; padding:10px 12px;">
                 <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px; margin-bottom:6px;">
                   <span style="font-size:12px; color:#fdba74; font-weight:700;">🛡️ OpenVPN riêng cho MuseAI (tách route, không fake toàn máy)</span>
@@ -6950,9 +6946,8 @@
       _updateHmaButtonsUI(d.running, d.provider_active, d.hma_ip || "");
       if (badgeEl) {
         const ovpnB = d.openvpn_installed ? `<span style="color:#34d399;">OpenVPN ✓</span>` : `<span style="color:#f87171;">OpenVPN ✗</span>`;
-        const wgB = d.wireguard_installed ? `<span style="color:#34d399;">WireGuard ✓</span>` : `<span style="color:#f87171;">WireGuard ✗</span>`;
         const admB = d.is_admin ? `<span style="color:#34d399;">Admin ✓</span>` : `<span style="color:#fbbf24;">Admin ✗</span>`;
-        badgeEl.innerHTML = `${ovpnB} · ${wgB} · ${admB}`;
+        badgeEl.innerHTML = `${ovpnB} · ${admB}`;
       }
       const ovpnSel = document.getElementById("sp_ovpn_profile");
       if (ovpnSel && Array.isArray(d.ovpn_profiles)) {
@@ -7095,16 +7090,9 @@
 
   async function applyProxyProvider() {
     const sel = document.getElementById("sp_proxy_provider");
-    const keyEl = document.getElementById("sp_webshare_key");
-    const btn = document.getElementById("btnApplyProxyProvider");
-    const provider = sel ? sel.value : "homeproxy";
-    const key = keyEl ? keyEl.value.trim() : "";
-    const providerName = { webshare: "Webshare", manual: "Nhập tay", homeproxy: "HomeProxy" }[provider] || provider;
+    const provider = sel ? sel.value : "manual";
+    const providerName = { manual: "Nhập tay", hma: "OpenVPN riêng MuseAI" }[provider] || provider;
     const manualLines = provider === "manual" ? _parseManualProxyLines() : [];
-    if (provider === "webshare" && !key && !webshareKeySet) {
-      showToast("Nhập API key Webshare trước", "warning");
-      return;
-    }
     if (provider === "manual" && !manualLines.length) {
       showToast("Dán ít nhất 1 proxy vào ô Nhập tay trước", "warning");
       return;
@@ -7114,17 +7102,15 @@
       return;
     }
     const mbtn = document.getElementById("btnSaveManualProxies");
-    if (btn) { btn.disabled = true; btn.innerText = "⏳ Đang nạp proxy..."; }
     if (mbtn) { mbtn.disabled = true; mbtn.innerText = "⏳ Đang kiểm tra proxy..."; }
     try {
       const res = await fetch("/api/proxy/provider", {
         method: "POST",
         headers: getHeaders(),
-        body: JSON.stringify({ provider, webshare_key: key, manual_proxies: manualLines.join("\n") })
+        body: JSON.stringify({ provider, manual_proxies: manualLines.join("\n") })
       });
       const d = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(d.detail || `HTTP ${res.status}`);
-      if (keyEl) keyEl.value = "";
       showToast(`✓ Nguồn proxy: ${providerName} — ${d.total_proxies} proxy (${d.alive_proxies} sống) cho ${d.total_accounts} TK, gán mới ${d.newly_assigned}, đổi ${d.rebalanced}`, "success");
       const _mta = document.getElementById("sp_manual_proxies"); if (_mta) delete _mta.dataset.dirty;
       if ((d.invalid_lines || []).length) showToast(`⚠️ Bỏ qua ${d.invalid_lines.length} dòng sai định dạng: ${d.invalid_lines.slice(0, 3).join(" | ")}`, "warning");
@@ -7132,7 +7118,6 @@
     } catch (e) {
       showToast(`Không đổi được nguồn proxy: ${e.message}`, "danger");
     } finally {
-      if (btn) { btn.disabled = false; btn.innerText = "✔ Áp dụng nguồn"; }
       if (mbtn) { mbtn.disabled = false; mbtn.innerText = "💾 Lưu & Áp dụng proxy"; }
       await fetchProxyStatus();
     }
@@ -7144,9 +7129,11 @@
       if (res.ok) {
         const data = await res.json();
         isProxyEnabled = data.enabled !== false;
-        activeProxyProvider = data.provider || "homeproxy";
-        webshareKeySet = !!data.webshare_key_set;
+        const rawProv = data.provider || "hma";
         manualProxiesSaved = data.manual_proxies || [];
+        activeProxyProvider = (rawProv === "manual" || rawProv === "hma")
+          ? rawProv
+          : (manualProxiesSaved.length ? "manual" : "hma");
         const mta = document.getElementById("sp_manual_proxies");
         if (mta && document.activeElement !== mta && !mta.dataset.dirty) { mta.value = manualProxiesSaved.join("\n"); onManualProxyInput(); }
         const psel = document.getElementById("sp_proxy_provider");

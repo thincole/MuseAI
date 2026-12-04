@@ -80,23 +80,8 @@ if errorlevel 1 (
 )
 
 echo.
-echo [*] Dang kiem tra OpenVPN (cai roi thi bo qua; chua cai thi cai qua winget / MSI chinh chu)...
-if not exist "C:\Program Files\OpenVPN\bin\openvpn.exe" if not exist "C:\Program Files (x86)\OpenVPN\bin\openvpn.exe" (
-    where openvpn >nul 2>nul
-    if errorlevel 1 (
-        where winget >nul 2>nul
-        if not errorlevel 1 (
-            winget install --id OpenVPNTechnologies.OpenVPN -e --silent --accept-package-agreements --accept-source-agreements
-        )
-        if not exist "C:\Program Files\OpenVPN\bin\openvpn.exe" if not exist "C:\Program Files (x86)\OpenVPN\bin\openvpn.exe" (
-            powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -UseBasicParsing -Uri 'https://swupdate.openvpn.org/community/releases/OpenVPN-2.7.9-I002-amd64.msi' -OutFile '%TEMP%\OpenVPN-2.7.9-amd64.msi'"
-            if exist "%TEMP%\OpenVPN-2.7.9-amd64.msi" (
-                powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process msiexec.exe -ArgumentList '/i','%TEMP%\OpenVPN-2.7.9-amd64.msi','/qn','/norestart' -Verb RunAs -Wait"
-                del /q "%TEMP%\OpenVPN-2.7.9-amd64.msi" >nul 2>nul
-            )
-        )
-    )
-)
+echo [*] Dang kiem tra OpenVPN...
+call :ensure_openvpn
 
 echo.
 echo [*] Dang khoi tao cac thu muc du lieu...
@@ -154,4 +139,21 @@ exit /b 0
 if not "%PY_CMD%"=="" exit /b 0
 "%~1" --version >nul 2>nul
 if not errorlevel 1 set "PY_CMD=%~1"
+exit /b 0
+
+:ensure_openvpn
+if exist "C:\Program Files\OpenVPN\bin\openvpn.exe" exit /b 0
+if exist "C:\Program Files (x86)\OpenVPN\bin\openvpn.exe" exit /b 0
+where openvpn >nul 2>nul
+if not errorlevel 1 exit /b 0
+where winget >nul 2>nul
+if not errorlevel 1 (
+    winget install --id OpenVPNTechnologies.OpenVPN -e --silent --accept-package-agreements --accept-source-agreements
+)
+if exist "C:\Program Files\OpenVPN\bin\openvpn.exe" exit /b 0
+if exist "C:\Program Files (x86)\OpenVPN\bin\openvpn.exe" exit /b 0
+powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -UseBasicParsing -Uri 'https://swupdate.openvpn.org/community/releases/OpenVPN-2.7.9-I002-amd64.msi' -OutFile '%TEMP%\OpenVPN-2.7.9-amd64.msi'"
+if not exist "%TEMP%\OpenVPN-2.7.9-amd64.msi" exit /b 0
+powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process msiexec.exe -ArgumentList '/i','%TEMP%\OpenVPN-2.7.9-amd64.msi','/qn','/norestart' -Verb RunAs -Wait"
+del /q "%TEMP%\OpenVPN-2.7.9-amd64.msi" >nul 2>nul
 exit /b 0
