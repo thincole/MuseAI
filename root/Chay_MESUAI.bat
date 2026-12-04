@@ -1,6 +1,14 @@
 @echo off
 title MuseAI Video Studio Pro
 
+:: Tu xin quyen Administrator 1 lan (de cai OpenVPN va mo card mang ao DCO)
+net session >nul 2>&1
+if errorlevel 1 if /i not "%~1"=="--elevated" (
+    echo [*] Dang xin quyen Administrator de chay MuseAI + OpenVPN...
+    powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%~f0' -ArgumentList '--elevated' -Verb RunAs"
+    exit /b 0
+)
+
 if exist "%~dp0root\desktop_app.py" (
     cd /d "%~dp0root"
 ) else if exist "%~dp0desktop_app.py" (
@@ -54,7 +62,7 @@ pause > nul
 exit /b 1
 
 :py_found
-:: Kiem tra OpenVPN (neu chua cai thi tu cai qua winget, cai roi thi bo qua)
+:: Kiem tra OpenVPN (cai roi thi bo qua; chua cai thi thu winget -> du phong tai truc tiep MSI chinh chu)
 if not exist "C:\Program Files\OpenVPN\bin\openvpn.exe" if not exist "C:\Program Files (x86)\OpenVPN\bin\openvpn.exe" (
     where openvpn >nul 2>nul
     if errorlevel 1 (
@@ -62,6 +70,15 @@ if not exist "C:\Program Files\OpenVPN\bin\openvpn.exe" if not exist "C:\Program
         if not errorlevel 1 (
             echo [*] Chua thay OpenVPN - dang tu dong cai dat qua winget...
             winget install --id OpenVPNTechnologies.OpenVPN -e --silent --accept-package-agreements --accept-source-agreements
+        )
+        if not exist "C:\Program Files\OpenVPN\bin\openvpn.exe" if not exist "C:\Program Files (x86)\OpenVPN\bin\openvpn.exe" (
+            echo [*] Winget khong kha dung/chua xong - dang tai bo cai OpenVPN MSI chinh chu...
+            powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -UseBasicParsing -Uri 'https://swupdate.openvpn.org/community/releases/OpenVPN-2.7.9-I002-amd64.msi' -OutFile '%TEMP%\OpenVPN-2.7.9-amd64.msi'"
+            if exist "%TEMP%\OpenVPN-2.7.9-amd64.msi" (
+                echo [*] Dang cai dat OpenVPN MSI (im lang)...
+                msiexec /i "%TEMP%\OpenVPN-2.7.9-amd64.msi" /qn /norestart
+                del /q "%TEMP%\OpenVPN-2.7.9-amd64.msi" >nul 2>nul
+            )
         )
     )
 )

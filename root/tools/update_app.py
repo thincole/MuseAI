@@ -326,28 +326,62 @@ def main():
         except Exception as e:
             print(f"[!] Cảnh báo kiểm tra thư viện: {e}")
 
-    # Tự kiểm tra và cài OpenVPN nếu máy chưa có (cài rồi thì bỏ qua ngay)
+    # Tự kiểm tra và cài OpenVPN nếu máy chưa có (cài rồi thì bỏ qua ngay; không có winget -> tải trực tiếp MSI chính chủ)
     if sys.platform == "win32":
-        ovpn_ok = any(
-            os.path.isfile(p)
-            for p in (
-                r"C:\Program Files\OpenVPN\bin\openvpn.exe",
-                r"C:\Program Files (x86)\OpenVPN\bin\openvpn.exe",
-            )
-        ) or bool(shutil.which("openvpn"))
-        if not ovpn_ok and shutil.which("winget"):
-            print()
-            print("[*] Chưa thấy OpenVPN -> đang tự động cài đặt qua winget...")
-            try:
-                subprocess.run(
-                    [
-                        "winget", "install", "--id", "OpenVPNTechnologies.OpenVPN",
-                        "-e", "--silent", "--accept-package-agreements", "--accept-source-agreements",
-                    ],
-                    check=False,
+        def _has_ovpn() -> bool:
+            return any(
+                os.path.isfile(p)
+                for p in (
+                    r"C:\Program Files\OpenVPN\bin\openvpn.exe",
+                    r"C:\Program Files (x86)\OpenVPN\bin\openvpn.exe",
                 )
-            except Exception as e:
-                print(f"[!] Cảnh báo cài OpenVPN: {e}")
+            ) or bool(shutil.which("openvpn"))
+
+        if not _has_ovpn():
+            if shutil.which("winget"):
+                print()
+                print("[*] Chưa thấy OpenVPN -> đang thử cài đặt qua winget...")
+                try:
+                    subprocess.run(
+                        [
+                            "winget", "install", "--id", "OpenVPNTechnologies.OpenVPN",
+                            "-e", "--silent", "--accept-package-agreements", "--accept-source-agreements",
+                        ],
+                        check=False,
+                    )
+                except Exception as e:
+                    print(f"[!] Cảnh báo cài OpenVPN qua winget: {e}")
+
+            if not _has_ovpn():
+                print()
+                print("[*] Đang tải bộ cài OpenVPN 2.7.9 MSI chính chủ (không cần winget)...")
+                msi_path = os.path.join(tempfile.gettempdir(), "OpenVPN-2.7.9-amd64.msi")
+                msi_url = "https://swupdate.openvpn.org/community/releases/OpenVPN-2.7.9-I002-amd64.msi"
+                try:
+                    ctx_ovpn = ssl.create_default_context()
+                    req_ovpn = urllib.request.Request(msi_url, headers={"User-Agent": "MuseAI-Updater/1.0"})
+                    with urllib.request.urlopen(req_ovpn, context=ctx_ovpn, timeout=60) as resp, open(msi_path, "wb") as out_f:
+                        shutil.copyfileobj(resp, out_f)
+                    print("[*] Đang chạy cài đặt OpenVPN MSI (bấm Yes nếu Windows hỏi quyền Admin)...")
+                    subprocess.run(
+                        [
+                            "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+                            f"Start-Process msiexec.exe -ArgumentList '/i','{msi_path}','/qn','/norestart' -Verb RunAs -Wait",
+                        ],
+                        check=False,
+                    )
+                    if _has_ovpn():
+                        print("[✓] Đã cài đặt OpenVPN thành công!")
+                    else:
+                        print("[!] Cài OpenVPN chưa hoàn tất — kiểm tra quyền Administrator.")
+                except Exception as e:
+                    print(f"[!] Lỗi tải/cài OpenVPN MSI: {e}")
+                finally:
+                    try:
+                        if os.path.isfile(msi_path):
+                            os.unlink(msi_path)
+                    except OSError:
+                        pass
 
     print()
     print("=" * 68)
