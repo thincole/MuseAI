@@ -133,20 +133,35 @@ def _http_get_html(target_url: str, timeout: int = 15, ua: str = FACEBOOK_UA) ->
 
 
 def _lookup_db_product(item_id: str) -> dict | None:
-    """Fallback tra cứu tên, ảnh và shop_id từ PostgreSQL shopee_products khi link bị Shopee ẩn hoặc chỉ có item_id."""
+    """Fallback tra cứu tên, ảnh và shop_id từ PostgreSQL cục bộ hoặc HTTP API (https://db.aptm.io.vn)."""
     iid = str(item_id or "").strip()
     if not iid.isdigit():
         return None
+
+    def _format_row(row: dict) -> dict:
+        mkt = str(row.get("market") or "PH").lower()
+        mkt_dom = {"vn": "vn", "ph": "ph", "id": "co.id", "my": "com.my", "th": "co.th", "sg": "sg", "tw": "tw"}.get(mkt, "ph")
+        raw_img = _clean_shopee_image_url(row.get("image_url") or "")
+        if raw_img and not raw_img.startswith(("http://", "https://", "data:")):
+            raw_img = f"https://cf.shopee.{mkt_dom}/file/{raw_img}"
+        return {
+            "item_id": str(row["item_id"]),
+            "shop_id": str(row.get("shop_id") or ""),
+            "market": str(row.get("market") or ""),
+            "name": str(row.get("name") or "").strip(),
+            "image": raw_img,
+        }
+
     try:
         import psycopg2
         import psycopg2.extras
         conn = psycopg2.connect(
-            host=os.environ.get("SHOPEE_DB_HOST", "100.79.170.67"),
+            host=os.environ.get("SHOPEE_DB_HOST", "127.0.0.1"),
             port=int(os.environ.get("SHOPEE_DB_PORT", "5432")),
             dbname=os.environ.get("SHOPEE_DB_NAME", "shopee_db"),
             user=os.environ.get("SHOPEE_DB_USER", "postgres"),
             password=os.environ.get("SHOPEE_DB_PASS", "postgres123"),
-            connect_timeout=3,
+            connect_timeout=2,
         )
         try:
             cur = conn.cursor(cursor_factory=psycopg2.extras.DictCursor)
@@ -157,20 +172,29 @@ def _lookup_db_product(item_id: str) -> dict | None:
             row = cur.fetchone()
             cur.close()
             if row:
-                mkt = str(row.get("market") or "PH").lower()
-                mkt_dom = {"vn": "vn", "ph": "ph", "id": "co.id", "my": "com.my", "th": "co.th", "sg": "sg", "tw": "tw"}.get(mkt, "ph")
-                raw_img = _clean_shopee_image_url(row.get("image_url") or "")
-                if raw_img and not raw_img.startswith(("http://", "https://", "data:")):
-                    raw_img = f"https://cf.shopee.{mkt_dom}/file/{raw_img}"
-                return {
-                    "item_id": str(row["item_id"]),
-                    "shop_id": str(row.get("shop_id") or ""),
-                    "market": str(row.get("market") or ""),
-                    "name": str(row.get("name") or "").strip(),
-                    "image": raw_img,
-                }
+                return _format_row(dict(row))
         finally:
             conn.close()
+    except Exception:  # noqa: BLE001
+        pass
+
+    try:
+        import json as _json
+        import urllib.request
+        raw_srv = os.environ.get("SHOPEE_SERVER_URL", "").strip()
+        api_base = ("https://db.aptm.io.vn" if (not raw_srv or "100.79.170.67" in raw_srv) else raw_srv).rstrip("/")
+        api_key = os.environ.get("SHOPEE_API_KEY", "").strip() or "shopee_secret_2026"
+        req = urllib.request.Request(
+            f"{api_base}/api/products/images",
+            data=_json.dumps({"item_ids": [iid]}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-API-Key": api_key, "User-Agent": "MuseAI/1.0"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            data = _json.loads(resp.read().decode("utf-8", errors="replace"))
+        items = data.get("items") or []
+        if items:
+            return _format_row(items[0])
     except Exception:  # noqa: BLE001
         pass
     return None

@@ -3,12 +3,13 @@
 """
 MuseAI Taskbar Speed Monitor
 ----------------------------
-Hiển thị tốc độ tạo video trực tiếp (video/phút) của 2 máy (mặc định: XEON-CT2A & XEON-may2)
+Hiển thị tốc độ tạo video trực tiếp (video/phút) của nhiều máy (tuỳ chọn 1, 2, 3, 4... N máy)
 ngay trên thanh Taskbar Windows (góc phải, ngay sát bên trái widget Thời tiết / System Tray).
 
 - Đọc trực tiếp từ PostgreSQL `shopee_db` (cùng cửa sổ trượt 3 phút như nút vàng trên Studio UI).
 - Không chiếm nút trên Taskbar, không cướp focus bàn phím, tự ẩn khi mở video/ứng dụng toàn màn hình.
-- Chuột phải để đổi cửa sổ (3p/5p/10p), đổi 2 máy theo dõi, mở khoá kéo chỉnh vị trí, hoặc bật tự chạy cùng Windows.
+- Chuột phải để đổi cửa sổ (3p/5p/10p), đổi danh sách máy theo dõi, bật tự hiện máy đang chạy,
+  mở khoá kéo chỉnh vị trí, hoặc bật tự chạy cùng Windows.
 """
 from __future__ import annotations
 
@@ -67,29 +68,43 @@ def _load_dotenv_minimal() -> None:
 _load_dotenv_minimal()
 
 
+def _resolve_http_api() -> tuple[str, str]:
+    srv_url = os.environ.get("SHOPEE_SERVER_URL", "").strip()
+    api_key = os.environ.get("SHOPEE_API_KEY", "").strip()
+    if (not srv_url or not api_key) and os.path.isfile(SHOPEE_SETTINGS_PATH):
+        try:
+            with open(SHOPEE_SETTINGS_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not srv_url:
+                srv_url = str(data.get("sv_server_url") or "").strip()
+            if not api_key:
+                api_key = str(data.get("sv_api_key") or "").strip()
+        except Exception:
+            pass
+    if not srv_url or "100.79.170.67" in srv_url:
+        srv_url = "https://db.aptm.io.vn"
+    if not srv_url.startswith(("http://", "https://")):
+        srv_url = "https://" + srv_url
+    return srv_url.rstrip("/"), (api_key or "shopee_secret_2026")
+
+
 def _resolve_db_params() -> dict:
     host = os.environ.get("SHOPEE_DB_HOST", "").strip()
     if not host:
-        srv_url = os.environ.get("SHOPEE_SERVER_URL", "").strip()
-        if not srv_url and os.path.isfile(SHOPEE_SETTINGS_PATH):
-            try:
-                with open(SHOPEE_SETTINGS_PATH, "r", encoding="utf-8") as f:
-                    srv_url = str(json.load(f).get("sv_server_url") or "").strip()
-            except Exception:
-                srv_url = ""
-        if srv_url:
-            try:
-                raw = srv_url if "://" in srv_url else "http://" + srv_url
-                host = urllib.parse.urlparse(raw).hostname or ""
-            except Exception:
-                host = ""
+        srv_url, _ = _resolve_http_api()
+        try:
+            parsed_host = (urllib.parse.urlparse(srv_url).hostname or "").strip().lower()
+            if parsed_host and not parsed_host.endswith(".aptm.io.vn") and parsed_host != "100.79.170.67":
+                host = parsed_host
+        except Exception:
+            host = ""
     return {
-        "host": host or "100.79.170.67",
+        "host": host or "127.0.0.1",
         "port": int(os.environ.get("SHOPEE_DB_PORT", "5432") or 5432),
         "dbname": os.environ.get("SHOPEE_DB_NAME", "shopee_db").strip() or "shopee_db",
         "user": os.environ.get("SHOPEE_DB_USER", "postgres").strip() or "postgres",
         "password": os.environ.get("SHOPEE_DB_PASSWORD", "postgres123"),
-        "connect_timeout": 4,
+        "connect_timeout": 2,
     }
 
 
@@ -101,9 +116,28 @@ def _short_machine_name(name: str) -> str:
     return s[:10] if len(s) > 10 else s
 
 
+def _normalize_machines(items) -> list[str]:
+    """Chuẩn hoá danh sách tên máy (không giới hạn số lượng, giữ thứ tự, bỏ trùng không phân biệt hoa thường)."""
+    if isinstance(items, str):
+        raw = [p.strip() for p in items.replace(";", ",").replace("\n", ",").split(",")]
+    else:
+        raw = [str(m).strip() for m in (items or [])]
+    out: list[str] = []
+    seen: set[str] = set()
+    for m in raw:
+        if not m:
+            continue
+        k = m.lower()
+        if k not in seen:
+            seen.add(k)
+            out.append(m)
+    return out
+
+
 def _load_widget_config() -> dict:
     cfg = {
         "machines": list(DEFAULT_MACHINES),
+        "auto_all_machines": False,
         "window_minutes": DEFAULT_WINDOW_MIN,
         "poll_minutes": DEFAULT_POLL_MIN,
         "custom_offset_x": None,
@@ -118,10 +152,9 @@ def _load_widget_config() -> dict:
                 cfg.update(saved)
         except Exception:
             pass
-    machines = [str(m).strip() for m in (cfg.get("machines") or []) if str(m).strip()]
-    cfg["machines"] = machines[:2] if machines else list(DEFAULT_MACHINES)
-    if len(cfg["machines"]) == 1:
-        cfg["machines"].append(DEFAULT_MACHINES[1])
+    machines = _normalize_machines(cfg.get("machines"))
+    cfg["machines"] = machines if machines else list(DEFAULT_MACHINES)
+    cfg["auto_all_machines"] = bool(cfg.get("auto_all_machines", False))
     wmin = int(cfg.get("window_minutes") or DEFAULT_WINDOW_MIN)
     cfg["window_minutes"] = wmin if wmin in (3, 5, 10) else DEFAULT_WINDOW_MIN
     pmin = int(cfg.get("poll_minutes") or DEFAULT_POLL_MIN)
@@ -365,31 +398,80 @@ def _set_autostart(enabled: bool) -> bool:
 
 # ==================== BACKGROUND POSTGRESQL POLLER ====================
 
-def fetch_machine_speeds(machines: list[str], conn=None) -> tuple[dict, object]:
-    """Truy vấn tốc độ 3p / 5p / 10p / 60p và thời gian video gần nhất từ PostgreSQL shopee_db."""
-    import psycopg2
+def _fetch_rows_via_http() -> list[tuple]:
+    import urllib.request
+    api_base, api_key = _resolve_http_api()
+    req = urllib.request.Request(
+        f"{api_base}/api/machine-speeds",
+        headers={"X-API-Key": api_key, "User-Agent": "MuseAI-SpeedMonitor/1.0"},
+        method="GET",
+    )
+    with urllib.request.urlopen(req, timeout=8) as resp:
+        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    if not data.get("success"):
+        raise RuntimeError(data.get("error") or "API /api/machine-speeds thất bại")
+    out = []
+    for r in (data.get("rows") or []):
+        out.append((
+            r.get("claimed_by"),
+            r.get("c3"),
+            r.get("c5"),
+            r.get("c10"),
+            r.get("c60"),
+            r.get("sec_ago"),
+        ))
+    return out
 
-    if conn is None or getattr(conn, "closed", 1):
-        conn = psycopg2.connect(**_resolve_db_params())
-        conn.autocommit = True
 
-    with conn.cursor() as cur:
-        cur.execute(
-            """
-            SELECT claimed_by,
-                   COUNT(*) FILTER (WHERE video_updated_at >= NOW() - INTERVAL '3 minutes')  AS c3,
-                   COUNT(*) FILTER (WHERE video_updated_at >= NOW() - INTERVAL '5 minutes')  AS c5,
-                   COUNT(*) FILTER (WHERE video_updated_at >= NOW() - INTERVAL '10 minutes') AS c10,
-                   COUNT(*)                                                                  AS c60,
-                   ROUND(EXTRACT(EPOCH FROM (NOW() - MAX(video_updated_at)))::numeric, 0)    AS sec_ago
-            FROM shopee_products
-            WHERE video_status = 'completed'
-              AND video_updated_at >= NOW() - INTERVAL '60 minutes'
-              AND claimed_by IS NOT NULL
-            GROUP BY claimed_by
-            """
-        )
-        rows = cur.fetchall()
+def fetch_machine_speeds(machines: list[str], conn=None, auto_all: bool = False) -> tuple[dict, object]:
+    """Truy vấn tốc độ 3p / 5p / 10p / 60p từ PostgreSQL cục bộ hoặc fallback qua HTTPS Cloudflare (https://db.aptm.io.vn)."""
+    rows = None
+    pg_err = None
+    try:
+        import psycopg2
+        if conn is None or getattr(conn, "closed", 1):
+            params = _resolve_db_params()
+            try:
+                conn = psycopg2.connect(**params)
+            except Exception:
+                if params.get("host") not in ("127.0.0.1", "localhost"):
+                    local_params = dict(params, host="127.0.0.1")
+                    conn = psycopg2.connect(**local_params)
+                else:
+                    raise
+            conn.autocommit = True
+
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT claimed_by,
+                       COUNT(*) FILTER (WHERE video_updated_at >= NOW() - INTERVAL '3 minutes')  AS c3,
+                       COUNT(*) FILTER (WHERE video_updated_at >= NOW() - INTERVAL '5 minutes')  AS c5,
+                       COUNT(*) FILTER (WHERE video_updated_at >= NOW() - INTERVAL '10 minutes') AS c10,
+                       COUNT(*)                                                                  AS c60,
+                       ROUND(EXTRACT(EPOCH FROM (NOW() - MAX(video_updated_at)))::numeric, 0)    AS sec_ago
+                FROM shopee_products
+                WHERE video_status = 'completed'
+                  AND video_updated_at >= NOW() - INTERVAL '60 minutes'
+                  AND claimed_by IS NOT NULL
+                GROUP BY claimed_by
+                """
+            )
+            rows = cur.fetchall()
+    except Exception as exc:
+        pg_err = exc
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            conn = None
+
+    if rows is None:
+        try:
+            rows = _fetch_rows_via_http()
+        except Exception as http_exc:
+            raise RuntimeError(f"HTTP API lỗi: {http_exc} (PG: {pg_err})") from http_exc
 
     by_name: dict[str, dict] = {}
     for name, c3, c5, c10, c60, sec_ago in rows:
@@ -406,13 +488,16 @@ def fetch_machine_speeds(machines: list[str], conn=None) -> tuple[dict, object]:
             "sec_ago": int(sec_ago) if sec_ago is not None else None,
         }
 
-    # Đảm bảo 2 máy chính luôn có mặt (0.0 nếu nghỉ > 60p)
+    # Đảm bảo toàn bộ các máy đã chọn luôn có mặt (0.0 nếu nghỉ > 60p)
     primary = []
+    seen_low: set[str] = set()
     for m in machines:
+        low = m.lower()
+        if low in seen_low:
+            continue
+        seen_low.add(low)
         info = by_name.get(m)
         if info is None:
-            # So khớp không phân biệt hoa thường nếu tên hơi khác
-            low = m.lower()
             info = next((v for k, v in by_name.items() if k.lower() == low), None)
         if info is None:
             info = {"name": m, "c3": 0, "c5": 0, "c10": 0, "c60": 0, "r3": 0.0, "r5": 0.0, "r10": 0.0, "sec_ago": None}
@@ -420,8 +505,12 @@ def fetch_machine_speeds(machines: list[str], conn=None) -> tuple[dict, object]:
 
     others = [
         v for k, v in sorted(by_name.items(), key=lambda kv: kv[1]["c10"], reverse=True)
-        if k.lower() not in {m.lower() for m in machines} and v["c10"] > 0
+        if k.lower() not in seen_low and v["c10"] > 0
     ]
+    if auto_all and others:
+        primary.extend(others)
+        others = []
+
     return {"ok": True, "ts": time.time(), "primary": primary, "others": others}, conn
 
 
@@ -430,10 +519,11 @@ class _PollerSignals(QObject):
 
 
 class _DbPoller(threading.Thread):
-    def __init__(self, get_machines_fn, get_poll_min_fn, signals: _PollerSignals):
+    def __init__(self, get_machines_fn, get_poll_min_fn, get_auto_all_fn, signals: _PollerSignals):
         super().__init__(daemon=True)
         self._get_machines = get_machines_fn
         self._get_poll_min = get_poll_min_fn
+        self._get_auto_all = get_auto_all_fn
         self._signals = signals
         self._stop = threading.Event()
         self._wake = threading.Event()
@@ -448,9 +538,10 @@ class _DbPoller(threading.Thread):
     def run(self) -> None:
         while not self._stop.is_set():
             machines = self._get_machines()
+            auto_all = bool(self._get_auto_all())
             conn = None
             try:
-                res, conn = fetch_machine_speeds(machines, conn=None)
+                res, conn = fetch_machine_speeds(machines, conn=None, auto_all=auto_all)
                 self._signals.data_ready.emit(res)
             except Exception as exc:
                 self._signals.data_ready.emit({"ok": False, "error": str(exc)[:140], "ts": time.time()})
@@ -532,18 +623,12 @@ class TaskbarSpeedWidget(QWidget):
         self._drag_start_pos = None
         self._exstyle_applied = False
 
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(6)
+        self._layout = QHBoxLayout(self)
+        self._layout.setContentsMargins(0, 0, 0, 0)
+        self._layout.setSpacing(6)
 
         self._pills: list[QLabel] = []
-        for idx in range(2):
-            pill = QLabel("⚡ -- video/phút" if idx == 0 else "⚡ -- video/phút")
-            pill.setTextFormat(Qt.TextFormat.RichText)
-            pill.setStyleSheet(_PILL_STYLE_GOLD)
-            pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            layout.addWidget(pill)
-            self._pills.append(pill)
+        self._ensure_pill_count(max(1, len(self.cfg["machines"])))
 
         self.setFixedHeight(28)
         self.adjustSize()
@@ -553,6 +638,7 @@ class TaskbarSpeedWidget(QWidget):
         self._poller = _DbPoller(
             lambda: list(self.cfg["machines"]),
             lambda: int(self.cfg.get("poll_minutes") or DEFAULT_POLL_MIN),
+            lambda: bool(self.cfg.get("auto_all_machines", False)),
             self._signals,
         )
         self._poller.start()
@@ -564,6 +650,16 @@ class TaskbarSpeedWidget(QWidget):
         self._dock_timer.start()
 
         QTimer.singleShot(50, self._initial_show)
+
+    def _ensure_pill_count(self, count: int) -> None:
+        need = max(1, int(count))
+        while len(self._pills) < need:
+            pill = QLabel("⚡ -- vid/p")
+            pill.setTextFormat(Qt.TextFormat.RichText)
+            pill.setStyleSheet(_PILL_STYLE_GOLD)
+            pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self._layout.addWidget(pill)
+            self._pills.append(pill)
 
     def _apply_win32_exstyle(self) -> None:
         if not _user32 or self._exstyle_applied:
@@ -582,7 +678,7 @@ class TaskbarSpeedWidget(QWidget):
         self._sync_taskbar_position()
 
     def paintEvent(self, event):
-        # Nền container trong suốt hoàn toàn để 2 thẻ vàng nằm tách rời tự nhiên trên Taskbar
+        # Nền container trong suốt hoàn toàn để các thẻ vàng nằm tách rời tự nhiên trên Taskbar
         return
 
     def _on_data(self, data: dict) -> None:
@@ -594,14 +690,26 @@ class TaskbarSpeedWidget(QWidget):
         data = self._last_data
         drag_on = bool(self.cfg.get("drag_unlocked"))
         if not data:
-            for p in self._pills:
-                p.setStyleSheet(_PILL_STYLE_GOLD_DRAG if drag_on else _PILL_STYLE_GOLD)
+            n_cfg = max(1, len(self.cfg.get("machines") or []))
+            self._ensure_pill_count(n_cfg)
+            for idx, p in enumerate(self._pills):
+                if idx < n_cfg:
+                    p.setStyleSheet(_PILL_STYLE_GOLD_DRAG if drag_on else _PILL_STYLE_GOLD)
+                    p.show()
+                else:
+                    p.hide()
+            self._layout.activate()
+            self.adjustSize()
             return
         if not data.get("ok"):
+            self._ensure_pill_count(1)
             self._pills[0].setStyleSheet(_PILL_STYLE_ALERT)
             self._pills[0].setText("<span style='color:#f87171;'>⚡ DB lỗi kết nối</span>")
-            self._pills[1].hide()
+            self._pills[0].show()
+            for p in self._pills[1:]:
+                p.hide()
             self.setToolTip(f"Không kết nối được PostgreSQL shopee_db:\n{data.get('error', '')}\n\n(Chuột phải để thử lại / thoát)")
+            self._layout.activate()
             self.adjustSize()
             return
 
@@ -610,6 +718,7 @@ class TaskbarSpeedWidget(QWidget):
         ts_str = time.strftime("%H:%M:%S", time.localtime(data.get("ts") or time.time()))
         rate_key = {3: "r3", 5: "r5", 10: "r10"}.get(wmin, "r3")
         primary = data.get("primary") or []
+        self._ensure_pill_count(max(1, len(primary)))
         tip_lines = [f"⚡ MuseAI — Tốc độ Video (cửa sổ {wmin}p · cập nhật mỗi {pmin} phút · lúc {ts_str})"]
         total_rate = 0.0
 
@@ -640,16 +749,17 @@ class TaskbarSpeedWidget(QWidget):
                 f"(3p: {item['r3']:.1f} · 5p: {item['r5']:.1f} · 1h: {item['c60']} · {_fmt_ago(item['sec_ago'])})"
             )
 
-        tip_lines.append(f"Tổng 2 máy: {total_rate:.1f} video/phút")
+        tip_lines.append(f"Tổng {len(primary)} máy: {total_rate:.1f} video/phút")
         others = data.get("others") or []
         if others:
             tip_lines.append("──────────────────────────")
             tip_lines.append("Các máy khác đang chạy:")
-            for o in others[:6]:
+            for o in others[:12]:
                 tip_lines.append(f"  {o['name']}: {float(o.get(rate_key, 0.0)):.1f} video/phút (1h: {o['c60']})")
         tip_lines.append("──────────────────────────")
-        tip_lines.append("Chuột phải: đổi chu kỳ / đổi máy / kéo vị trí / tự chạy")
+        tip_lines.append("Chuột phải: đổi chu kỳ / đổi máy / tự hiện thêm máy / kéo vị trí")
         self.setToolTip("\n".join(tip_lines))
+        self._layout.activate()
         self.adjustSize()
 
     def _sync_taskbar_position(self) -> None:
@@ -751,8 +861,13 @@ class TaskbarSpeedWidget(QWidget):
             pgrp.addAction(pa)
             poll_menu.addAction(pa)
 
-        act_machines = menu.addAction("🖥️ Đổi 2 máy hiển thị...")
+        act_machines = menu.addAction("🖥️ Đổi danh sách máy hiển thị...")
         act_machines.triggered.connect(self._pick_machines)
+
+        act_auto_all = QAction("⚡ Tự hiện thêm máy đang chạy", menu, checkable=True)
+        act_auto_all.setChecked(bool(self.cfg.get("auto_all_machines")))
+        act_auto_all.triggered.connect(self._toggle_auto_all)
+        menu.addAction(act_auto_all)
 
         menu.addSeparator()
 
@@ -791,16 +906,22 @@ class TaskbarSpeedWidget(QWidget):
         cur = ", ".join(self.cfg["machines"])
         txt, ok = QInputDialog.getText(
             self,
-            "Chọn 2 máy hiển thị",
-            "Nhập 2 tên Client ID (cách nhau bằng dấu phẩy):",
+            "Chọn các máy hiển thị",
+            "Nhập danh sách Client ID (cách nhau bằng dấu phẩy, không giới hạn số máy):",
             text=cur,
         )
         if ok and txt.strip():
-            parts = [p.strip() for p in txt.split(",") if p.strip()]
+            parts = _normalize_machines(txt)
             if parts:
-                self.cfg["machines"] = parts[:2] if len(parts) >= 2 else [parts[0], self.cfg["machines"][-1]]
+                self.cfg["machines"] = parts
                 _save_widget_config(self.cfg)
+                self._ensure_pill_count(len(parts))
                 self._poller.trigger_now()
+
+    def _toggle_auto_all(self, checked: bool) -> None:
+        self.cfg["auto_all_machines"] = bool(checked)
+        _save_widget_config(self.cfg)
+        self._poller.trigger_now()
 
     def _toggle_drag(self, checked: bool) -> None:
         self.cfg["drag_unlocked"] = bool(checked)

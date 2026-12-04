@@ -770,10 +770,17 @@ def get_computer_name() -> str:
 
 
 # Giá trị mặc định chuẩn:
-# - Server URL: http://100.79.170.67:3000
+# - Server URL: https://db.aptm.io.vn (Cloudflare Tunnel)
 # - API Key: shopee_secret_2026
 # - Client ID: Tên máy tính đang chạy (Hostname)
-DEFAULT_SERVER_URL = os.environ.get("SHOPEE_SERVER_URL", "").strip() or "http://100.79.170.67:3000"
+def _normalize_db_server_url(raw: str) -> str:
+    s = (raw or "").strip().rstrip("/")
+    if not s or "100.79.170.67" in s:
+        return "https://db.aptm.io.vn"
+    return s
+
+
+DEFAULT_SERVER_URL = _normalize_db_server_url(os.environ.get("SHOPEE_SERVER_URL", ""))
 DEFAULT_API_KEY = os.environ.get("SHOPEE_API_KEY", "").strip() or "shopee_secret_2026"
 DEFAULT_CLIENT_ID = os.environ.get("SHOPEE_CLIENT_ID", "").strip() or get_computer_name()
 _LOCAL_FALLBACK_OUT_DIR = os.path.join(CFG.base_dir, "output")
@@ -846,7 +853,7 @@ def ensure_out_dir(raw_dir: str | None = None, fallback_dir: str | None = None, 
 
 # Đọc lại tại thời điểm gọi (không đóng băng giá trị lúc import) — dùng khi caller không truyền server_url/api_key.
 def _env_server_url() -> str:
-    return os.environ.get("SHOPEE_SERVER_URL", "").strip() or DEFAULT_SERVER_URL or "http://100.79.170.67:3000"
+    return _normalize_db_server_url(os.environ.get("SHOPEE_SERVER_URL", "") or DEFAULT_SERVER_URL)
 
 
 def _env_api_key() -> str:

@@ -143,7 +143,7 @@ Hệ thống sử dụng các biểu thức chính quy (Regex) tối ưu để n
 
 ### 4.3. Quản Lý & Chỉnh Sửa Máy Chủ Database Trực Tiếp Từ Web UI
 - **Giao diện**: Nút `[✏️ Sửa DB]` trên thanh tiêu đề Card 2 ("Nhận Lô Sản Phẩm từ Database Shopee") mở modal cấu hình trực tiếp:
-  - `Server URL`: Địa chỉ IP/domain máy chủ database (ví dụ: `http://100.79.170.67:3000`).
+  - `Server URL`: Địa chỉ IP/domain máy chủ database (mặc định `https://db.aptm.io.vn`).
   - `Client ID`: Tên định danh máy trạm (mặc định lấy theo tên máy tính đang chạy, ví dụ: `XEON-CT2A`).
   - `API Key`: Khóa bảo mật API (`shopee_secret_2026`).
 - **Nút "⚡ Kiểm Tra Kết Nối (Ping)"**: Kiểm tra phản hồi HTTP và trạng thái mở cổng TCP tới máy chủ Database với timeout 4s.

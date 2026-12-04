@@ -39,7 +39,9 @@ hub_router = APIRouter()
 
 # Mỗi tài khoản Muse.ai cho phép chạy tối đa 2 luồng đồng thời
 MAX_CONCURRENT_PER_ACCOUNT = 1
-DEFAULT_HUB_SERVER = "http://100.79.170.67:18610"
+DEFAULT_HUB_SERVER = "https://hub.aptm.io.vn"
+DEFAULT_HUB_KEY = "m2a_museai_video_studio_2026"
+_LEGACY_TAILSCALE_HUB_HOSTS = {"100.79.170.67"}
 HUB_CONFIG_FILE = os.path.join(CFG.data_dir, "hub_config.json")
 
 _ROLE_CACHE_LOCK = threading.Lock()
@@ -49,23 +51,35 @@ _ROLE_CACHE: dict = {"ts": 0.0, "cfg": None}
 def _extract_host(url_or_host: str) -> str:
     s = (url_or_host or "").strip()
     if not s:
-        return "100.79.170.67"
+        return "hub.aptm.io.vn"
     if "://" not in s:
-        s = "http://" + s
+        s = "https://" + s
     try:
         p = urllib.parse.urlsplit(s)
-        return (p.hostname or "100.79.170.67").strip().lower()
+        return (p.hostname or "hub.aptm.io.vn").strip().lower()
     except Exception:
-        return "100.79.170.67"
+        return "hub.aptm.io.vn"
+
+
+def _normalize_hub_server_url(raw_url: str) -> str:
+    s = (raw_url or "").strip().rstrip("/")
+    if not s:
+        return DEFAULT_HUB_SERVER
+    host = _extract_host(s)
+    if host in _LEGACY_TAILSCALE_HUB_HOSTS:
+        return DEFAULT_HUB_SERVER
+    if not s.startswith(("http://", "https://")):
+        s = ("https://" if host.endswith(".aptm.io.vn") else "http://") + s
+    return s
 
 
 def is_local_ip_owned(url_or_host: str) -> bool:
-    """Kiểm tra nhanh (<0.1ms) xem địa chỉ IP của Hub Server có thuộc về chính máy tính này không."""
+    """Kiểm tra nhanh (<0.1ms) xem địa chỉ Hub Server có thuộc về chính máy tính này không."""
     host = _extract_host(url_or_host)
     if host in ("127.0.0.1", "localhost", "::1", "0.0.0.0"):
         return True
     comp_name = (socket.gethostname() or os.environ.get("COMPUTERNAME") or "").strip().upper()
-    if comp_name == "XEON-CT2A" and host == "100.79.170.67":
+    if comp_name == "XEON-CT2A" and host in ("100.79.170.67", "hub.aptm.io.vn"):
         return True
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -78,6 +92,25 @@ def is_local_ip_owned(url_or_host: str) -> bool:
         return False
     except Exception:
         return False
+
+
+def _is_proxied_request(request: Request) -> bool:
+    """True nếu request đi qua Cloudflare Tunnel / reverse proxy (không được coi là localhost)."""
+    return bool(
+        request.headers.get("cf-connecting-ip")
+        or request.headers.get("cf-ray")
+        or request.headers.get("x-forwarded-for")
+    )
+
+
+def _get_real_client_ip(request: Request) -> str:
+    cf_ip = (request.headers.get("cf-connecting-ip") or "").strip()
+    if cf_ip:
+        return cf_ip
+    xff = (request.headers.get("x-forwarded-for") or "").strip()
+    if xff:
+        return xff.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
 
 
 def get_hub_node_config(force_refresh: bool = False) -> dict:
@@ -97,14 +130,13 @@ def get_hub_node_config(force_refresh: bool = False) -> dict:
             except Exception:
                 pass
 
-        hub_server = (
+        raw_hub_server = (
             saved.get("hub_server")
             or os.environ.get("MUSE2API_HUB_SERVER", "").strip()
             or os.environ.get("MUSE2API_PUBLIC_BASE", "").strip()
             or DEFAULT_HUB_SERVER
-        ).rstrip("/")
-        if not hub_server.startswith(("http://", "https://")):
-            hub_server = "http://" + hub_server
+        )
+        hub_server = _normalize_hub_server_url(raw_hub_server)
 
         mode = (
             saved.get("mode")
@@ -130,6 +162,13 @@ def get_hub_node_config(force_refresh: bool = False) -> dict:
         else:
             effective_role = "server" if owns_hub_ip else "client"
 
+        saved_key = (saved.get("api_key") or "").strip()
+        env_hub_key = os.environ.get("MUSE2API_HUB_KEY", "").strip()
+        if effective_role == "client":
+            effective_key = saved_key or env_hub_key or DEFAULT_HUB_KEY
+        else:
+            effective_key = saved_key or CFG.api_key or DEFAULT_HUB_KEY
+
         cfg = {
             "mode": mode,
             "effective_role": effective_role,
@@ -139,7 +178,7 @@ def get_hub_node_config(force_refresh: bool = False) -> dict:
             "hub_server": hub_server,
             "client_id": client_id,
             "computer_name": comp_name,
-            "api_key": saved.get("api_key") or CFG.api_key,
+            "api_key": effective_key,
         }
         _ROLE_CACHE["ts"] = now
         _ROLE_CACHE["cfg"] = cfg
@@ -746,9 +785,11 @@ def hub_auth(
     x_hub_key: str | None = Header(default=None),
     key: str | None = Query(default=None),
 ):
-    """Xác thực API Key hoặc IP nội bộ Tailscale dành cho Máy Trạm."""
-    client_ip = request.client.host if request.client else ""
-    if client_ip in ("127.0.0.1", "::1", "localhost") or AccountHubManager.is_tailscale_ip(client_ip):
+    """Xác thực API Key (bắt buộc qua Cloudflare Tunnel) hoặc IP nội bộ trực tiếp."""
+    direct_ip = request.client.host if request.client else ""
+    if not _is_proxied_request(request) and (
+        direct_ip in ("127.0.0.1", "::1", "localhost") or AccountHubManager.is_tailscale_ip(direct_ip)
+    ):
         return True
 
     server_key = (CFG.api_key or "").strip()
@@ -775,7 +816,7 @@ def hub_auth(
 
     raise HTTPException(
         status_code=401,
-        detail="API Key không hợp lệ. Vui lòng cung cấp key trong Header 'Authorization: Bearer <key>' hoặc kết nối qua mạng Tailscale."
+        detail="API Key không hợp lệ. Vui lòng cung cấp key trong Header 'Authorization: Bearer <key>' hoặc 'X-Hub-Key'."
     )
 
 
@@ -809,7 +850,7 @@ def api_save_hub_config(req: dict):
 @hub_router.get("/status")
 def get_hub_status(request: Request, _=Depends(hub_auth)):
     """Trả về trạng thái tổng quan kho tài khoản và các máy trạm đang kết nối (kèm thông số 2-Slot)."""
-    client_ip = request.headers.get("x-forwarded-for") or (request.client.host if request.client else "")
+    client_ip = _get_real_client_ip(request)
     client_id = request.headers.get("x-client-id") or ""
     if client_id and client_ip:
         HUB.register_client_activity(client_id, client_ip, "status")
@@ -865,7 +906,7 @@ def lease_account(
         exclude_ids = [exclude_ids]
     skip_exhausted = req.get("skip_exhausted")
 
-    client_ip = request.headers.get("x-forwarded-for") or (request.client.host if request.client else "unknown")
+    client_ip = _get_real_client_ip(request)
 
     ok, msg, acc, lease = HUB.lease_account(
         client_id=client_id,
@@ -940,7 +981,7 @@ def report_account_state(req: dict, request: Request, _=Depends(hub_auth)):
     """Máy trạm cập nhật trạng thái tài khoản (ví dụ: cộng Video Thành Công sau khi FFmpeg ghép xong, hoặc cập nhật quota)."""
     aid = str(req.get("account_id") or "").strip()
     client_id = str(req.get("client_id") or "").strip()
-    client_ip = request.headers.get("x-forwarded-for") or (request.client.host if request.client else "unknown")
+    client_ip = _get_real_client_ip(request)
     if client_id:
         HUB.register_client_activity(client_id, client_ip, "report")
     if not aid:
@@ -956,7 +997,7 @@ def sync_accounts_for_node(
     _=Depends(hub_auth),
 ):
     """Endpoint để đồng bộ kho tài khoản khi cần."""
-    client_ip = request.headers.get("x-forwarded-for") or (request.client.host if request.client else "unknown")
+    client_ip = _get_real_client_ip(request)
     client_id = request.headers.get("x-client-id") or f"client_{client_ip}"
     HUB.register_client_activity(client_id, client_ip, "sync")
 

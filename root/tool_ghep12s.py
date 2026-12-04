@@ -127,12 +127,12 @@ MARKET_OPTIONS = [
 ]
 
 DEFAULT_DB_CONFIG = {
-    "host": "100.79.170.67",
+    "host": "127.0.0.1",
     "port": "5432",
     "dbname": "shopee_db",
     "user": "postgres",
     "password": "postgres123",
-    "api_url": "http://100.79.170.67:3000",
+    "api_url": "https://db.aptm.io.vn",
     "api_key": "shopee_secret_2026"
 }
 
@@ -818,12 +818,12 @@ class Ghep12sApp:
         if HAS_PSYCOPG2:
             try:
                 conn = psycopg2.connect(
-                    host=self.db_host_var.get().strip() or "100.79.170.67",
+                    host=self.db_host_var.get().strip() or "127.0.0.1",
                     port=int(self.db_port_var.get().strip() or "5432"),
                     dbname=self.db_name_var.get().strip() or "shopee_db",
                     user=self.db_user_var.get().strip() or "postgres",
                     password=self.db_pass_var.get().strip() or "postgres123",
-                    connect_timeout=4
+                    connect_timeout=2
                 )
                 cur = conn.cursor()
                 cur.execute("SELECT COUNT(*) FROM shopee_products;")
@@ -839,8 +839,10 @@ class Ghep12sApp:
             except Exception as e:
                 log.debug("PostgreSQL trực tiếp thất bại: %s", e)
 
-        # Fallback thử API Server Port 3000
-        api_url = DEFAULT_DB_CONFIG.get("api_url", "http://100.79.170.67:3000").rstrip("/")
+        # Fallback thử API Server Cloudflare (https://db.aptm.io.vn)
+        api_url = DEFAULT_DB_CONFIG.get("api_url", "https://db.aptm.io.vn").rstrip("/")
+        if "100.79.170.67" in api_url:
+            api_url = "https://db.aptm.io.vn"
         try:
             req = urllib.request.Request(
                 f"{api_url}/api/products/export?limit=1",
@@ -872,12 +874,12 @@ class Ghep12sApp:
         if HAS_PSYCOPG2:
             try:
                 conn = psycopg2.connect(
-                    host=self.db_host_var.get().strip() or "100.79.170.67",
+                    host=self.db_host_var.get().strip() or "127.0.0.1",
                     port=int(self.db_port_var.get().strip() or "5432"),
                     dbname=self.db_name_var.get().strip() or "shopee_db",
                     user=self.db_user_var.get().strip() or "postgres",
                     password=self.db_pass_var.get().strip() or "postgres123",
-                    connect_timeout=4
+                    connect_timeout=2
                 )
                 cur = conn.cursor(cursor_factory=psycopg2.extras.DictCursor)
 
@@ -933,6 +935,51 @@ class Ghep12sApp:
                 return results
             except Exception as e:
                 log.debug("Lỗi query PostgreSQL batch: %s", e)
+
+        # 2. Fallback HTTP API qua Cloudflare (https://db.aptm.io.vn/api/products/images)
+        try:
+            api_url = DEFAULT_DB_CONFIG.get("api_url", "https://db.aptm.io.vn").rstrip("/")
+            if "100.79.170.67" in api_url:
+                api_url = "https://db.aptm.io.vn"
+            req = urllib.request.Request(
+                f"{api_url}/api/products/images",
+                data=json.dumps({"item_ids": [str(i) for i in item_ids if str(i).isdigit()]}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-API-Key": DEFAULT_DB_CONFIG.get("api_key", "shopee_secret_2026")},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            for r in (data.get("items") or []):
+                iid = str(r["item_id"])
+                raw_img = str(r.get("image_url") or "").strip()
+                raw_url = str(r.get("product_url") or "").strip()
+                shop_id = str(r.get("shop_id") or "").strip()
+                mkt = (r.get("market") or market).upper()
+                clean_img = ""
+                if raw_img:
+                    if raw_img.startswith("//"):
+                        clean_img = "https:" + raw_img
+                    elif raw_img.startswith("http://") or raw_img.startswith("https://"):
+                        clean_img = raw_img
+                    else:
+                        clean_img = f"https://cf.shopee.{mkt.lower()}/file/{raw_img}"
+                    if "@resize" in clean_img:
+                        clean_img = clean_img.split("@resize")[0]
+                    if "_tn" in clean_img:
+                        clean_img = clean_img.replace("_tn", "")
+                if not raw_url or not raw_url.startswith("http"):
+                    dom = MARKET_DOMAINS.get(mkt, "shopee.ph")
+                    if shop_id:
+                        raw_url = f"https://{dom}/product/{shop_id}/{iid}"
+                results[iid] = {
+                    "image_url": clean_img,
+                    "product_url": raw_url,
+                    "shop_id": shop_id,
+                    "market": mkt,
+                    "name": r.get("name") or ""
+                }
+        except Exception as e:
+            log.debug("Lỗi query HTTP API batch: %s", e)
 
         return results
 

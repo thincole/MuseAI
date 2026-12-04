@@ -85,6 +85,7 @@ _OVPN_STRIP_DIRECTIVES = {
     "redirect-gateway",
     "redirect-private",
     "block-outside-dns",
+    "register-dns",
     "route-metric",
     "daemon",
     "log",
@@ -155,6 +156,18 @@ def sanitize_ovpn_config(raw_text: str, strip_auth_user_pass: bool = False) -> t
             out_lines.append(f"# [museai-isolated] {raw_line}")
             continue
 
+        # ProtonVPN Windows .ovpn thường ghi `setenv opt block-outside-dns`
+        if cmd == "setenv" and "block-outside-dns" in s.lower():
+            stripped.append(s)
+            out_lines.append(f"# [museai-isolated] {raw_line}")
+            continue
+
+        # Tránh lỗi crash trên Windows nếu tải nhầm file .ovpn Linux có dòng up/down /etc/openvpn/...
+        if cmd in ("up", "down", "route-up") and len(parts) >= 2 and parts[1].startswith("/"):
+            stripped.append(s)
+            out_lines.append(f"# [museai-isolated] {raw_line}")
+            continue
+
         if cmd == "dhcp-option" and len(parts) >= 2 and parts[1].upper() in ("DNS", "DNS6", "DOMAIN", "DOMAIN-SEARCH"):
             stripped.append(s)
             out_lines.append(f"# [museai-isolated] {raw_line}")
@@ -199,6 +212,7 @@ def build_openvpn_command(
         "--pull-filter", "ignore", "dhcp-option DNS",
         "--pull-filter", "ignore", "dhcp-option DNS6",
         "--pull-filter", "ignore", "block-outside-dns",
+        "--pull-filter", "ignore", "setenv opt block-outside-dns",
         "--pull-filter", "ignore", "ifconfig-ipv6",
         "--pull-filter", "ignore", "route-ipv6",
         "--pull-filter", "ignore", "route 0.0.0.0",
@@ -652,6 +666,10 @@ def restore_hma_routes(if_index: int, allow_uac: bool = False) -> tuple[bool, st
 
 # ==================== Asyncio HTTP/HTTPS Proxy Server (IP_UNICAST_IF) ====================
 
+_IPV4_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
+DNS_CACHE_TTL = 180.0
+
+
 class _BridgeState:
     def __init__(self, if_index: int, local_ip: str, adapter_name: str = "", auto_reisolate: bool = True):
         self.if_index = int(if_index)
@@ -661,24 +679,63 @@ class _BridgeState:
         self.last_refresh = time.time()
         self.bytes_by_host: dict[str, int] = {}
         self.block_hosts: tuple[str, ...] = ()
+        self.dns_cache: dict[str, tuple[float, list[str]]] = {}
+        self.dns_inflight: dict[str, asyncio.Future] = {}
 
     def is_blocked(self, host: str) -> bool:
         h = (host or "").lower()
         return any(h == b or h.endswith("." + b) for b in self.block_hosts)
 
 
-async def _open_via_interface(host: str, port: int, state: _BridgeState, timeout: float = CONNECT_TIMEOUT):
-    """Mở kết nối TCP IPv4 đi bắt buộc qua card ảo HMA bằng Winsock IP_UNICAST_IF + bind(local_ip)."""
-    if not state.if_index or not state.local_ip:
-        raise OSError("Card mạng ảo HMA chưa sẵn sàng (thiếu if_index / local_ip)")
+async def _resolve_ipv4_cached(host: str, state: _BridgeState, timeout: float = 8.0) -> list[str]:
+    """Phân giải DNS IPv4 có cache TTL 180s + gộp singleflight để 70+ luồng Chrome không nghẽn ThreadPool."""
+    h = (host or "").strip().lower()
+    if not h:
+        raise OSError("Thiếu hostname")
+    if _IPV4_RE.match(h):
+        return [h]
+    now = time.monotonic()
+    hit = state.dns_cache.get(h)
+    if hit and hit[0] > now:
+        return hit[1]
+
+    inflight = state.dns_inflight.get(h)
+    if inflight is not None:
+        return await asyncio.wait_for(asyncio.shield(inflight), timeout=timeout)
+
     loop = asyncio.get_running_loop()
-    infos = await asyncio.wait_for(
-        loop.getaddrinfo(host, port, family=socket.AF_INET, type=socket.SOCK_STREAM),
-        timeout=min(10.0, timeout),
-    )
+    fut: asyncio.Future = loop.create_future()
+    state.dns_inflight[h] = fut
+    try:
+        infos = await asyncio.wait_for(
+            loop.getaddrinfo(h, 0, family=socket.AF_INET, type=socket.SOCK_STREAM),
+            timeout=timeout,
+        )
+        ips = list(dict.fromkeys(sockaddr[0] for _, _, _, _, sockaddr in infos if sockaddr and sockaddr[0]))
+        if not ips:
+            raise OSError(f"Không có IPv4 cho {h}")
+        state.dns_cache[h] = (time.monotonic() + DNS_CACHE_TTL, ips)
+        if not fut.done():
+            fut.set_result(ips)
+        return ips
+    except Exception as exc:  # noqa: BLE001
+        if not fut.done():
+            fut.set_exception(exc)
+            fut.exception()  # tránh cảnh báo Future exception was never retrieved
+        raise
+    finally:
+        state.dns_inflight.pop(h, None)
+
+
+async def _open_via_interface(host: str, port: int, state: _BridgeState, timeout: float = CONNECT_TIMEOUT):
+    """Mở kết nối TCP IPv4 đi bắt buộc qua card ảo VPN bằng Winsock IP_UNICAST_IF + bind(local_ip)."""
+    if not state.if_index or not state.local_ip:
+        raise OSError("Card mạng ảo VPN chưa sẵn sàng (thiếu if_index / local_ip)")
+    loop = asyncio.get_running_loop()
+    ips = await _resolve_ipv4_cached(host, state, timeout=min(8.0, timeout))
     last_exc: Exception | None = None
-    for _, _, _, _, sockaddr in infos:
-        ip4 = sockaddr[0]
+    per_try_timeout = min(10.0, timeout)
+    for ip4 in ips[:4]:
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -686,7 +743,7 @@ async def _open_via_interface(host: str, port: int, state: _BridgeState, timeout
                 sock.setsockopt(socket.IPPROTO_IP, WIN_IP_UNICAST_IF, struct.pack("!I", state.if_index))
             sock.bind((state.local_ip, 0))
             sock.setblocking(False)
-            await asyncio.wait_for(loop.sock_connect(sock, (ip4, port)), timeout=timeout)
+            await asyncio.wait_for(loop.sock_connect(sock, (ip4, port)), timeout=per_try_timeout)
             return await asyncio.open_connection(sock=sock)
         except Exception as exc:  # noqa: BLE001
             last_exc = exc
@@ -694,7 +751,7 @@ async def _open_via_interface(host: str, port: int, state: _BridgeState, timeout
                 sock.close()
             except Exception:  # noqa: BLE001
                 pass
-    raise last_exc or OSError(f"Không kết nối được tới {host}:{port} qua card HMA #{state.if_index}")
+    raise last_exc or OSError(f"Không kết nối được tới {host}:{port} qua card VPN #{state.if_index}")
 
 
 async def _pipe(src: asyncio.StreamReader, dst: asyncio.StreamWriter, state: _BridgeState, host: str | None = None):
@@ -816,12 +873,34 @@ def make_handler(state: _BridgeState):
     return handle
 
 
-async def _watchdog_loop(state: _BridgeState):
-    """Mỗi 8s kiểm tra card HMA: tự cập nhật IP/ifIndex nếu HMA đổi server, và giữ route cô lập nếu có quyền Admin."""
-    loop = asyncio.get_running_loop()
-    while True:
-        await asyncio.sleep(8.0)
+def _ip_still_bound(local_ip: str) -> bool:
+    """Kiểm tra cực nhanh (~0.05ms, không gọi PowerShell) xem IP ảo của card VPN còn gắn trên máy không."""
+    if not local_ip:
+        return False
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.bind((local_ip, 0))
+        return True
+    except OSError:
+        return False
+    finally:
         try:
+            s.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+async def _watchdog_loop(state: _BridgeState):
+    """Kiểm tra nhẹ IP ảo mỗi 15s (không gọi PowerShell khi card ổn định); chỉ quét lại adapter khi IP bị mất/đổi."""
+    loop = asyncio.get_running_loop()
+    ticks = 0
+    while True:
+        await asyncio.sleep(15.0)
+        ticks += 1
+        try:
+            # Nếu IP ảo vẫn gắn ổn định -> không cần spawn PowerShell liên tục gây tốn CPU/executor
+            if _ip_still_bound(state.local_ip) and (ticks % 12 != 0):
+                continue
             info = await loop.run_in_executor(None, detect_hma_adapter, state.adapter_name)
             if not info.get("found") or not info.get("adapter"):
                 continue
@@ -852,7 +931,9 @@ async def _dump_stats(path: str, state: _BridgeState):
 
 async def _run_managed():
     """Chế độ tiến trình con do proxy_manager.py khởi chạy qua stdin/stdout."""
+    import concurrent.futures
     loop = asyncio.get_running_loop()
+    loop.set_default_executor(concurrent.futures.ThreadPoolExecutor(max_workers=64))
     line = await loop.run_in_executor(None, sys.stdin.readline)
     if not line:
         return
@@ -874,9 +955,9 @@ async def _run_managed():
         asyncio.create_task(_watchdog_loop(state))
 
     try:
-        server = await asyncio.start_server(make_handler(state), "127.0.0.1", port_req, backlog=512)
+        server = await asyncio.start_server(make_handler(state), "127.0.0.1", port_req, backlog=2048)
     except OSError:
-        server = await asyncio.start_server(make_handler(state), "127.0.0.1", 0, backlog=512)
+        server = await asyncio.start_server(make_handler(state), "127.0.0.1", 0, backlog=2048)
     actual_port = server.sockets[0].getsockname()[1]
     sys.stdout.write(f"PORT {actual_port}\n")
     sys.stdout.flush()

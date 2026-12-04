@@ -409,13 +409,13 @@ class Store:
         except Exception:
             pass
 
-    # ---------- Chế độ Máy Trạm (Tailscale Hub Client) ----------
+    # ---------- Chế độ Máy Trạm (Cloudflare Hub Client) ----------
     def _hub_cfg(self) -> dict:
         try:
             import hub_manager
             return hub_manager.get_hub_node_config()
         except Exception:
-            return {"is_client": False, "hub_server": "http://100.79.170.67:18610", "client_id": "WORKER"}
+            return {"is_client": False, "hub_server": "https://hub.aptm.io.vn", "client_id": "WORKER", "api_key": "m2a_museai_video_studio_2026"}
 
     def is_hub_client(self) -> bool:
         return bool(self._hub_cfg().get("is_client"))
@@ -431,13 +431,13 @@ class Store:
         import urllib.request
         import urllib.error
         cfg = self._hub_cfg()
-        base = (cfg.get("hub_server") or "http://100.79.170.67:18610").rstrip("/")
+        base = (cfg.get("hub_server") or "https://hub.aptm.io.vn").rstrip("/")
         url = f"{base}{path}"
         headers = {
             "Content-Type": "application/json",
             "X-Client-Id": str(cfg.get("client_id") or "WORKER"),
         }
-        key = cfg.get("api_key") or getattr(self.cfg, "api_key", "") or ""
+        key = cfg.get("api_key") or getattr(self.cfg, "api_key", "") or "m2a_museai_video_studio_2026"
         if key:
             headers["Authorization"] = f"Bearer {key}"
             headers["X-Hub-Key"] = key

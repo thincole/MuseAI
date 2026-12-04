@@ -68,7 +68,7 @@ for /f "tokens=5" %%a in ('netstat -ano ^| findstr ":18610 " ^| findstr "LISTENI
 )
 
 echo [*] Dang khoi chay May Chu API tren cong 18610...
-echo [*] Cac may tram ket noi qua Tailscale: http://100.79.170.67:18610
+echo [*] Cac may tram ket noi qua Cloudflare: https://hub.aptm.io.vn
 echo [*] Trang quan tri Web: http://127.0.0.1:18610/admin
 echo.
 

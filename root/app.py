@@ -2142,7 +2142,7 @@ def _build_hub_ui_info(request: Request) -> tuple[bool, dict]:
         "mode": node_cfg.get("mode", "auto"),
         "effective_role": "client" if worker_view else node_cfg.get("effective_role", "server"),
         "is_hub_client": store.is_hub_client(),
-        "hub_server": node_cfg.get("hub_server", "http://100.79.170.67:18610"),
+        "hub_server": node_cfg.get("hub_server", "https://hub.aptm.io.vn"),
         "client_id": node_cfg.get("client_id", ""),
         "computer_name": node_cfg.get("computer_name", ""),
         "total_accounts": int(hub_st.get("total_accounts", 0)),
@@ -3719,12 +3719,12 @@ def _studio_html() -> str:
 
 @app.get("/", response_class=HTMLResponse)
 def index():
-    return _studio_html()
+    return HTMLResponse(_studio_html(), headers={"Cache-Control": "no-store, no-cache, must-revalidate"})
 
 
 @app.get("/studio", response_class=HTMLResponse)
 def studio_page():
-    return _studio_html()
+    return HTMLResponse(_studio_html(), headers={"Cache-Control": "no-store, no-cache, must-revalidate"})
 
 
 @app.get("/admin", response_class=HTMLResponse)
@@ -3743,6 +3743,8 @@ def _is_local_same_origin(request: Request) -> bool:
     CORS đang mở "*", nên nếu không chặn thì bất kỳ trang web nào bạn mở trong trình duyệt
     cũng fetch được http://127.0.0.1:18610/api/studio/config và đọc trộm key.
     """
+    if request.headers.get("cf-connecting-ip") or request.headers.get("cf-ray"):
+        return False
     client = request.client.host if request.client else ""
     if client not in _LOOPBACK_HOSTS:
         return False
@@ -3999,7 +4001,8 @@ def _update_env_file(env_path: str, updates: dict[str, str]):
 @app.get("/api/shopee/db-config")
 def get_shopee_db_config():
     cfg = _get_shopee_settings()
-    server_url = os.environ.get("SHOPEE_SERVER_URL", "").strip() or cfg.get("sv_server_url") or shopee_engine.DEFAULT_SERVER_URL
+    raw_url = os.environ.get("SHOPEE_SERVER_URL", "").strip() or cfg.get("sv_server_url") or shopee_engine.DEFAULT_SERVER_URL
+    server_url = shopee_engine._normalize_db_server_url(raw_url)
     api_key = os.environ.get("SHOPEE_API_KEY", "").strip() or cfg.get("sv_api_key") or shopee_engine.DEFAULT_API_KEY
     client_id = os.environ.get("SHOPEE_CLIENT_ID", "").strip() or cfg.get("sv_client_id") or shopee_engine.DEFAULT_CLIENT_ID
     return {
@@ -4053,7 +4056,7 @@ def test_shopee_db_connection(data: dict):
 
 @app.post("/api/shopee/save-db-config")
 def save_shopee_db_config(data: dict):
-    server_url = (data.get("server_url") or "").strip().rstrip("/") or "http://100.79.170.67:3000"
+    server_url = (data.get("server_url") or "").strip().rstrip("/") or "https://db.aptm.io.vn"
     api_key = (data.get("api_key") or "").strip() or "shopee_secret_2026"
     client_id = (data.get("client_id") or "").strip() or shopee_engine.get_computer_name()
 
@@ -4164,7 +4167,68 @@ def _claim_shopee_jobs_pg(
     all_products: list[dict] = []
     total_bl = 0
     total_marked_failed = 0
-    conn = _shopee_db_connect(server_url)
+    try:
+        conn = _shopee_db_connect(server_url)
+    except Exception:
+        conn = None
+
+    if conn is None:
+        # Máy trạm qua Cloudflare (https://db.aptm.io.vn) không mở TCP 5432 -> dùng HTTP API /api/thinaptm/claim-jobs-filtered
+        import urllib.request
+        cfg_s = _get_shopee_settings()
+        api_base = shopee_engine._normalize_db_server_url(server_url or cfg_s.get("sv_server_url") or shopee_engine.DEFAULT_SERVER_URL).rstrip("/")
+        api_key = cfg_s.get("sv_api_key") or shopee_engine._env_api_key()
+        for pass_idx in range(3):
+            remain = max(1, int(limit) - len(all_products))
+            payload = {
+                "client_id": client_id,
+                "market": market,
+                "limit": remain,
+                "sort_by": sort_by,
+                "min_item_id": int(min_item_id),
+                "min_commission": float(min_commission),
+                "min_sold": int(min_sold),
+                "min_monthly_sold": int(min_monthly_sold),
+                "min_price": float(min_price),
+                "max_price": float(max_price) if max_price is not None else None,
+                "include_existing": (pass_idx == 0),
+            }
+            req_http = urllib.request.Request(
+                f"{api_base}/api/thinaptm/claim-jobs-filtered",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-API-Key": api_key, "User-Agent": "MuseAI/1.0"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_http, timeout=25) as resp:
+                body = json.loads(resp.read().decode("utf-8", errors="replace"))
+            rows = body.get("products") or []
+            picked_new = int(body.get("picked_new") or 0)
+            raw_batch = [_row_to_prod(r) for r in rows]
+            clean_batch, bl_cnt, rejected = shopee_engine.normalize_and_filter_products(
+                raw_batch,
+                min_item_id=min_item_id,
+                min_commission=min_commission,
+                min_sold=min_sold,
+                min_monthly_sold=min_monthly_sold,
+                min_price=min_price,
+                max_price=max_price,
+                return_rejected=True,
+            )
+            all_products.extend(clean_batch)
+            total_bl += bl_cnt
+            if rejected:
+                rej_ids = [r.get("item_id") for r in rejected if r.get("item_id")]
+                if rej_ids:
+                    threading.Thread(
+                        target=shopee_engine.mark_blacklisted_jobs_failed,
+                        args=(api_base, api_key, rej_ids),
+                        daemon=True,
+                        name="bl-mark-fail-http",
+                    ).start()
+            if all_products or (picked_new == 0 and (pass_idx > 0 or not rows)):
+                break
+        return all_products, total_bl
+
     try:
         cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
         for pass_idx in range(3):
@@ -4732,7 +4796,30 @@ def shopee_capacity(mode: str = "manual", requested: int = 0, reset: bool = Fals
 def reclaim_stale_processing(hours: float = 24.0, market: str = "PH") -> int:
     """Trả về `pending` các SP kẹt ở `processing` quá `hours` giờ (máy đã tắt/hỏng không báo lại). Ghi danh sách vào
     data/backups/stale_processing_<giờ>.json trước khi sửa. Nhiều máy cùng chạy không sao (câu lệnh lặp lại được)."""
-    conn = _shopee_db_connect()
+    try:
+        conn = _shopee_db_connect()
+    except Exception:
+        conn = None
+    if conn is None:
+        import urllib.request
+        cfg_s = _get_shopee_settings()
+        api_base = shopee_engine._normalize_db_server_url(cfg_s.get("sv_server_url") or shopee_engine._env_server_url()).rstrip("/")
+        api_key = cfg_s.get("sv_api_key") or shopee_engine._env_api_key()
+        req_http = urllib.request.Request(
+            f"{api_base}/api/thinaptm/reclaim-stale",
+            data=json.dumps({"hours": float(hours), "market": str(market).upper()}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-API-Key": api_key, "User-Agent": "MuseAI/1.0"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_http, timeout=20) as resp:
+            body = json.loads(resp.read().decode("utf-8", errors="replace"))
+        rows = body.get("rows") or []
+        if rows:
+            bdir = os.path.join(CFG.data_dir, "backups")
+            os.makedirs(bdir, exist_ok=True)
+            with open(os.path.join(bdir, f"stale_processing_{time.strftime('%Y%m%d-%H%M%S')}.json"), "w", encoding="utf-8") as f:
+                json.dump(rows, f)
+        return int(body.get("reclaimed") or 0)
     try:
         cur = conn.cursor()
         cur.execute("SELECT item_id, claimed_by, claimed_at FROM shopee_products WHERE market = %s AND video_status = 'processing' "
@@ -4778,6 +4865,7 @@ def shopee_job_status(req: dict):
     me = str(req.get("client_id") or cfg.get("sv_client_id") or shopee_engine.DEFAULT_CLIENT_ID)
     if not item_id.isdigit():
         return {"skip": False, "reason": "item_id không phải số"}
+    row = None
     try:
         conn = _shopee_db_connect()
         try:
@@ -4786,9 +4874,23 @@ def shopee_job_status(req: dict):
             row = cur.fetchone()
         finally:
             conn.close()
-    except Exception as exc:
-        log.warning("Không kiểm tra được trạng thái SP %s trên Database: %s", item_id, exc)
-        return {"skip": False, "reason": f"không kiểm tra được Database: {exc}"}
+    except Exception:
+        try:
+            import urllib.request
+            api_base = shopee_engine._normalize_db_server_url(cfg.get("sv_server_url") or shopee_engine._env_server_url()).rstrip("/")
+            api_key = cfg.get("sv_api_key") or shopee_engine._env_api_key()
+            req_http = urllib.request.Request(
+                f"{api_base}/api/thinaptm/job-status/{item_id}",
+                headers={"X-API-Key": api_key, "User-Agent": "MuseAI/1.0"},
+                method="GET",
+            )
+            with urllib.request.urlopen(req_http, timeout=6) as resp:
+                body = json.loads(resp.read().decode("utf-8", errors="replace"))
+            if body.get("found"):
+                row = (body.get("claimed_by") or "", body.get("video_status") or "")
+        except Exception as exc:
+            log.warning("Không kiểm tra được trạng thái SP %s trên Database: %s", item_id, exc)
+            return {"skip": False, "reason": f"không kiểm tra được Database: {exc}"}
     if not row:
         return {"skip": False, "reason": "SP không có trong Database"}
     owner, status = str(row[0] or ""), str(row[1] or "")
@@ -5157,55 +5259,82 @@ def _shopee_db_connect(server_url: str | None = None):
     import psycopg2
     import urllib.parse
 
-    host = "100.79.170.67"
+    host = os.environ.get("SHOPEE_DB_HOST", "").strip() or "127.0.0.1"
     if server_url:
         try:
             raw_url = str(server_url).strip()
             parsed = urllib.parse.urlsplit(raw_url if "://" in raw_url else f"http://{raw_url}")
-            if parsed.hostname:
-                host = parsed.hostname
+            parsed_host = (parsed.hostname or "").strip().lower()
+            # Domain Cloudflare Tunnel (vd db.aptm.io.vn) chỉ proxy HTTP :3000, không mở TCP :5432 -> thử 127.0.0.1 cục bộ
+            if parsed_host and not parsed_host.endswith(".aptm.io.vn") and parsed_host != "100.79.170.67":
+                host = parsed_host
         except Exception:
             pass
     return psycopg2.connect(
         host=host,
-        port=5432,
-        dbname="shopee_db",
-        user="postgres",
-        password="postgres123",
-        connect_timeout=4
+        port=int(os.environ.get("SHOPEE_DB_PORT", "5432") or 5432),
+        dbname=os.environ.get("SHOPEE_DB_NAME", "shopee_db") or "shopee_db",
+        user=os.environ.get("SHOPEE_DB_USER", "postgres") or "postgres",
+        password=os.environ.get("SHOPEE_DB_PASSWORD", "postgres123") or "postgres123",
+        connect_timeout=2
     )
 
 
 def query_shopee_db_images(item_ids: list[str], market: str = "PH") -> dict[str, str]:
-    """Truy vấn trực tiếp link ảnh sản phẩm từ PostgreSQL shopee_products theo ItemID."""
+    """Truy vấn link ảnh sản phẩm từ PostgreSQL cục bộ hoặc fallback qua HTTP API (https://db.aptm.io.vn)."""
     results = {}
+    num_ids = [int(i) for i in item_ids if str(i).isdigit()]
+    if not num_ids:
+        return results
+
+    def _collect_rows(rows_iter):
+        for r in rows_iter:
+            iid = str(r["item_id"])
+            raw_img = str(r.get("image_url") or "").strip()
+            mkt = (r.get("market") or market).lower()
+            clean_img = ""
+            if raw_img:
+                if raw_img.startswith("//"):
+                    clean_img = "https:" + raw_img
+                elif raw_img.startswith("http://") or raw_img.startswith("https://"):
+                    clean_img = raw_img
+                else:
+                    clean_img = f"https://cf.shopee.{mkt}/file/{raw_img}"
+                if "@resize" in clean_img:
+                    clean_img = clean_img.split("@resize")[0]
+                if "_tn" in clean_img:
+                    clean_img = clean_img.replace("_tn", "")
+            if clean_img:
+                results[iid] = clean_img
+
     try:
         import psycopg2.extras
         conn = _shopee_db_connect()
-        cur = conn.cursor(cursor_factory=psycopg2.extras.DictCursor)
-        num_ids = [int(i) for i in item_ids if str(i).isdigit()]
-        if num_ids:
+        try:
+            cur = conn.cursor(cursor_factory=psycopg2.extras.DictCursor)
             cur.execute("SELECT item_id, image_url, market FROM shopee_products WHERE item_id = ANY(%s);", (num_ids,))
-            for r in cur.fetchall():
-                iid = str(r["item_id"])
-                raw_img = str(r["image_url"] or "").strip()
-                mkt = (r["market"] or market).lower()
-                clean_img = ""
-                if raw_img:
-                    if raw_img.startswith("//"):
-                        clean_img = "https:" + raw_img
-                    elif raw_img.startswith("http://") or raw_img.startswith("https://"):
-                        clean_img = raw_img
-                    else:
-                        clean_img = f"https://cf.shopee.{mkt}/file/{raw_img}"
-                    if "@resize" in clean_img:
-                        clean_img = clean_img.split("@resize")[0]
-                    if "_tn" in clean_img:
-                        clean_img = clean_img.replace("_tn", "")
-                if clean_img:
-                    results[iid] = clean_img
-        cur.close()
-        conn.close()
+            _collect_rows([dict(r) for r in cur.fetchall()])
+            cur.close()
+        finally:
+            conn.close()
+        return results
+    except Exception:
+        pass
+
+    try:
+        import urllib.request
+        cfg_s = _get_shopee_settings()
+        api_base = shopee_engine._normalize_db_server_url(cfg_s.get("sv_server_url") or shopee_engine._env_server_url()).rstrip("/")
+        api_key = cfg_s.get("sv_api_key") or shopee_engine._env_api_key()
+        req_http = urllib.request.Request(
+            f"{api_base}/api/products/images",
+            data=json.dumps({"item_ids": [str(x) for x in num_ids]}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-API-Key": api_key, "User-Agent": "MuseAI/1.0"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_http, timeout=10) as resp:
+            body = json.loads(resp.read().decode("utf-8", errors="replace"))
+        _collect_rows(body.get("items") or [])
     except Exception as e:
         log.warning("query_shopee_db_images lỗi kết nối/truy vấn: %s", e)
     return results
@@ -5886,8 +6015,11 @@ async def connect_managed_openvpn(req: dict | None = None):
     req = req or {}
     ovpn_content = str(req.get("ovpn_content") or "")
     filename = str(req.get("filename") or "").strip()
+    profile_name = str(req.get("profile_name") or "").strip()
     username = str(req.get("username") or "").strip()
     password = str(req.get("password") or "")
+    auto_connect = req.get("auto_connect")
+    auto_connect_val = None if auto_connect is None else bool(auto_connect)
 
     def _do():
         old_prov = proxy_manager.get_provider()
@@ -5898,6 +6030,8 @@ async def connect_managed_openvpn(req: dict | None = None):
             filename=filename,
             username=username,
             password=password,
+            profile_name=profile_name,
+            auto_connect=auto_connect_val,
         )
         return _finalize_local_vpn_activation(br, cleanup_on_fail=True)
 
@@ -7084,6 +7218,16 @@ async def _startup():
         store.fail_interrupted_tasks()
     except Exception as exc:  # noqa: BLE001
         log.warning("Không đóng được task cũ khi khởi động: %s", exc)
+    # Nếu máy này đã chọn chạy OpenVPN riêng + bật tự kết nối khi mở MuseAI -> tự nối nền
+    try:
+        import proxy_manager as _pm_boot
+        threading.Thread(
+            target=_pm_boot.auto_connect_saved_ovpn_if_enabled,
+            daemon=True,
+            name="ovpn-autostart",
+        ).start()
+    except Exception:
+        pass
     # Key rỗng hoặc trùng key mặc định công khai (ai đọc source cũng biết) -> tự sinh key ngẫu nhiên.
     if not CFG.api_key or CFG.api_key in _PUBLIC_DEFAULT_KEYS:
         new_key = "m2a_" + secrets.token_hex(24)

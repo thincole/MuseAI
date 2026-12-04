@@ -746,6 +746,79 @@ def start_hma_bridge(
     }
 
 
+_OVPN_COUNTRY_MAP = {
+    "au": ("🇦🇺", "Australia (Úc)"),
+    "br": ("🇧🇷", "Brazil"),
+    "ca": ("🇨🇦", "Canada"),
+    "jp": ("🇯🇵", "Japan (Nhật)"),
+    "sg": ("🇸🇬", "Singapore"),
+    "us": ("🇺🇸", "United States (Mỹ)"),
+    "uk": ("🇬🇧", "United Kingdom (Anh)"),
+    "gb": ("🇬🇧", "United Kingdom (Anh)"),
+    "de": ("🇩🇪", "Germany (Đức)"),
+    "nl": ("🇳🇱", "Netherlands (Hà Lan)"),
+    "fr": ("🇫🇷", "France (Pháp)"),
+    "kr": ("🇰🇷", "South Korea (Hàn)"),
+    "hk": ("🇭🇰", "Hong Kong"),
+    "tw": ("🇹🇼", "Taiwan (Đài Loan)"),
+    "th": ("🇹🇭", "Thailand (Thái Lan)"),
+    "id": ("🇮🇩", "Indonesia"),
+    "my": ("🇲🇾", "Malaysia"),
+    "in": ("🇮🇳", "India (Ấn Độ)"),
+    "ch": ("🇨🇭", "Switzerland (Thụy Sĩ)"),
+    "se": ("🇸🇪", "Sweden (Thụy Điển)"),
+    "vn": ("🇻🇳", "Vietnam"),
+}
+
+
+def get_ovpn_search_dirs() -> list[str]:
+    root_dir = os.path.dirname(os.path.abspath(__file__))
+    parent_dir = os.path.dirname(root_dir)
+    return [
+        os.path.join(parent_dir, "OpenVPN"),
+        os.path.join(root_dir, "OpenVPN"),
+        VPN_DATA_DIR,
+    ]
+
+
+def list_ovpn_profiles() -> list[dict]:
+    """Quét toàn bộ file .ovpn trong thư mục OpenVPN (ví dụ E:\\0 - MuseAI\\OpenVPN) để chọn nhanh 1 nước/máy."""
+    found: list[dict] = []
+    seen: set[str] = set()
+    skip_names = {"active.ovpn", "run.ovpn"}
+    for folder in get_ovpn_search_dirs():
+        if not os.path.isdir(folder):
+            continue
+        try:
+            names = sorted(os.listdir(folder), key=lambda x: x.lower())
+        except OSError:
+            continue
+        for fname in names:
+            low = fname.lower()
+            if not low.endswith(".ovpn") or low in skip_names or low in seen:
+                continue
+            full = os.path.join(folder, fname)
+            if not os.path.isfile(full):
+                continue
+            seen.add(low)
+            prefix = re.split(r"[._\- ]+", low)[0]
+            flag, cname = _OVPN_COUNTRY_MAP.get(prefix, ("🌐", prefix.upper() or fname))
+            label = f"{flag} {cname} ({fname})"
+            found.append({"name": fname, "label": label, "code": prefix.upper(), "path": full})
+    return found
+
+
+def find_shared_ovpn_auth_file() -> str | None:
+    """Tìm file auth.txt (2 dòng user/pass OpenVPN): ưu tiên data/vpn/auth.txt, fallback sang OpenVPN/auth.txt."""
+    if os.path.isfile(OVPN_AUTH_FILE):
+        return OVPN_AUTH_FILE
+    for folder in get_ovpn_search_dirs():
+        cand = os.path.join(folder, "auth.txt")
+        if os.path.isfile(cand):
+            return cand
+    return None
+
+
 def start_managed_openvpn(
     ovpn_content: str = "",
     filename: str = "",
@@ -753,6 +826,8 @@ def start_managed_openvpn(
     password: str = "",
     port: int | None = None,
     timeout: float = 30.0,
+    profile_name: str = "",
+    auto_connect: bool | None = None,
 ) -> dict:
     """Khởi chạy openvpn.exe chính chủ ở chế độ cô lập hoàn toàn (không chiếm default route/DNS Windows),
     sau đó gắn cầu nối 127.0.0.1:18888 vào đúng card OpenVPN vừa mở."""
@@ -783,6 +858,15 @@ def start_managed_openvpn(
 
     raw_text = (ovpn_content or "").strip()
     saved_name = (filename or "").strip()
+    prof_req = (profile_name or "").strip()
+    if not raw_text and prof_req:
+        prof_match = next((p for p in list_ovpn_profiles() if p["name"].lower() == prof_req.lower()), None)
+        if not prof_match:
+            raise RuntimeError(f"Không tìm thấy profile OpenVPN '{prof_req}' trong thư mục OpenVPN.")
+        with open(prof_match["path"], "r", encoding="utf-8", errors="replace") as f:
+            raw_text = f.read()
+        saved_name = prof_match["name"]
+
     if raw_text:
         with open(OVPN_RAW_FILE, "w", encoding="utf-8", newline="\n") as f:
             f.write(raw_text + "\n")
@@ -793,7 +877,7 @@ def start_managed_openvpn(
             raw_text = f.read()
         saved_name = saved_name or meta.get("ovpn_filename") or "active.ovpn"
     else:
-        raise RuntimeError("Chưa chọn file .ovpn (hãy chọn file .ovpn chính chủ trước khi kết nối)")
+        raise RuntimeError("Chưa chọn file .ovpn (chọn 1 nước trong danh sách hoặc bấm Chọn file .ovpn)")
 
     user_clean = (username or "").replace("\r", "").replace("\n", "").strip()
     pass_clean = (password or "").replace("\r", "").replace("\n", "")
@@ -802,8 +886,11 @@ def start_managed_openvpn(
         with open(OVPN_AUTH_FILE, "w", encoding="utf-8", newline="\n") as f:
             f.write(f"{user_clean}\n{pass_clean}\n")
         auth_path = OVPN_AUTH_FILE
-    elif os.path.isfile(OVPN_AUTH_FILE):
-        auth_path = OVPN_AUTH_FILE
+    else:
+        auth_path = find_shared_ovpn_auth_file()
+
+    if auto_connect is not None:
+        _update_settings(ovpn_auto_connect=bool(auto_connect))
 
     clean_ovpn, ovpn_info = hma_proxy.sanitize_ovpn_config(raw_text, strip_auth_user_pass=bool(auth_path))
     if ovpn_info.get("needs_auth") and not auth_path:
@@ -1070,6 +1157,7 @@ def get_hma_status(check_ip: bool = False) -> dict:
         ovpn_running = _ovpn_is_running_unlocked()
         wg_running = bool(_wg_service_installed)
     proxy_str = f"127.0.0.1:{port}" if (running and port) else ""
+    profiles = list_ovpn_profiles()
     out = {
         "ok": True,
         "running": running,
@@ -1084,7 +1172,9 @@ def get_hma_status(check_ip: bool = False) -> dict:
         "managed_ovpn_running": ovpn_running,
         "managed_wg_running": wg_running,
         "ovpn_saved_name": (meta_file.get("ovpn_filename") or "active.ovpn") if os.path.isfile(OVPN_RAW_FILE) else "",
-        "ovpn_has_auth": os.path.isfile(OVPN_AUTH_FILE),
+        "ovpn_has_auth": bool(find_shared_ovpn_auth_file()),
+        "ovpn_auto_connect": bool(_read_settings().get("ovpn_auto_connect", False)),
+        "ovpn_profiles": [{"name": p["name"], "label": p["label"], "code": p["code"]} for p in profiles],
         "wg_saved_name": (meta_file.get("wg_filename") or "museai_wg.conf") if os.path.isfile(WG_CONF_FILE) else "",
         "adapter_found": bool(det.get("found")),
         "adapter": det.get("adapter") or meta.get("adapter"),
@@ -1112,6 +1202,34 @@ def get_hma_status(check_ip: bool = False) -> dict:
             else:
                 out["hma_error"] = ip_or_err
     return out
+
+
+def auto_connect_saved_ovpn_if_enabled() -> None:
+    """Tự động bật lại OpenVPN riêng cho nước đã chọn trên máy này khi mở MuseAI (nếu người dùng bật tuỳ chọn)."""
+    try:
+        import hma_proxy
+        st = _read_settings()
+        if not st.get("ovpn_auto_connect"):
+            return
+        if get_provider() != PROVIDER_HMA or not is_proxy_enabled():
+            return
+        if not hma_proxy.find_openvpn_exe() or not hma_proxy.is_admin():
+            return
+        if not os.path.isfile(OVPN_RAW_FILE):
+            return
+        with _hma_lock:
+            if _hma_is_running_unlocked() and _ovpn_is_running_unlocked():
+                return
+        br = start_managed_openvpn(timeout=30.0)
+        ok_p, ip_or_err = test_proxy(br["proxy"], timeout=10.0)
+        if ok_p:
+            sync_all_accounts_with_homeproxy(rebalance=True)
+            log.info("🛡️ [OpenVPN AutoStart] Đã tự nối %s -> %s (IP %s)",
+                     br.get("ovpn_filename"), br.get("proxy"), ip_or_err)
+        else:
+            log.warning("🛡️ [OpenVPN AutoStart] Bridge %s mở nhưng chưa ra mạng (%s)", br.get("proxy"), ip_or_err)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("🛡️ [OpenVPN AutoStart] Không tự bật được OpenVPN khi khởi động: %s", exc)
 
 
 POOL_SOURCE_HOMEPROXY = "homeproxy_api"
