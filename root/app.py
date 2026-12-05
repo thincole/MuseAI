@@ -78,20 +78,16 @@ app = FastAPI(title="muse2api", version="1.5.4")
 # 放行来源不会带来越权风险；反之如果把来源限死，浏览器端的智能体
 # （Open WebUI / LobeChat / 各种 Web 客户端）会被 CORS 拦住用不了。
 _origins = [o.strip() for o in (CFG.cors_origins or "").split(",") if o.strip()]
+import inspect  # noqa: E402
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
 
 from hub_manager import hub_router
 app.include_router(hub_router, prefix="/api/hub", tags=["Account Hub"])
 
-app.add_middleware(CORSMiddleware,
-                   allow_origins=["*"],
-                   allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-                   allow_headers=["*"],
-                   expose_headers=["*"],
-                   max_age=600)
-
 # Các API nội bộ của Studio (Shopee / proxy / trình duyệt) đọc-ghi file và cấu hình trên máy,
 # nên bắt buộc Bearer key giống /admin/*. Đặt ở middleware để endpoint mới thêm sau cũng được bảo vệ.
+# QUAN TRỌNG: Đăng ký _require_key_for_internal_api TRƯỚC CORSMiddleware để CORSMiddleware bọc ngoài cùng
+# (mọi phản hồi 401/403/500 vẫn có đủ Access-Control-Allow-Origin, tránh cross-origin 127.0.0.x bị biến thành 'Failed to fetch').
 _PROTECTED_PREFIXES = ("/api/shopee/", "/api/proxy/", "/api/browser/")
 
 
@@ -103,7 +99,23 @@ async def _require_key_for_internal_api(request: Request, call_next):
             admin_auth(request.headers.get("authorization"))
         except HTTPException as exc:
             return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
-    return await call_next(request)
+    response = await call_next(request)
+    if request.headers.get("access-control-request-private-network", "").lower() == "true":
+        response.headers.setdefault("Access-Control-Allow-Private-Network", "true")
+    return response
+
+
+_cors_kwargs: dict[str, Any] = {
+    "allow_origins": ["*"],
+    "allow_methods": ["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+    "allow_headers": ["*"],
+    "expose_headers": ["*"],
+    "max_age": 600,
+}
+# Starlette >= 0.49 kiểm tra Access-Control-Request-Private-Network và trả 400 nếu allow_private_network=False
+if "allow_private_network" in inspect.signature(CORSMiddleware.__init__).parameters:
+    _cors_kwargs["allow_private_network"] = True
+app.add_middleware(CORSMiddleware, **_cors_kwargs)
 
 
 store = Store(CFG)
@@ -6630,9 +6642,20 @@ def _save_rendered_video_sync(req: dict) -> dict:
                 if img_path_to_use and os.path.isfile(img_path_to_use) and os.path.getsize(img_path_to_use) > 100:
                     log.info("[Ghep 12s] Đang ghép ảnh Outro vào %s (đã chọn: %ss)...",
                              target_name, ai_dur or "?")
-                    ok = shopee_engine.ghep_anh_12s(src, img_path_to_use, dst, fallback_duration=ai_dur)
+                    ghep_meta: dict[str, Any] = {}
+                    ok = shopee_engine.ghep_anh_12s(
+                        src, img_path_to_use, dst, fallback_duration=ai_dur, out_meta=ghep_meta
+                    )
                     if ok:
-                        valid, out_dur = shopee_engine.is_valid_12s_output(dst)
+                        if (
+                            ghep_meta.get("verified")
+                            and ghep_meta.get("duration") is not None
+                            and os.path.isfile(dst)
+                            and os.path.getsize(dst) > 100000
+                        ):
+                            valid, out_dur = True, float(ghep_meta["duration"])
+                        else:
+                            valid, out_dur = shopee_engine.is_valid_12s_output(dst)
                         if valid:
                             stitched = True
                             log.info("[Ghep 12s] Ghép thành công: %s (%.2fs)", dst, out_dur)
@@ -6774,9 +6797,9 @@ def _run_async_save_job(job_id: str, payload: dict) -> None:
 
 
 @app.post("/api/shopee/save-rendered-video")
-def save_rendered_video(req: dict):
+async def save_rendered_video(req: dict):
     """Lưu video đã render sang thư mục đầu ra chỉ định.
-    Nếu async_mode=True, đẩy ngay vào hàng đợi xử lý nền (trả về trong < 2ms để giải phóng giới hạn 6 kết nối HTTP/1.1 của trình duyệt)."""
+    Nếu async_mode=True, đẩy ngay vào hàng đợi xử lý nền trực tiếp trên event loop (< 1ms, không bị chặn bởi AnyIO threadpool 40 luồng)."""
     if req.get("async_mode"):
         job_id = "sv_" + uuid.uuid4().hex[:12]
         now = time.time()
@@ -6792,12 +6815,12 @@ def save_rendered_video(req: dict):
             }
         _SAVE_VIDEO_EXECUTOR.submit(_run_async_save_job, job_id, dict(req))
         return {"success": True, "async_job_id": job_id, "queued": True}
-    return _save_rendered_video_sync(req)
+    return await asyncio.to_thread(_save_rendered_video_sync, req)
 
 
 @app.get("/api/shopee/save-jobs-status")
-def get_save_jobs_status(ids: str = ""):
-    """Kiểm tra trạng thái hàng loạt các tác vụ lưu/ghép video đang chạy nền."""
+async def get_save_jobs_status(ids: str = ""):
+    """Kiểm tra trạng thái hàng loạt các tác vụ lưu/ghép video đang chạy nền (chạy trực tiếp trên event loop, không tốn threadpool)."""
     req_ids = [x.strip() for x in (ids or "").split(",") if x.strip()]
     out: dict[str, dict[str, Any]] = {}
     with _SAVE_JOBS_LOCK:

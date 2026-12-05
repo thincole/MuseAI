@@ -5124,7 +5124,7 @@
       videoPayload.reference_image = refImageDataUrl;
     }
     appendShopeeLog(`> [Luồng ${workerId}] Gửi yêu cầu render (${label || 'Clip'}, ${durationSec}s) tới Muse.ai...`);
-    const vRes = await fetch(shopeeBgUrl("/v1/videos"), {
+    const vRes = await shopeeFetch("/v1/videos", {
       method: "POST",
       headers: getHeaders(),
       body: JSON.stringify(videoPayload)
@@ -5147,7 +5147,7 @@
       // task vẫn chạy trên máy chủ -> hỏi lại lần sau thay vì báo lỗi SP.
       let pData;
       try {
-        const pollRes = await fetch(shopeeBgUrl(`/v1/videos/${taskId}`), { headers: getHeaders() });
+        const pollRes = await shopeeFetch(`/v1/videos/${taskId}`, { headers: getHeaders() }, { retries: 1 });
         if (!pollRes.ok) continue;
         pData = await pollRes.json();
       } catch (_) {
@@ -5189,9 +5189,14 @@
     const h = window.location.hostname;
     if ((h === "127.0.0.1" || h === "localhost") && window.location.protocol === "http:") {
       const port = window.location.port || "18610";
-      fetch(`http://127.0.0.2:${port}/api/version`, { method: "GET" })
+      // Gửi kèm custom header để ép trình duyệt chạy thật CORS preflight (OPTIONS + Private Network Access)
+      // thay vì simple GET — nếu WebView2/CORS chặn 127.0.0.2 thì giữ nguyên same-origin.
+      fetch(`http://127.0.0.2:${port}/api/version`, {
+        method: "GET",
+        headers: { "X-Shard-Probe": "1" }
+      })
         .then(r => { if (r && r.ok) _loopbackShardReady = true; })
-        .catch(() => {});
+        .catch(() => { _loopbackShardReady = false; });
     }
   })();
 
@@ -5202,6 +5207,38 @@
       return `http://127.0.0.${idx}:${port}${path}`;
     }
     return path;
+  }
+
+  async function shopeeFetch(path, init = {}, opts = {}) {
+    const preferSameOrigin = !!opts.preferSameOrigin;
+    const maxRetries = Math.max(0, Number.isFinite(opts.retries) ? opts.retries : 2);
+    let lastErr = null;
+    let lastUrl = path;
+
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      const useSameOrigin = preferSameOrigin || attempt > 0 || !_loopbackShardReady;
+      const url = useSameOrigin ? path : shopeeBgUrl(path);
+      lastUrl = url;
+      try {
+        return await fetch(url, init);
+      } catch (err) {
+        lastErr = err;
+        // Nếu người dùng/timeout chủ động abort -> không retry
+        if (init && init.signal && init.signal.aborted) throw err;
+        // Cross-origin 127.0.0.2..17 gặp Failed to fetch (CORS/PNA/loopback) -> tắt shard & chuyển thẳng về same-origin ngay
+        if (!useSameOrigin && url !== path) {
+          _loopbackShardReady = false;
+          continue;
+        }
+        if (attempt < maxRetries) {
+          await bgSleep(350 * (attempt + 1));
+        }
+      }
+    }
+    const baseMsg = (lastErr && lastErr.message) ? lastErr.message : String(lastErr || "Failed to fetch");
+    const wrapped = new Error(`${baseMsg} [${lastUrl}]`);
+    wrapped.cause = lastErr;
+    throw wrapped;
   }
 
   const _pendingSaveVideoJobs = new Map();
@@ -5218,9 +5255,11 @@
           const allIds = Array.from(_pendingSaveVideoJobs.keys());
           for (let i = 0; i < allIds.length; i += 40) {
             const chunk = allIds.slice(i, i + 40);
-            const res = await fetch(shopeeBgUrl(`/api/shopee/save-jobs-status?ids=${encodeURIComponent(chunk.join(","))}`), {
-              headers: getHeaders()
-            });
+            const res = await shopeeFetch(
+              `/api/shopee/save-jobs-status?ids=${encodeURIComponent(chunk.join(","))}`,
+              { headers: getHeaders() },
+              { preferSameOrigin: true, retries: 1 }
+            );
             if (!res.ok) continue;
             const data = await res.json();
             const jobs = (data && data.jobs) || {};
@@ -5249,11 +5288,17 @@
   }
 
   async function saveRenderedVideoAsync(payload) {
-    const res = await fetch(shopeeBgUrl("/api/shopee/save-rendered-video"), {
-      method: "POST",
-      headers: getHeaders(),
-      body: JSON.stringify({ ...payload, async_mode: true })
-    });
+    // async_mode=true trả job_id trực tiếp từ event loop trong < 2ms (không giữ socket HTTP/1.1),
+    // nên gọi thẳng same-origin + tự retry để tránh hoàn toàn lỗi cross-origin/PNA 'Failed to fetch'.
+    const res = await shopeeFetch(
+      "/api/shopee/save-rendered-video",
+      {
+        method: "POST",
+        headers: getHeaders(),
+        body: JSON.stringify({ ...payload, async_mode: true })
+      },
+      { preferSameOrigin: true, retries: 3 }
+    );
     if (!res.ok) {
       const errText = await res.text();
       return { ok: false, status: res.status, errorText: errText };
@@ -5280,7 +5325,7 @@
     if (!(prod._need_fetch || (!prod.image && prod.url))) return;
     appendShopeeLog(`> [${who}] Đang cào thông tin & ảnh từ Shopee URL: ${prod.url}...`);
     try {
-      const fetchRes = await fetch(shopeeBgUrl("/api/shopee/fetch-single-link"), {
+      const fetchRes = await shopeeFetch("/api/shopee/fetch-single-link", {
         method: "POST",
         headers: getHeaders(),
         body: JSON.stringify({ url: prod.url })
@@ -5303,7 +5348,7 @@
   }
 
   async function fetchShopeePrompt(prod, form) {
-    const promptRes = await fetch(shopeeBgUrl("/api/shopee/test-prompt"), {
+    const promptRes = await shopeeFetch("/api/shopee/test-prompt", {
       method: "POST",
       headers: getHeaders(),
       body: JSON.stringify({
@@ -5324,7 +5369,7 @@
   async function checkShopeeJobOwnership(prod) {
     if (prod._is_imported) return { skip: false };
     try {
-      const res = await fetch(shopeeBgUrl("/api/shopee/job-status"), {
+      const res = await shopeeFetch("/api/shopee/job-status", {
         method: "POST",
         headers: getHeaders(),
         body: JSON.stringify({ item_id: prod.item_id })
@@ -5342,7 +5387,7 @@
     const prep = { name: prod.name, imgUrl: shopeeProductImageUrl(prod), dataUrl: null, promptData: null };
     if (prep.imgUrl) {
       try {
-        const imgRes = await fetch(shopeeBgUrl("/api/shopee/download-image"), {
+        const imgRes = await shopeeFetch("/api/shopee/download-image", {
           method: "POST",
           headers: getHeaders(),
           body: JSON.stringify({ image_url: prep.imgUrl, item_id: prod.item_id })
@@ -5421,7 +5466,7 @@
       const chkCtrl = typeof AbortController !== "undefined" ? new AbortController() : null;
       const chkTimer = chkCtrl ? setTimeout(() => chkCtrl.abort(), 5000) : null;
       try {
-        const checkRes = await fetch(shopeeBgUrl(`/api/shopee/check-temp-clips?out_dir=${encodeURIComponent(outDir)}&item_id=${encodeURIComponent(prod.item_id)}&duration=${checkDuration}`), {
+        const checkRes = await shopeeFetch(`/api/shopee/check-temp-clips?out_dir=${encodeURIComponent(outDir)}&item_id=${encodeURIComponent(prod.item_id)}&duration=${checkDuration}`, {
           headers: getHeaders(),
           signal: chkCtrl ? chkCtrl.signal : undefined
         });
@@ -5449,11 +5494,11 @@
       renderShopeeProductsConsole();
       if (!prod._is_imported) {
         try {
-          await fetch(shopeeBgUrl("/api/shopee/complete"), {
+          await shopeeFetch("/api/shopee/complete", {
             method: "POST",
             headers: getHeaders(),
             body: JSON.stringify({ item_id: prod.item_id, status: "completed", video_path: finalVideoFile })
-          });
+          }, { preferSameOrigin: true, retries: 2 });
         } catch (_) {}
       }
       return;
@@ -5472,7 +5517,7 @@
       appendShopeeLog(`   + Clip B: ${clipBFile}`);
       appendShopeeLog(`> [Luồng ${workerId}] Bỏ qua gọi Muse.ai, ghép Clip A + Clip B thành video 16s qua FFmpeg ngay...`);
 
-      const concatRes = await fetch(shopeeBgUrl("/api/shopee/concat-videos"), {
+      const concatRes = await shopeeFetch("/api/shopee/concat-videos", {
         method: "POST",
         headers: getHeaders(),
         body: JSON.stringify({
@@ -5506,11 +5551,11 @@
       appendShopeeLog(`✓ [Luồng ${workerId}] Đã lưu video 16s hoàn chỉnh vào: ${finalSavedPath}`, "#4ade80");
 
       if (!prod._is_imported) {
-        await fetch(shopeeBgUrl("/api/shopee/complete"), {
+        await shopeeFetch("/api/shopee/complete", {
           method: "POST",
           headers: getHeaders(),
           body: JSON.stringify({ item_id: prod.item_id, status: "completed", video_path: finalSavedPath })
-        });
+        }, { preferSameOrigin: true, retries: 2 });
         appendShopeeLog(`✓ [Luồng ${workerId}] Đã báo cáo hoàn tất Job ID: ${prod.item_id} về Database Shopee.`);
       } else {
         appendShopeeLog(`✓ [Luồng ${workerId}] Hoàn tất xuất video cho Link Shopee: ${prod.item_id} (Lưu tại: ${finalSavedPath})`);
@@ -5529,7 +5574,7 @@
       for (let attempt = 1; attempt <= 2 && !refImageDataUrl; attempt++) {
         if (attempt > 1) await new Promise(r => setTimeout(r, 2000));
         try {
-          const imgRes = await fetch(shopeeBgUrl("/api/shopee/download-image"), {
+          const imgRes = await shopeeFetch("/api/shopee/download-image", {
             method: "POST",
             headers: getHeaders(),
             body: JSON.stringify({ image_url: imgUrl, item_id: prod.item_id })
@@ -5573,7 +5618,7 @@
         const rawA = await renderSingleVideoClip(promptData.prompts[0], refImageDataUrl, ar, 8, workerId, "Clip A (0-8s)");
         prod._clipA = rawA;
         try {
-          const saveResA = await fetch(shopeeBgUrl("/api/shopee/save-temp-clip"), {
+          const saveResA = await shopeeFetch("/api/shopee/save-temp-clip", {
             method: "POST",
             headers: getHeaders(),
             body: JSON.stringify({ filename: rawA, out_dir: outDir, item_id: String(prod.item_id), part: "a" })
@@ -5602,7 +5647,7 @@
         const rawB = await renderSingleVideoClip(promptData.prompts[1], refImageDataUrl, ar, 8, workerId, "Clip B (8-16s)");
         prod._clipB = rawB;
         try {
-          const saveResB = await fetch(shopeeBgUrl("/api/shopee/save-temp-clip"), {
+          const saveResB = await shopeeFetch("/api/shopee/save-temp-clip", {
             method: "POST",
             headers: getHeaders(),
             body: JSON.stringify({ filename: rawB, out_dir: outDir, item_id: String(prod.item_id), part: "b" })
@@ -5638,7 +5683,7 @@
     let rawSavedToTemp = false;
     if (effectiveIs16s) {
       appendShopeeLog(`> [Luồng ${workerId}] Đang ghép Clip A + Clip B thành video 16s qua FFmpeg...`);
-      const concatRes = await fetch(shopeeBgUrl("/api/shopee/concat-videos"), {
+      const concatRes = await shopeeFetch("/api/shopee/concat-videos", {
         method: "POST",
         headers: getHeaders(),
         body: JSON.stringify({
@@ -5658,7 +5703,7 @@
       // save-rendered-video đọc thẳng từ media_dir để tránh 1 vòng HTTP + ghi/xóa file thừa trên ổ xuất,
       // và tự chuyển sang temp/{item_id}-raw.mp4 nếu FFmpeg gặp lỗi).
       try {
-        const sRes = await fetch(shopeeBgUrl("/api/shopee/save-temp-clip"), {
+        const sRes = await shopeeFetch("/api/shopee/save-temp-clip", {
           method: "POST",
           headers: getHeaders(),
           body: JSON.stringify({ filename: finishedVideoFilename, out_dir: outDir, item_id: prod.item_id, part: "raw", image_url: imgUrl })
@@ -5697,11 +5742,11 @@
         appendShopeeLog(`⚠️ [Luồng ${workerId}] SP ${prod.item_id}: chưa ghép được Outro 12s (${saveOut.status}) -> giữ video AI trong temp/${prod.item_id}-raw.mp4, bấm "Ghép Clip Temp" để ghép sau.`);
         const pendingPath = outDir ? `${outDir}/${targetFileName}` : targetFileName;
         if (!prod._is_imported) {
-          await fetch(shopeeBgUrl("/api/shopee/complete"), {
+          await shopeeFetch("/api/shopee/complete", {
             method: "POST",
             headers: getHeaders(),
             body: JSON.stringify({ item_id: prod.item_id, status: "completed", video_path: pendingPath })
-          });
+          }, { preferSameOrigin: true, retries: 2 });
           appendShopeeLog(`✓ [Luồng ${workerId}] Đã báo hoàn tất Job ID: ${prod.item_id} về Database (video AI chờ ghép 12s trong temp).`);
         }
         updateTempStitchButtonStatus();
@@ -5720,7 +5765,7 @@
     }
 
     if (!prod._is_imported) {
-      await fetch(shopeeBgUrl("/api/shopee/complete"), {
+      await shopeeFetch("/api/shopee/complete", {
         method: "POST",
         headers: getHeaders(),
         body: JSON.stringify({
@@ -5728,7 +5773,7 @@
           status: "completed",
           video_path: finalSavedPath
         })
-      });
+      }, { preferSameOrigin: true, retries: 2 });
       appendShopeeLog(`✓ [Luồng ${workerId}] Đã báo cáo hoàn tất Job ID: ${prod.item_id} về Database Shopee.`);
     } else {
       appendShopeeLog(`✓ [Luồng ${workerId}] Hoàn tất xuất video cho Link Shopee: ${prod.item_id} (Lưu tại: ${finalSavedPath})`);

@@ -2772,7 +2772,8 @@ def ghep_anh_12s(
     output_path: str,
     ai_duration: float | None = None,
     total_duration: float = 12.0,
-    fallback_duration: float | None = None
+    fallback_duration: float | None = None,
+    out_meta: dict | None = None,
 ) -> bool:
     """Ghép ảnh sản phẩm làm Outro vào video AI để tạo thành video chuẩn 12.0s:
     - Nếu video AI 8s: giữ nguyên tốc độ chuẩn 8s (không làm chậm), tạo Outro ảnh phóng to (zoom-in) 4s -> Tổng 12.0s.
@@ -2928,10 +2929,10 @@ def ghep_anh_12s(
         # --- Ngoài FFMPEG_SEMAPHORE: kiểm tra hợp lệ trên SSD rồi mới move atomic sang thư mục output ---
         if staged_out:
             out_dur = probe_media_duration(staged_out)
-            if out_dur is not None and abs(out_dur - total_duration) > OUTRO_TOLERANCE_SECONDS:
+            if out_dur is None or abs(out_dur - total_duration) > OUTRO_TOLERANCE_SECONDS:
                 log.warning(
-                    "ghep_anh_12s: video ghép trên SSD dài %.2fs (kỳ vọng %.1fs) -> hủy không move sang output",
-                    out_dur, total_duration,
+                    "ghep_anh_12s: video ghép trên SSD không hợp lệ (đo=%s, kỳ vọng %.1fs) -> hủy không move sang output",
+                    f"{out_dur:.2f}s" if out_dur is not None else "None", total_duration,
                 )
                 return False
             t_mv0 = time.time()
@@ -2940,6 +2941,9 @@ def ghep_anh_12s(
             if not ok:
                 log.warning("ghep_anh_12s lỗi move từ SSD tạm %s -> %s", staged_out, output_path)
                 return False
+            if out_meta is not None:
+                out_meta["verified"] = True
+                out_meta["duration"] = out_dur
             if _drive_key(staged_out) != _drive_key(output_path):
                 log.info(
                     "✓ [FFmpeg] Đã ghép Outro 12s vào %s thành công (encode %.2fs trên SSD %s, move->%s %.2fs, tổng %.2fs)",
