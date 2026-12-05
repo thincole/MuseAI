@@ -1885,6 +1885,11 @@
                 🔄 Tự nhận thêm SP
               </label>
 
+              <label style="display:flex;align-items:center;gap:5px;font-size:12px;font-weight:700;color:#fbbf24;cursor:pointer;" title="Bỏ qua bước rà soát thư mục xuất và temp (check-temp-clips / batch-check-clips) trước khi render — khuyến nghị bật khi lưu qua LAN vào thư mục có hàng trăm nghìn file để render ngay, không bị khựng">
+                <input type="checkbox" id="sp_skip_check_clips" onchange="saveShopeeSettings()">
+                ⚡ Bỏ qua check temp clips
+              </label>
+
               <span id="shopeeSpeedText" style="font-size:12.5px;color:#fbbf24;font-weight:700;display:none;background:rgba(251,191,36,0.1);padding:3px 8px;border-radius:6px;border:1px solid rgba(251,191,36,0.3);">⚡ -- video/phút</span>
               <span id="batchProgressText" style="font-size:12px;color:#34d399;font-weight:600;"></span>
 
@@ -4305,6 +4310,10 @@
       }
       if (data.ssd_staging_info) renderSsdStagingBadge(data.ssd_staging_info);
       if (data.auto_claim !== undefined) document.getElementById("sp_auto_claim").checked = !!data.auto_claim;
+      if (data.skip_check_clips !== undefined) {
+        const elSkipClips = document.getElementById("sp_skip_check_clips");
+        if (elSkipClips) elSkipClips.checked = !!data.skip_check_clips;
+      }
       if (data.jobs_per_account !== undefined) {
         const elJobs = document.getElementById("sp_jobs_per_account");
         if (elJobs) elJobs.value = String(parseInt(data.jobs_per_account) >= 2 ? 2 : 1);
@@ -4523,6 +4532,7 @@
       ghep_anh: document.getElementById("sp_ghep_anh").checked,
       ssd_staging: document.getElementById("sp_ssd_staging") ? !!document.getElementById("sp_ssd_staging").checked : true,
       auto_claim: !!document.getElementById("sp_auto_claim")?.checked,
+      skip_check_clips: !!document.getElementById("sp_skip_check_clips")?.checked,
       jobs_per_account: getShopeeJobsPerAccount(),
       account_dispatch_mode: getShopeeDispatchMode(),
       ffmpeg_concurrency: Math.max(1, Math.min(64, parseInt(document.getElementById("sp_ffmpeg_threads")?.value) || 16)),
@@ -4826,6 +4836,10 @@
   async function batchCheckClipsForConsole() {
     if (!shopeeClaimedProducts || shopeeClaimedProducts.length === 0) return;
     const form = getShopeeFormData();
+    if (form.skip_check_clips) {
+      shopeeClaimedProducts.forEach(p => { if (p) p._clipsChecked = true; });
+      return;
+    }
     const outDir = form.out_dir || "";
     const durStr = String(form.duration || "").toLowerCase();
     // Chế độ 2 clip A + B chỉ do độ dài 16s quyết định (8s/10s luôn 1 clip + ghép Outro 12s)
@@ -4883,6 +4897,7 @@
         }
       }
     } catch (e) {
+      shopeeClaimedProducts.forEach(p => { if (p) p._clipsChecked = true; });
       if (e && e.name === "AbortError") {
         appendShopeeLog("⚠️ Rà soát thư mục quá 12s (thư mục mạng lớn/chậm) -> bỏ qua rà soát và bắt đầu render ngay!");
       }
@@ -5397,9 +5412,19 @@
     let clipBFile = is16s ? (prod._clipB || null) : null;
     let finalVideoFile = prod._final_video || null;
 
+    const skipCheckClips = !!form.skip_check_clips || !!document.getElementById("sp_skip_check_clips")?.checked;
+    if (skipCheckClips) {
+      prod._clipsChecked = true;
+    }
+
     if (!prod._clipsChecked) {
+      const chkCtrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+      const chkTimer = chkCtrl ? setTimeout(() => chkCtrl.abort(), 5000) : null;
       try {
-        const checkRes = await fetch(shopeeBgUrl(`/api/shopee/check-temp-clips?out_dir=${encodeURIComponent(outDir)}&item_id=${encodeURIComponent(prod.item_id)}&duration=${checkDuration}`), { headers: getHeaders() });
+        const checkRes = await fetch(shopeeBgUrl(`/api/shopee/check-temp-clips?out_dir=${encodeURIComponent(outDir)}&item_id=${encodeURIComponent(prod.item_id)}&duration=${checkDuration}`), {
+          headers: getHeaders(),
+          signal: chkCtrl ? chkCtrl.signal : undefined
+        });
         if (checkRes.ok) {
           const chk = await checkRes.json();
           prod._clipsChecked = true;
@@ -5409,7 +5434,11 @@
             if (chk.clip_b) clipBFile = chk.clip_b;
           }
         }
-      } catch (_) {}
+      } catch (_) {
+        prod._clipsChecked = true;
+      } finally {
+        if (chkTimer) clearTimeout(chkTimer);
+      }
     }
 
     // TRƯỜNG HỢP 1: ĐÃ CÓ VIDEO HOÀN CHỈNH TRONG THƯ MỤC XUẤT
@@ -5823,9 +5852,14 @@
       appendShopeeLog(`🚀 BẮT ĐẦU CHẠY BATCH RENDER CHO ${shopeeClaimedProducts.length} SẢN PHẨM VỚI ${maxWorkers} LUỒNG SONG SONG (${aliveAccounts} TÀI KHOẢN KHẢ DỤNG × tối đa ${jobsPerAcc} video/TK)...`);
     }
 
-    // Rà soát trước toàn bộ danh sách sản phẩm trong thư mục temp và outDir
-    appendShopeeLog("🔍 Đang rà soát thư mục xuất và thư mục temp để nhận diện các clip/video đã tạo sẵn...");
-    await batchCheckClipsForConsole();
+    // Rà soát trước toàn bộ danh sách sản phẩm trong thư mục temp và outDir (trừ khi bật Bỏ qua check temp clips)
+    if (form.skip_check_clips) {
+      shopeeClaimedProducts.forEach(p => { if (p) p._clipsChecked = true; });
+      appendShopeeLog("⚡ Đã bật 'Bỏ qua check temp clips' -> bỏ qua rà soát thư mục, bắt đầu render ngay!");
+    } else {
+      appendShopeeLog("🔍 Đang rà soát thư mục xuất và thư mục temp để nhận diện các clip/video đã tạo sẵn...");
+      await batchCheckClipsForConsole();
+    }
 
     let nextIndex = 0;
     let completedCount = shopeeClaimedProducts.filter(p => p._status === "completed").length;
@@ -5967,18 +6001,27 @@
     // xảy ra lúc máy chủ vẫn đang lưu/ghép -> nhiều SP bị báo failed nhầm cùng lúc dù video vẫn được tạo xong.
     // Với lỗi mạng: chờ máy chủ làm xong (tối đa ~45s) rồi mới kết luận.
     async function findFinishedVideo(prod, err) {
+      if (form.skip_check_clips || document.getElementById("sp_skip_check_clips")?.checked) return null;
       const networkErr = err instanceof TypeError || /failed to fetch|networkerror|network error|load failed/i.test(err?.message || "");
       const checkDuration = String(form.duration || "").toLowerCase().includes("16") ? 16 : 8;
       const tries = networkErr ? 10 : 1;
       for (let i = 0; i < tries; i++) {
         if (i > 0) await new Promise(r => setTimeout(r, 5000));
+        const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+        const timer = ctrl ? setTimeout(() => ctrl.abort(), 5000) : null;
         try {
-          const res = await fetch(`/api/shopee/check-temp-clips?out_dir=${encodeURIComponent(outDir)}&item_id=${encodeURIComponent(prod.item_id)}&duration=${checkDuration}`, { headers: getHeaders() });
+          const res = await fetch(`/api/shopee/check-temp-clips?out_dir=${encodeURIComponent(outDir)}&item_id=${encodeURIComponent(prod.item_id)}&duration=${checkDuration}`, {
+            headers: getHeaders(),
+            signal: ctrl ? ctrl.signal : undefined
+          });
           if (res.ok) {
             const chk = await res.json();
             if (chk.final_video) return chk.final_video;
           }
-        } catch (_) {}
+        } catch (_) {
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
       }
       return null;
     }
@@ -6482,6 +6525,7 @@
   async function updateTempStitchButtonStatus() {
     const btn = document.getElementById("btnAutoStitchTemp");
     if (!btn) return;
+    if (document.getElementById("sp_skip_check_clips")?.checked) return;
     try {
       const outDir = (document.getElementById("sp_out_dir") ? document.getElementById("sp_out_dir").value : "").trim();
       const res = await fetch(`/api/shopee/temp-stitch-summary?out_dir=${encodeURIComponent(outDir)}`, {

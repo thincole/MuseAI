@@ -3880,6 +3880,7 @@ def _get_shopee_settings() -> dict:
         "threads_mode": "manual",
         "ffmpeg_concurrency": shopee_engine.FFMPEG_CONCURRENCY,
         "ssd_staging": shopee_engine.SSD_STAGING_ENABLED,
+        "skip_check_clips": False,
         "skip_exhausted_accounts": True,
         "auto_delete_stale_accounts": False,
         "auto_delete_stale_hours": 50,
@@ -3901,6 +3902,7 @@ def _get_shopee_settings() -> dict:
         default_settings.get("account_dispatch_mode", "even")
     )
     default_settings["ssd_staging"] = bool(default_settings.get("ssd_staging", True))
+    default_settings["skip_check_clips"] = bool(default_settings.get("skip_check_clips", False))
     default_settings["auto_delete_stale_accounts"] = bool(default_settings.get("auto_delete_stale_accounts", False))
     try:
         default_settings["auto_delete_stale_hours"] = max(1, min(720, int(default_settings.get("auto_delete_stale_hours") or 50)))
@@ -3954,6 +3956,8 @@ def save_shopee_settings(settings: dict):
             clean_settings["auto_delete_stale_hours"] = 50
     if "ssd_staging" in clean_settings:
         clean_settings["ssd_staging"] = shopee_engine.set_ssd_staging_enabled(clean_settings["ssd_staging"])
+    if "skip_check_clips" in clean_settings:
+        clean_settings["skip_check_clips"] = bool(clean_settings["skip_check_clips"])
     with open(SHOPEE_SETTINGS_FILE, "w", encoding="utf-8") as f:
         json.dump(clean_settings, f, ensure_ascii=False, indent=2)
     if "ffmpeg_concurrency" in clean_settings:
@@ -5126,9 +5130,30 @@ def save_temp_clip(req: dict):
     return {"success": True, "path": target_path, "filename": target_filename}
 
 
+_NET_DRIVE_CACHE: dict[str, bool] = {}
+
+
 def _is_network_path(path: str) -> bool:
     p = str(path or "").strip()
-    return p.startswith("\\\\") or p.startswith("//")
+    if not p:
+        return False
+    if p.startswith("\\\\") or p.startswith("//"):
+        return True
+    if sys.platform == "win32" and len(p) >= 2 and p[1] == ":":
+        drv = p[:2].upper()
+        cached = _NET_DRIVE_CACHE.get(drv)
+        if cached is not None:
+            return cached
+        is_net = False
+        try:
+            import ctypes
+            # DRIVE_REMOTE == 4 (ổ mạng map chữ cái như Z:\, Y:\)
+            is_net = ctypes.windll.kernel32.GetDriveTypeW(drv + "\\") == 4
+        except Exception:
+            is_net = False
+        _NET_DRIVE_CACHE[drv] = is_net
+        return is_net
+    return False
 
 
 def _list_video_files(d: str) -> list[tuple[str, str]]:
@@ -5191,10 +5216,12 @@ class _ClipIndex:
             for tdir in temp_dirs:
                 if time.monotonic() > deadline:
                     break
-                if _is_network_path(tdir) and wanted_list:
+                if wanted_list and (_is_network_path(tdir) or len(wanted_list) <= 20):
                     self._probe_ab_direct(tdir, wanted_list, deadline)
                 else:
                     for lower, path in _list_video_files(tdir):
+                        if time.monotonic() > deadline:
+                            break
                         for m in re.finditer(r"[-_]([ab])\.", lower):
                             key = lower[:m.start()]
                             if wanted_low is None or key in wanted_low:
@@ -5213,17 +5240,15 @@ class _ClipIndex:
         for od in out_dirs:
             if time.monotonic() > deadline:
                 break
-            if _is_network_path(od) and wanted_list:
+            if wanted_list and (_is_network_path(od) or len(wanted_list) <= 20):
                 self._probe_final_direct(od, wanted_list, deadline)
             else:
-                self._scan_final_local(od, wanted_low)
+                self._scan_final_local(od, wanted_low, deadline)
 
         self._cache = shopee_engine.get_cached_clips_many(cache_ids) if (self.check_temp and cache_ids) else None
 
     def _probe_final_direct(self, od: str, item_ids: list[str], deadline: float) -> None:
-        """Kiểm tra trực tiếp `{id}.mp4` song song trên thư mục mạng SMB (nhanh gấp ~100x so với listdir 300k file)."""
-        import concurrent.futures
-
+        """Kiểm tra trực tiếp `{id}.mp4` O(1) (nhanh gấp ~100x so với scandir 300k file)."""
         def _stat_id(sid: str):
             if time.monotonic() > deadline:
                 return None
@@ -5236,6 +5261,15 @@ class _ClipIndex:
                 return None
             return None
 
+        if len(item_ids) == 1:
+            hit = _stat_id(item_ids[0])
+            if hit:
+                cid, p, sz = hit
+                self._final.setdefault(cid, []).append(p)
+                self._sizes[p] = sz
+            return
+
+        import concurrent.futures
         workers = min(16, max(1, len(item_ids)))
         ex = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
         try:
@@ -5255,9 +5289,7 @@ class _ClipIndex:
             ex.shutdown(wait=False, cancel_futures=True)
 
     def _probe_ab_direct(self, tdir: str, item_ids: list[str], deadline: float) -> None:
-        """Kiểm tra trực tiếp `{id}-a.mp4` / `{id}-b.mp4` song song trên thư mục temp SMB (chỉ video 16s)."""
-        import concurrent.futures
-
+        """Kiểm tra trực tiếp `{id}-a.mp4` / `{id}-b.mp4` O(1) trên thư mục temp (chỉ video 16s)."""
         def _stat_ab(sid: str):
             if time.monotonic() > deadline:
                 return []
@@ -5274,6 +5306,13 @@ class _ClipIndex:
                         continue
             return hits
 
+        if len(item_ids) == 1:
+            for side, cid, p, sz in _stat_ab(item_ids[0]):
+                self._ab[side].setdefault(cid, []).append(p)
+                self._sizes[p] = sz
+            return
+
+        import concurrent.futures
         workers = min(16, max(1, len(item_ids)))
         ex = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
         try:
@@ -5290,11 +5329,13 @@ class _ClipIndex:
         finally:
             ex.shutdown(wait=False, cancel_futures=True)
 
-    def _scan_final_local(self, od: str, wanted_low: set[str] | None) -> None:
+    def _scan_final_local(self, od: str, wanted_low: set[str] | None, deadline: float | None = None) -> None:
         """Quét thư mục cục bộ bằng os.scandir; nếu đã có tập `wanted_low` thì chỉ giữ ID nằm trong lô hiện tại."""
         try:
             with os.scandir(od) as it:
-                for entry in it:
+                for idx_e, entry in enumerate(it):
+                    if deadline is not None and (idx_e & 2047) == 0 and time.monotonic() > deadline:
+                        break
                     name = entry.name
                     low = name.lower()
                     if not low.endswith(_VIDEO_EXTS):
@@ -5525,27 +5566,48 @@ def get_temp_stitch_summary(out_dir: str = ""):
     paired_ids = set(clips_a.keys()) & set(clips_b.keys())
     raw_ids = set(clips_raw.keys())
 
-    # Quét thư mục xuất video đích xem video nào đã có
-    try:
-        out_files = os.listdir(target_out)
-    except OSError:
-        out_files = []
-
+    # Chỉ kiểm tra đúng các ID đang có clip trong temp (tránh os.listdir + getsize 300k file qua SMB!)
+    candidate_ids = paired_ids | raw_ids
     final_ids = set()
-    for of in out_files:
-        if not of.lower().endswith((".mp4", ".mov", ".webm")):
-            continue
-        of_path = os.path.join(target_out, of)
-        try:
-            if os.path.getsize(of_path) < 50000:
-                continue
-        except OSError:
-            continue
-        of_low = of.lower()
-        # Tìm item_id trong tên file video đích
-        m_id = re.search(r"(\d{8,})", of_low)
-        if m_id:
-            final_ids.add(m_id.group(1))
+    if candidate_ids:
+        remaining = set()
+        for iid in candidate_ids:
+            matched = False
+            for ext in (".mp4", ".mov", ".webm"):
+                p = os.path.join(target_out, f"{iid}{ext}")
+                try:
+                    if os.path.getsize(p) >= 50000:
+                        final_ids.add(iid)
+                        matched = True
+                        break
+                except OSError:
+                    continue
+            if not matched:
+                remaining.add(iid)
+        # Chỉ fallback scandir cục bộ cho kiểu đặt tên có tiền tố (không quét cả ổ mạng SMB 300k file)
+        if remaining and not _is_network_path(target_out):
+            scan_deadline = time.monotonic() + 5.0
+            try:
+                with os.scandir(target_out) as it:
+                    for idx_o, entry in enumerate(it):
+                        if (idx_o & 2047) == 0 and time.monotonic() > scan_deadline:
+                            break
+                        of_low = entry.name.lower()
+                        if not of_low.endswith((".mp4", ".mov", ".webm")):
+                            continue
+                        m_id = re.search(r"(\d{8,})", of_low)
+                        if not m_id or m_id.group(1) not in remaining:
+                            continue
+                        try:
+                            if entry.stat().st_size >= 50000:
+                                final_ids.add(m_id.group(1))
+                                remaining.discard(m_id.group(1))
+                                if not remaining:
+                                    break
+                        except OSError:
+                            continue
+            except OSError:
+                pass
 
     waiting_ids = [iid for iid in paired_ids if iid not in final_ids]
     waiting_raw_ids = [iid for iid in raw_ids if iid not in final_ids]
