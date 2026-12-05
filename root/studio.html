@@ -4831,10 +4831,13 @@
     // Chế độ 2 clip A + B chỉ do độ dài 16s quyết định (8s/10s luôn 1 clip + ghép Outro 12s)
     const is16s = durStr.includes("16");
     const checkDuration = is16s ? 16 : 8;
+    const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), 12000) : null;
     try {
       const res = await fetch("/api/shopee/batch-check-clips", {
         method: "POST",
         headers: getHeaders(),
+        signal: ctrl ? ctrl.signal : undefined,
         body: JSON.stringify({
           out_dir: outDir,
           item_ids: shopeeClaimedProducts.map(p => p.item_id),
@@ -4879,7 +4882,13 @@
           appendShopeeLog(`⚡ [Kiểm tra thư mục output${is16s ? '/temp' : ''}]: Tìm thấy ${notices.join(", ")} -> Sẽ tận dụng ngay, không tạo lại!`);
         }
       }
-    } catch (_) {}
+    } catch (e) {
+      if (e && e.name === "AbortError") {
+        appendShopeeLog("⚠️ Rà soát thư mục quá 12s (thư mục mạng lớn/chậm) -> bỏ qua rà soát và bắt đầu render ngay!");
+      }
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   async function claimShopeeProducts() {
