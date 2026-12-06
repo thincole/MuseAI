@@ -3021,7 +3021,8 @@ _REGION_BLOCKED_RE = re.compile(
     r"video_not_available|"
     r"region(?:al)?\s*(?:restriction|block)|"
     r"区域不可用|地区不可用|国家或地区不可用|"
-    r"không\s*(?:khả\s*dụng|được\s*hỗ\s*trợ|hỗ\s*trợ)\s*tại\s*(?:quốc\s*gia|khu\s*vực|vùng)|"
+    r"không\s*(?:khả\s*dụng|được\s*hỗ\s*trợ|hỗ\s*trợ)\s*(?:tại|ở)\s*(?:quốc\s*gia|khu\s*vực|vùng)|"
+    r"(?:tính\s*năng\s*(?:tạo|sinh)\s*video|video)[^\n]{0,50}(?:không\s*khả\s*dụng|chưa\s*hỗ\s*trợ)[^\n]{0,30}(?:quốc\s*gia|khu\s*vực)|"
     r"(?:giới\s*hạn|hạn\s*chế|chặn)\s*(?:khu\s*vực|vùng\s*địa\s*lý|quốc\s*gia)|"
     r"403[^\n]{0,30}(?:区域|地区|region|country|khu vực|quốc gia|downstream)",
     re.I,
@@ -3354,7 +3355,8 @@ class MuseWorkerSession:
                 var blob = new Blob([byteArray], {type: mime});
                 var ext = mime.split('/')[1] || 'png';
                 if (ext === 'jpeg') ext = 'jpg';
-                var file = new File([blob], 'reference_image.' + ext, {type: mime});
+                var fname = 'reference_image_' + Date.now() + '_' + Math.floor(Math.random() * 10000) + '.' + ext;
+                var file = new File([blob], fname, {type: mime});
                 var inputs = Array.from(document.querySelectorAll('input[type="file"]'));
                 if (!inputs.length) return JSON.stringify({ok: false, err: 'no-file-input'});
                 var ov = document.querySelector('[data-testid="hatch-composer-placeholder-overlay"]');
@@ -3369,11 +3371,35 @@ class MuseWorkerSession:
                     }) || inputs[0];
                 }
                 if (!input.getAttribute('accept')) input.setAttribute('accept', 'image/*');
+                try { input.value = ''; } catch(_) {}
                 var dt = new DataTransfer();
                 dt.items.add(file);
                 input.files = dt.files;
                 input.dispatchEvent(new Event('change', {bubbles: true}));
                 input.dispatchEvent(new Event('input', {bubbles: true}));
+                return JSON.stringify({ok: true});
+            } catch(e) {
+                return JSON.stringify({ok: false, err: String(e)});
+            }
+        })(%s, %s)
+        """
+        _PASTE_INJECT_JS = """
+        (function(b64, mime) {
+            try {
+                var byteChars = atob(b64);
+                var byteNumbers = new Array(byteChars.length);
+                for (var i = 0; i < byteChars.length; i++) byteNumbers[i] = byteChars.charCodeAt(i);
+                var blob = new Blob([new Uint8Array(byteNumbers)], {type: mime});
+                var ext = mime.split('/')[1] || 'png';
+                if (ext === 'jpeg') ext = 'jpg';
+                var file = new File([blob], 'paste_ref_' + Date.now() + '.' + ext, {type: mime});
+                var target = document.querySelector('textarea, [contenteditable="true"]');
+                if (!target) return JSON.stringify({ok: false, err: 'no-composer'});
+                target.focus();
+                var dt = new DataTransfer();
+                dt.items.add(file);
+                var evt = new ClipboardEvent('paste', {bubbles: true, cancelable: true, clipboardData: dt});
+                target.dispatchEvent(evt);
                 return JSON.stringify({ok: true});
             } catch(e) {
                 return JSON.stringify({ok: false, err: String(e)});
@@ -3387,10 +3413,11 @@ class MuseWorkerSession:
             });
             if (hasRemove) return 'remove';
             var ov = document.querySelector('[data-testid="hatch-composer-placeholder-overlay"]');
-            var composer = ov ? (ov.closest('form') || ov.parentElement.parentElement.parentElement) : null;
+            var composer = ov ? (ov.closest('form') || (ov.parentElement && ov.parentElement.parentElement && ov.parentElement.parentElement.parentElement)) : null;
             if (composer) {
                 var media = composer.querySelectorAll('img, video');
                 if (media.length > 0) return 'thumb';
+                if (composer.querySelector('[role="progressbar"],[aria-busy="true"],[class*="animate-spin"],[class*="uploading" i]')) return 'uploading';
             }
             return '';
             })()"""
@@ -3407,18 +3434,19 @@ class MuseWorkerSession:
         # Phiên vừa mở: DOM ô soạn tin có rồi nhưng xử lý của trang có thể chưa gắn xong -> sự kiện 'change' bị bỏ qua,
         # ảnh không bao giờ hiện. Trước đây app chậm nên vô tình chờ đủ lâu; sau khi app nhanh (09/10) lỗi lộ ra hàng
         # loạt trên phiên mới. -> Chờ trang tải xong, rồi đưa ảnh tối đa 3 lần (chỉ đưa lại khi lần trước chưa hiện).
-        ready_deadline = time.time() + 15.0
+        ready_deadline = time.time() + 18.0
         while time.time() < ready_deadline:
             self._raise_if_disconnected()
             try:
                 if self.page.js("document.readyState === 'complete' && "
-                                "!!document.querySelector('[data-testid=\"hatch-composer-placeholder-overlay\"]')"):
+                                "!!document.querySelector('[data-testid=\"hatch-composer-placeholder-overlay\"]') && "
+                                "!!document.querySelector('input[type=\"file\"]')"):
                     break
             except Exception:  # noqa: BLE001
                 pass
             time.sleep(0.3)
         attached = ""
-        for attempt, wait_s in enumerate((6.0, 6.0, 10.0), 1):
+        for attempt, wait_s in enumerate((7.0, 9.0, 12.0), 1):
             inject_err = ""
             try:
                 raw_res = self.page.js(_INJECT_JS % (json.dumps(b64), json.dumps(mime)))
@@ -3440,8 +3468,18 @@ class MuseWorkerSession:
             attached = _wait_attached(wait_s)
             if attached:
                 if attempt > 1:
-                    log.info("📎 TK %s: ảnh tham chiếu hiện ra ở lần đưa thứ %d", self.account_id, attempt)
+                    log.info("📎 TK %s: ảnh tham chiếu hiện ra ở lần đưa thứ %d (%s)", self.account_id, attempt, attached)
                 break
+            if attempt == 2:
+                # Dự phòng ClipboardEvent('paste') nếu React bỏ qua sự kiện change của input[type=file] trên phiên mới
+                try:
+                    self.page.js(_PASTE_INJECT_JS % (json.dumps(b64), json.dumps(mime)))
+                    attached = _wait_attached(5.0)
+                    if attached:
+                        log.info("📎 TK %s: ảnh tham chiếu hiện ra qua dự phòng paste (%s)", self.account_id, attached)
+                        break
+                except Exception:
+                    pass
         if not attached:
             self._raise_if_disconnected()
             raise MuseGenerationError("Ảnh tham chiếu chưa đính kèm được vào ô soạn tin sau 3 lần thử, đã dừng trước khi gửi prompt")

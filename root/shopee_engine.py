@@ -614,10 +614,37 @@ def _replace_with_retry(src: str, dst: str, retries: int = 3) -> None:
         raise last_exc
 
 
+_ENSURED_DIRS_LOCK = threading.Lock()
+_ENSURED_DIRS_TS: dict[str, float] = {}
+_ENSURED_DIR_TTL = 60.0
+
+
+def _makedirs_cached(path: str) -> None:
+    """os.makedirs có cache ngắn (60s) để tránh gọi lặp lại hàng trăm lần/phút qua SMB trên thư mục 300k file."""
+    if not path:
+        return
+    norm = os.path.normcase(os.path.abspath(path))
+    now = time.monotonic()
+    with _ENSURED_DIRS_LOCK:
+        ts = _ENSURED_DIRS_TS.get(norm)
+        if ts is not None and (now - ts) < _ENSURED_DIR_TTL:
+            return
+    os.makedirs(path, exist_ok=True)
+    with _ENSURED_DIRS_LOCK:
+        _ENSURED_DIRS_TS[norm] = now
+
+
+def _is_unc_or_network_path(path: str) -> bool:
+    p = str(path or "").strip()
+    return p.startswith("\\\\") or p.startswith("//")
+
+
 def atomic_transfer_file(src: str, dst: str, *, move: bool = True, retries: int = 3) -> bool:
     """Chuyển/sao chép file an toàn sang đích theo cơ chế atomic (.part -> os.replace):
     - Cùng ổ đĩa + move=True -> rename tức thì O(1).
     - Khác ổ đĩa -> copy đệm 1MB có giới hạn luồng tuần tự trên ổ HDD (không bao giờ để lại file hỏng dở dang).
+    - Tối ưu SMB: đếm byte trực tiếp khi ghi (bỏ stat thừa trên .part và dst), nhả limiter data-copy trước khi
+      gọi os.replace để 1 lần rename chậm trên share SMB đông file không đóng băng toàn bộ luồng ghi dữ liệu.
     """
     if not src or not dst or not os.path.isfile(src):
         return False
@@ -627,7 +654,7 @@ def atomic_transfer_file(src: str, dst: str, *, move: bool = True, retries: int 
         return True
 
     dst_dir = os.path.dirname(dst_abs)
-    os.makedirs(dst_dir, exist_ok=True)
+    _makedirs_cached(dst_dir)
     src_drv = _drive_key(src_abs)
     dst_drv = _drive_key(dst_abs)
 
@@ -655,24 +682,43 @@ def atomic_transfer_file(src: str, dst: str, *, move: bool = True, retries: int 
     dst_part = os.path.join(dst_dir, f".{os.path.basename(dst_abs)}.{uuid.uuid4().hex[:8]}.part")
     acquired: list[threading.BoundedSemaphore] = []
     replaced = False
+    is_net_dst = _is_unc_or_network_path(dst_abs)
     try:
         for lim in limiters:
             lim.acquire()
             acquired.append(lim)
+        written = 0
         with open(src_abs, "rb") as fin, open(dst_part, "wb") as fout:
-            shutil.copyfileobj(fin, fout, 1024 * 1024)
-        if os.path.getsize(dst_part) != src_size:
-            raise OSError(f"Kích thước file sau copy không khớp ({os.path.getsize(dst_part)} != {src_size})")
+            while True:
+                buf = fin.read(1024 * 1024)
+                if not buf:
+                    break
+                fout.write(buf)
+                written += len(buf)
+        if written != src_size:
+            raise OSError(f"Kích thước file sau copy không khớp ({written} != {src_size})")
+    except Exception as exc:
+        log.warning("⚠️ [Transfer] Lỗi copy file %s -> %s: %s", os.path.basename(src_abs), dst_abs, exc)
+        _safe_remove(dst_part)
+        return False
+    finally:
+        for lim in reversed(acquired):
+            lim.release()
+
+    try:
+        t_ren0 = time.monotonic()
         _replace_with_retry(dst_part, dst_abs, retries=retries)
+        ren_s = time.monotonic() - t_ren0
+        if ren_s >= 5.0:
+            log.warning("⚠️ [Transfer/SMB] Đổi tên %s chậm bất thường (%.1fs) — kiểm tra thư mục đích đông file / SMB Leasing",
+                        os.path.basename(dst_abs), ren_s)
         replaced = True
     except Exception as exc:
-        log.warning("⚠️ [Transfer] Lỗi chuyển file %s -> %s: %s", os.path.basename(src_abs), dst_abs, exc)
+        log.warning("⚠️ [Transfer] Lỗi đổi tên file %s -> %s: %s", os.path.basename(src_abs), dst_abs, exc)
         return False
     finally:
         if not replaced:
             _safe_remove(dst_part)
-        for lim in reversed(acquired):
-            lim.release()
 
     if move:
         for attempt in range(3):
@@ -683,6 +729,8 @@ def atomic_transfer_file(src: str, dst: str, *, move: bool = True, retries: int 
             except OSError:
                 if attempt < 2:
                     time.sleep(0.05 * (attempt + 1))
+    if is_net_dst:
+        return True
     return os.path.isfile(dst_abs) and os.path.getsize(dst_abs) == src_size
 
 
@@ -831,7 +879,7 @@ def ensure_out_dir(raw_dir: str | None = None, fallback_dir: str | None = None, 
     target = resolve_out_dir(raw_dir, fallback_dir=fallback_dir)
     full = os.path.join(target, subdir) if subdir else target
     try:
-        os.makedirs(full, exist_ok=True)
+        _makedirs_cached(full)
         return target, full
     except OSError as exc:
         fb = resolve_out_dir("", fallback_dir=fallback_dir)
@@ -2388,13 +2436,14 @@ def release_stuck_jobs(server_url: str | None = None, api_key: str | None = None
 # SP lỗi vì TK Muse hỏng / im lặng / proxy chết thì KHÔNG đánh `failed` (mất SP vĩnh viễn): trả về `pending` để máy khác (hoặc
 # TK khác) làm lại. Lỗi do chính SP (Muse từ chối nội dung, chỉ trả chữ, không có ảnh) vẫn đánh `failed`.
 ACCOUNT_FAULT_MARKERS = (
-    "附加参考图失败", "Đính kèm ảnh tham chiếu thất bại", "no-file-input",   # TK không đính được ảnh (phiên hết hạn / Instagram)
+    "附加参考图失败", "Đính kèm ảnh tham chiếu thất bại", "Ảnh tham chiếu chưa đính kèm được", "no-file-input",
     "Prompt đã gửi nhưng KHÔNG kèm ảnh tham chiếu",
     "等待生成超时", "Hết thời gian chờ tạo", "Hết thời gian chờ render",       # TK im lặng: nhận việc nhưng không trả video
     "找不到聊天输入框", "Không tìm thấy ô nhập chat", "Khởi tạo trang muse.ai",  # trang Muse không mở được (proxy / phiên)
     "Prompt chưa tới được máy ảo", "máy ảo Muse", "ngừng phản hồi quá",      # VM Muse không phản hồi / treo ngầm
     "Máy ảo Muse đọc sai đường dẫn ảnh",                                    # VM tìm ảnh ở /home/user/ thay vì /home/hatch/workspace/
     "Khu vực/Proxy không hỗ trợ", "403 Region Blocked", "区域不可用",         # Proxy bị Muse chặn vùng địa lý
+    "không khả dụng ở quốc gia", "không khả dụng tại quốc gia", "quốc gia/khu vực", "not available in your country",
     "Muse is disconnected", "Muse đã ngắt kết nối", "Phiên TK hết hạn", "Something went wrong",
     "ProxyError", "Không có tài khoản nào khả dụng", "tất cả tài khoản đang bận", "Đã hết thời gian chờ tác vụ",
     "Lỗi xác thực tài khoản", "MuseAuthError", "hết hạn ngạch", "额度不足",
@@ -2472,7 +2521,7 @@ def report_job_completion(
     if video_path:
         payload["video_path"] = video_path
     try:
-        call_seed_api(server_url, api_key, "POST", "/api/thinaptm/complete-job", payload)
+        call_seed_api(server_url, api_key, "POST", "/api/thinaptm/complete-job", payload, timeout=20)
         return True
     except Exception as e:
         log.warning("Báo cáo complete-job thất bại (item_id=%s, status=%s, server=%s): %s: %s",

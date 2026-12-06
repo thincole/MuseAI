@@ -5873,19 +5873,26 @@
     }
 
     if (!prod._is_imported) {
+      const reportBody = JSON.stringify({
+        item_id: prod.item_id,
+        status: "completed",
+        video_path: finalSavedPath
+      });
       try {
         await shopeeFetch("/api/shopee/complete", {
           method: "POST",
           headers: getHeaders(),
-          body: JSON.stringify({
-            item_id: prod.item_id,
-            status: "completed",
-            video_path: finalSavedPath
-          })
-        }, { preferSameOrigin: true, retries: 2, timeoutMs: 15000 });
+          body: reportBody
+        }, { preferSameOrigin: true, retries: 1, timeoutMs: 12000 });
         appendShopeeLog(`✓ [Luồng ${workerId}] Đã báo cáo hoàn tất Job ID: ${prod.item_id} về Database Shopee.`);
       } catch (ce) {
-        appendShopeeLog(`⚠️ [Luồng ${workerId}] Video SP ${prod.item_id} đã lưu xong tại ${finalSavedPath} nhưng báo DB chậm/lỗi (${ce.message || ce}).`);
+        appendShopeeLog(`⚠️ [Luồng ${workerId}] Video SP ${prod.item_id} đã lưu xong tại ${finalSavedPath} nhưng báo DB chậm (${ce.message || ce}) -> tự gửi lại nền.`);
+        // Gửi lại 1 lần ở nền để không giữ 'đang lưu/ghép' hay chặn luồng kế tiếp khi DB lag
+        shopeeFetch("/api/shopee/complete", {
+          method: "POST",
+          headers: getHeaders(),
+          body: reportBody
+        }, { preferSameOrigin: true, retries: 1, timeoutMs: 15000 }).catch(() => {});
       }
     } else {
       appendShopeeLog(`✓ [Luồng ${workerId}] Hoàn tất xuất video cho Link Shopee: ${prod.item_id} (Lưu tại: ${finalSavedPath})`);
@@ -6183,19 +6190,21 @@
       return null;
     }
 
-    async function markShopeeFailed(prod, err, workerId) {
-      const finishedVideo = await findFinishedVideo(prod, err);
+    async function markShopeeFailed(prod, err, workerId, opts = {}) {
+      // Chỉ kiểm tra video đã lưu trên ổ đĩa khi lỗi xảy ra ở bước lưu/ghép (checkDiskOnFail=true);
+      // khi lỗi ở bước render Muse (chưa từng tạo video), không gọi check-temp-clips tránh dội hàng trăm lệnh stat SMB/phút.
+      const finishedVideo = opts.checkDiskOnFail ? await findFinishedVideo(prod, err) : null;
       if (finishedVideo) {
         appendShopeeLog(`✓ [Luồng ${workerId}] SP ${prod.item_id}: gặp lỗi (${err.message}) nhưng video đã có trên ổ đĩa -> báo hoàn tất, không báo lỗi.`);
         prod._final_video = finishedVideo;
         markShopeeCompleted(prod);
         if (!prod._is_imported) {
           try {
-            await fetch("/api/shopee/complete", {
+            await shopeeFetch("/api/shopee/complete", {
               method: "POST",
               headers: getHeaders(),
               body: JSON.stringify({ item_id: prod.item_id, status: "completed", video_path: finishedVideo })
-            });
+            }, { preferSameOrigin: true, retries: 1, timeoutMs: 12000 });
           } catch (_) {}
         }
         return;
@@ -6210,11 +6219,11 @@
 
       if (!prod._is_imported) {
         try {
-          const cr = await fetch("/api/shopee/complete", {
+          const cr = await shopeeFetch("/api/shopee/complete", {
             method: "POST",
             headers: getHeaders(),
             body: JSON.stringify({ item_id: prod.item_id, status: "failed", error: errMsgStr.slice(0, 800) })
-          });
+          }, { preferSameOrigin: true, retries: 1, timeoutMs: 12000 });
           const cj = await cr.json().catch(() => ({}));
           if (cj && cj.requeued) {
             requeuedCount++;
@@ -6225,11 +6234,11 @@
         } catch (_) {}
       } else if (isPolicyErr) {
         try {
-          await fetch("/api/shopee/add-to-blacklist", {
+          await shopeeFetch("/api/shopee/add-to-blacklist", {
             method: "POST",
             headers: getHeaders(),
             body: JSON.stringify({ item_id: prod.item_id, reason: errMsgStr.slice(0, 160) })
-          });
+          }, { preferSameOrigin: true, retries: 1, timeoutMs: 10000 });
           appendShopeeLog(`🛡️ [Luồng ${workerId}] Đã tự động thêm SP ${prod.item_id} vào Blacklist (vi phạm chính sách / bản quyền Muse.ai)!`);
         } catch (_) {}
       }
@@ -6370,9 +6379,11 @@
             pendingFinalize = (async () => {
               try {
                 await finalize();
+                delete prod._finalizing;
                 markShopeeCompleted(prod);
               } catch (err) {
-                await markShopeeFailed(prod, err, workerId);
+                delete prod._finalizing;
+                await markShopeeFailed(prod, err, workerId, { checkDiskOnFail: true });
               } finally {
                 delete prod._finalizing;
                 renderShopeeProductsConsole();
@@ -6383,7 +6394,7 @@
             markShopeeCompleted(prod);
           }
         } catch (err) {
-          await markShopeeFailed(prod, err, workerId);
+          await markShopeeFailed(prod, err, workerId, { checkDiskOnFail: false });
         }
         renderShopeeProductsConsole();
         updateProgressText();

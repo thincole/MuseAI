@@ -984,7 +984,7 @@ _TEXT_ONLY_LEVEL: dict[str, int] = {}   # cấp cooldown tăng dần cho TK hay 
 _GEN_EVENTS: "collections.deque" = collections.deque(maxlen=20000)   # (ts, ok, category, duration_s)
 _GEN_EVENTS_LOCK = threading.Lock()
 _LAST_ALERT_TS = 0.0
-_CONGESTION_FAIL_CATS = frozenset({"Hết giờ chờ", "TK chỉ trả lời bằng chữ", "Proxy/khởi tạo trang", "Khác"})
+_CONGESTION_FAIL_CATS = frozenset({"Hết giờ chờ", "TK chỉ trả lời bằng chữ", "Proxy/khởi tạo trang", "Đính kèm ảnh lỗi", "Khác"})
 _ACTIVE_GENS_LOCK = threading.Lock()
 _ACTIVE_GENS: dict[int, float] = {}   # token -> monotonic start ts
 
@@ -1033,12 +1033,18 @@ def _classify_fail(err_str: str, refusal: bool = False) -> str:
         return "Dịch vụ Muse lỗi/quá tải"
     if refusal or _REFUSAL_RE.search(s):
         return "Muse từ chối nội dung"
+    if (
+        "Khu vực" in s or "Region" in s or "quốc gia/khu vực" in s
+        or "không khả dụng ở quốc gia" in s or "không khả dụng tại quốc gia" in s
+        or "not available in your country" in s.lower()
+    ):
+        return "Bị chặn vùng"
+    if "Ảnh tham chiếu chưa đính kèm" in s or "Đính kèm ảnh tham chiếu thất bại" in s or "KHÔNG kèm ảnh tham chiếu" in s:
+        return "Đính kèm ảnh lỗi"
     if "chỉ phản hồi văn bản" in s:
         return "TK chỉ trả lời bằng chữ"
     if "hạn ngạch" in s or "额度不足" in s or "Token" in s or "tokens left" in s:
         return "Hết hạn mức/token"
-    if "Khu vực" in s or "Region" in s:
-        return "Bị chặn vùng"
     if "ProxyError" in s or "Khởi tạo trang" in s or "proxy" in s.lower():
         return "Proxy/khởi tạo trang"
     if "ngắt kết nối" in s or "disconnected" in s or "Something went wrong" in s or "xác thực" in s:
@@ -4433,8 +4439,18 @@ def release_shopee_jobs(req: dict):
         raise HTTPException(500, f"Lỗi giải phóng SP: {e}")
 
 
-@app.post("/api/shopee/complete")
-def complete_shopee_job(req: dict):
+_DB_COMPLETE_EXECUTOR = None
+
+
+def _get_db_complete_executor():
+    global _DB_COMPLETE_EXECUTOR
+    if _DB_COMPLETE_EXECUTOR is None:
+        import concurrent.futures
+        _DB_COMPLETE_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=64, thread_name_prefix="shopee_db")
+    return _DB_COMPLETE_EXECUTOR
+
+
+def _complete_shopee_job_sync(req: dict) -> dict:
     cfg = _get_shopee_settings()
     server_url = req.get("server_url") or cfg.get("sv_server_url") or shopee_engine.DEFAULT_SERVER_URL
     api_key = req.get("api_key") or cfg.get("sv_api_key") or shopee_engine.DEFAULT_API_KEY
@@ -4462,6 +4478,12 @@ def complete_shopee_job(req: dict):
         shopee_engine.forget_requeue(item_id)
     res = shopee_engine.report_job_completion(server_url, api_key, item_id, status, video_path)
     return {"success": res, "requeued": requeued, "auto_blacklisted": auto_blacklisted}
+
+
+@app.post("/api/shopee/complete")
+async def complete_shopee_job(req: dict):
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_get_db_complete_executor(), _complete_shopee_job_sync, req)
 
 
 @app.get("/api/shopee/fail-stats")
@@ -6663,6 +6685,7 @@ def _save_rendered_video_sync(req: dict) -> dict:
     if not src or not os.path.isfile(src) or os.path.getsize(src) < 200000:
         raise HTTPException(400, f"Không tìm thấy file video nguồn hợp lệ (>200KB) '{filename}' cho sản phẩm {item_id or target_name}")
 
+    t_save0 = time.monotonic()
     try:
         out_dir, _ = shopee_engine.ensure_out_dir(out_dir, fallback_dir=fallback_out)
         dst = os.path.join(out_dir, target_name)
@@ -6684,8 +6707,10 @@ def _save_rendered_video_sync(req: dict) -> dict:
         has_cached_local_img = bool(cached_local_img and os.path.isfile(cached_local_img) and os.path.getsize(cached_local_img) > 100)
 
         stitched = False
+        dst_verified = False
         ghep_fail_reason = ""
         temp_img_path = None
+        t_ghep0 = time.monotonic()
         if ghep_anh and (has_cached_local_img or image_url or image_data_url):
             try:
                 img_path_to_use = None
@@ -6721,15 +6746,13 @@ def _save_rendered_video_sync(req: dict) -> dict:
                         src, img_path_to_use, dst, fallback_duration=ai_dur, out_meta=ghep_meta
                     )
                     if ok:
-                        if (
-                            ghep_meta.get("verified")
-                            and ghep_meta.get("duration") is not None
-                            and os.path.isfile(dst)
-                            and os.path.getsize(dst) > 100000
-                        ):
+                        if ghep_meta.get("verified") and ghep_meta.get("duration") is not None:
+                            # ghep_anh_12s đã kiểm tra đủ 12s trên SSD và atomic_transfer_file đã xác nhận ghi đủ byte + rename
                             valid, out_dur = True, float(ghep_meta["duration"])
+                            dst_verified = True
                         else:
                             valid, out_dur = shopee_engine.is_valid_12s_output(dst)
+                            dst_verified = valid
                         if valid:
                             stitched = True
                             log.info("[Ghep 12s] Ghép thành công: %s (%.2fs)", dst, out_dur)
@@ -6751,6 +6774,7 @@ def _save_rendered_video_sync(req: dict) -> dict:
                         pass
         elif ghep_anh:
             ghep_fail_reason = "thiếu link ảnh sản phẩm"
+        ghep_elapsed = time.monotonic() - t_ghep0
 
         if ghep_anh and not stitched:
             # Nếu video gốc vẫn đang ở media_dir (bỏ qua bước save-temp-clip để tránh copy/xóa thừa khi thành công),
@@ -6795,17 +6819,23 @@ def _save_rendered_video_sync(req: dict) -> dict:
             if os.path.abspath(src) != os.path.abspath(dst):
                 if not shopee_engine.atomic_transfer_file(src, dst, move=False):
                     raise HTTPException(500, f"Không thể chuyển file video sang '{dst}'")
+                dst_verified = True
 
         # Tự động dọn dẹp file trung gian sau khi đã lưu xong video hoàn chỉnh
-        if os.path.isfile(dst) and os.path.getsize(dst) > 1000:
+        t_clean0 = time.monotonic()
+        dst_ok = dst_verified or (os.path.isfile(dst) and os.path.getsize(dst) > 1000)
+        if dst_ok:
+            src_abs = os.path.abspath(src)
             media_dir_abs = os.path.abspath(CFG.media_dir)
-            if os.path.abspath(src).startswith(media_dir_abs):
+            src_in_media = os.path.normcase(src_abs).startswith(os.path.normcase(media_dir_abs) + os.sep)
+            if src_in_media:
                 try:
-                    os.remove(src)
+                    os.remove(src_abs)
                 except Exception:
                     pass
 
-            # Tự động dọn clip -raw đã dùng xong trong out_dir/temp.
+            # Tự động dọn clip -raw đã dùng xong trong out_dir/temp (chỉ chạm SMB temp khi nguồn thật sự nằm ở temp
+            # hoặc có bản ghi clip_raw trong cache — tránh 7 lệnh stat SMB vô ích mỗi video khi nguồn lấy từ media_dir).
             # Clip -a / -b LUÔN được giữ lại (quy tắc dự án).
             tid = item_id or ""
             if not tid:
@@ -6813,9 +6843,11 @@ def _save_rendered_video_sync(req: dict) -> dict:
                 if m_target_id:
                     tid = m_target_id.group(1)
             if tid:
-                shopee_engine.clear_cached_clip_keys(tid, ("clip_raw",))
                 temp_dir = os.path.join(out_dir, "temp")
-                if os.path.isdir(temp_dir):
+                src_in_temp = os.path.normcase(src_abs).startswith(os.path.normcase(os.path.abspath(temp_dir)) + os.sep)
+                had_cached_raw = bool(shopee_engine.get_cached_clips(tid).get("clip_raw")) if not src_in_temp else True
+                shopee_engine.clear_cached_clip_keys(tid, ("clip_raw",))
+                if (src_in_temp or had_cached_raw) and os.path.isdir(temp_dir):
                     for ext in (".mp4", ".mov", ".webm"):
                         for suffix in (f"{tid}-raw{ext}", f"{tid}_raw{ext}"):
                             tf = os.path.join(temp_dir, suffix)
@@ -6824,6 +6856,7 @@ def _save_rendered_video_sync(req: dict) -> dict:
                                     os.remove(tf)
                                 except Exception:
                                     pass
+        clean_elapsed = time.monotonic() - t_clean0
 
         # Video đã ra và ghép/lưu xong -> cộng "Video thành công" cho TK đã sinh ra clip này
         done_acc = _FILE_ACCOUNT.pop(os.path.basename(filename), None)
@@ -6835,6 +6868,10 @@ def _save_rendered_video_sync(req: dict) -> dict:
         else:
             log.warning("[Video thành công] SP %s: không biết TK nào đã sinh clip '%s' (không cộng được vào cột Video Thành Công)",
                         item_id, os.path.basename(filename))
+        total_save_s = time.monotonic() - t_save0
+        if total_save_s >= 25.0:
+            log.warning("⚠️ [Save Chậm] %s mất %.1fs (ghép+chuyển=%.1fs, dọn=%.1fs)",
+                        target_name, total_save_s, ghep_elapsed, clean_elapsed)
         return {"success": True, "saved_path": dst, "stitched": stitched}
     except HTTPException:
         raise
