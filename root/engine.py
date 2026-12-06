@@ -470,6 +470,27 @@ class _ChromeShard:
         self.active_contexts = 0
         self.last_active_at = time.time()
         self._log = None
+        self._data_dir = ""
+        self._static_cache = None
+
+    def attach_static_cache(self, target_id: str, proxy_url: str | None = None) -> bool:
+        """Gắn bộ đệm tài nguyên tĩnh (/_next/static/*, /images/*) qua CDP Fetch riêng của shard."""
+        if not target_id or not self._data_dir:
+            return False
+        try:
+            from static_cache import ShardStaticCache, get_global_static_cache
+            if self._static_cache is None or self._static_cache.cdp_port != self.cdp_port:
+                if self._static_cache is not None:
+                    try:
+                        self._static_cache.close()
+                    except Exception:
+                        pass
+                cache = get_global_static_cache(self._data_dir)
+                self._static_cache = ShardStaticCache(self.cdp_port, cache)
+            return self._static_cache.attach_target(target_id, proxy_url=proxy_url)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("StaticCache attach skipped on shard #%d: %s", self.index, exc)
+            return False
 
     def debug_url(self) -> str:
         return f"http://127.0.0.1:{self.cdp_port}/json/version"
@@ -479,9 +500,16 @@ class _ChromeShard:
 
     def start(self, cfg, allow_orphan_kill: bool = False, kill_fn=None):
         with self.start_lock:
+            self._data_dir = getattr(cfg, "data_dir", "") or self._data_dir
             if self.is_running():
                 return
             # Đóng kết nối cũ nếu tiến trình trước vừa chết
+            if self._static_cache is not None:
+                try:
+                    self._static_cache.close()
+                except Exception:
+                    pass
+                self._static_cache = None
             if self.browser is not None:
                 try:
                     self.browser.close()
@@ -613,6 +641,12 @@ class _ChromeShard:
     def stop(self) -> None:
         import sys
         with self.start_lock:
+            if self._static_cache is not None:
+                try:
+                    self._static_cache.close()
+                except Exception:
+                    pass
+                self._static_cache = None
             if self.browser is not None:
                 try:
                     self.browser.close()
@@ -2535,6 +2569,11 @@ class MuseEngine:
             page.send("Page.enable")
             page.send("Page.addScriptToEvaluateOnNewDocument", {"source": STEALTH_JS})
             page.send("Browser.setDownloadBehavior", {"behavior": "allow", "downloadPath": self.cfg.download_dir})
+            # Gắn bộ đệm RAM+đĩa cho /_next/static/* & /images/* TRƯỚC khi điều hướng để không tải lặp 3.5MB/tab qua VPN
+            shard.attach_static_cache(
+                target_id,
+                proxy_url=f"http://127.0.0.1:{forwarder_port}" if forwarder_port else None,
+            )
         except Exception:
             shard.dispose_context(bc_id)
             raise
@@ -2552,12 +2591,21 @@ class MuseEngine:
         t_deadline = t_start_nav + timeout
         early_err: Exception | None = None
         wrong_seen_at = 0.0
+        hydrating_since = 0.0
         while time.time() < t_deadline:
-            time.sleep(0.3)
+            time.sleep(0.25)
             try:
                 st = page.js(
                     "(function(){"
-                    "if(document.querySelector('textarea'))return 'ready';"
+                    "var ta=document.querySelector('textarea');"
+                    "if(ta){"
+                    "  var inp=document.querySelector('input[type=\"file\"]');"
+                    "  var el=inp||ta;"
+                    "  var ks=Object.keys(el);"
+                    "  for(var i=0;i<ks.length;i++){if(ks[i].indexOf('__react')===0)return 'ready';}"
+                    "  if(document.readyState==='complete')return 'ready';"
+                    "  return 'hydrating';"
+                    "}"
                     "var t=(document.body&&document.body.innerText)||'';"
                     "if(/Muse is disconnected|disconnected Muse to protect/i.test(t))return 'disconnected';"
                     "if(/(^|[.])instagram[.]com$/i.test(location.hostname)||/redirect-cycle/i.test(location.href))return 'login';"
@@ -2568,6 +2616,14 @@ class MuseEngine:
                 if st == "ready":
                     ready = True
                     break
+                if st == "hydrating":
+                    if hydrating_since == 0.0:
+                        hydrating_since = time.time()
+                    elif (time.time() - hydrating_since) >= 20.0:
+                        # Dự phòng nếu Muse đổi framework không còn khóa __react*
+                        ready = True
+                        break
+                    continue
                 if st == "disconnected":
                     err = MuseAccountDisconnectedError(
                         'Muse đã ngắt kết nối TK này ("Muse is disconnected" — Muse khoá bảo vệ, cần gửi ticket cho Muse để mở lại)')
@@ -3538,32 +3594,42 @@ class MuseWorkerSession:
             return ""
 
         try:
-            # Phiên vừa mở: DOM ô soạn tin có rồi nhưng xử lý của trang có thể chưa gắn xong -> sự kiện 'change' bị bỏ qua,
-            # ảnh không bao giờ hiện. Chờ trang tải xong + input[type=file] sẵn sàng, ưu tiên CDP DOM.setFileInputFiles
-            # (trusted native event), dự phòng JS DataTransfer và ClipboardEvent('paste').
-            ready_deadline = time.time() + 18.0
+            # Phiên vừa mở: DOM ô soạn tin có rồi nhưng React có thể chưa hydrate xong -> sự kiện 'change' bị bỏ qua,
+            # ảnh không bao giờ hiện. Chờ input[type=file] đã gắn React (__react*) hoặc readyState==='complete',
+            # ưu tiên CDP DOM.setFileInputFiles (trusted native event), dự phòng JS DataTransfer và ClipboardEvent('paste').
+            ready_deadline = time.time() + 22.0
             while time.time() < ready_deadline:
                 self._raise_if_disconnected()
                 try:
-                    if self.page.js("document.readyState === 'complete' && "
-                                    "!!document.querySelector('textarea') && "
-                                    "!!document.querySelector('input[type=\"file\"]')"):
+                    if self.page.js(
+                        "(function(){"
+                        "var inp=document.querySelector('input[type=\"file\"]');"
+                        "var ta=document.querySelector('textarea');"
+                        "if(!inp||!ta)return false;"
+                        "var ks=Object.keys(inp);"
+                        "for(var i=0;i<ks.length;i++){if(ks[i].indexOf('__react')===0)return true;}"
+                        "return document.readyState==='complete';"
+                        "})()"
+                    ):
                         break
                 except Exception:  # noqa: BLE001
                     pass
-                time.sleep(0.3)
+                time.sleep(0.25)
             attached = ""
             last_method = ""
+            methods_tried: list[str] = []
             for attempt, wait_s in enumerate((7.0, 9.0, 12.0), 1):
                 inject_err = ""
                 cdp_ok = False
                 if tmp_attach_path and attempt in (1, 2):
                     cdp_ok, cdp_msg = self._cdp_set_file_input(tmp_attach_path)
                     last_method = cdp_msg
+                    methods_tried.append(cdp_msg)
                     if not cdp_ok and cdp_msg == "no-file-input":
                         inject_err = "no-file-input"
                 if not cdp_ok and not inject_err:
                     last_method = "js-dt"
+                    methods_tried.append("js-dt")
                     try:
                         raw_res = self.page.js(_INJECT_JS % (json.dumps(b64), json.dumps(mime)))
                         res_obj = json.loads(raw_res) if isinstance(raw_res, str) else raw_res
@@ -3586,6 +3652,7 @@ class MuseWorkerSession:
                     break
                 if attempt == 2:
                     # Dự phòng ClipboardEvent('paste') nếu cả CDP lẫn change event chưa kịp kích hoạt React
+                    methods_tried.append("paste")
                     try:
                         self.page.js(_PASTE_INJECT_JS % (json.dumps(b64), json.dumps(mime)))
                         attached = _wait_attached(5.0)
@@ -3598,14 +3665,18 @@ class MuseWorkerSession:
                 self._raise_if_disconnected()
                 try:
                     diag = self.page.js(
-                        "JSON.stringify({url:location.href,rs:document.readyState,"
+                        "(function(){var inp=document.querySelector('input[type=\"file\"]');"
+                        "var hyd=inp?Object.keys(inp).some(function(k){return k.indexOf('__react')===0;}):false;"
+                        "return JSON.stringify({url:location.href,rs:document.readyState,hydrated:hyd,"
                         "inps:document.querySelectorAll('input[type=\"file\"]').length,"
-                        "ta:!!document.querySelector('textarea')})"
+                        "ta:!!document.querySelector('textarea'),"
+                        "scripts:document.scripts.length,"
+                        "res:performance.getEntriesByType('resource').length});})()"
                     )
                 except Exception:
                     diag = "?"
                 log.warning("📎 [Attach Fail] TK %s (%s, %dB, %s): diag=%s",
-                            self.account_id, mime, len(raw_bytes), last_method, diag)
+                            self.account_id, mime, len(raw_bytes), ",".join(methods_tried) or last_method, diag)
                 raise MuseGenerationError("Ảnh tham chiếu chưa đính kèm được vào ô soạn tin sau 3 lần thử, đã dừng trước khi gửi prompt")
 
             # Ảnh xem trước hiện ra ngay khi chọn file, nhưng upload lên Muse có thể chưa xong (nhất là qua proxy).
