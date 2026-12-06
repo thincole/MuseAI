@@ -904,6 +904,16 @@ _DATE_FOLDER_RE = re.compile(r"^\d{2}-\d{2}-\d{4}$")
 _DATE_SUBDIRS_LOCK = threading.Lock()
 _DATE_SUBDIRS_CACHE: dict[tuple[str, int], tuple[float, list[str]]] = {}
 _DATE_SUBDIRS_TTL = 60.0
+DAILY_OUT_SUBDIR_ENABLED: bool = os.environ.get("MUSE2API_DAILY_OUT_SUBDIR", "1").strip() != "0"
+
+
+def set_daily_out_subdir_enabled(enabled) -> bool:
+    """Bật/tắt chế độ tự tách mỗi ngày 1 thư mục con (DD-MM-YYYY) khi lưu video hoàn chỉnh."""
+    global DAILY_OUT_SUBDIR_ENABLED
+    val = bool(enabled)
+    DAILY_OUT_SUBDIR_ENABLED = val
+    log.info("📅 [Thư mục ngày] Tự tách mỗi ngày 1 folder (DD-MM-YYYY): %s", "BẬT" if val else "tắt")
+    return val
 
 
 def get_daily_output_dir(out_dir: str, dt: datetime | None = None) -> str:
@@ -923,10 +933,14 @@ def ensure_daily_output_dir(
     raw_dir: str | None = None,
     fallback_dir: str | None = None,
     dt: datetime | None = None,
+    enabled: bool | None = None,
 ) -> tuple[str, str]:
-    """Đảm bảo tạo được thư mục chính `base_out` (chứa temp/) và thư mục con theo ngày `base_out/DD-MM-YYYY`
-    chứa video hoàn chỉnh. Trả về `(base_out, daily_dir)`."""
+    """Đảm bảo tạo được thư mục chính `base_out` (chứa temp/) và (nếu bật) thư mục con theo ngày
+    `base_out/DD-MM-YYYY` chứa video hoàn chỉnh. Trả về `(base_out, target_video_dir)`."""
     base_out, _ = ensure_out_dir(raw_dir, fallback_dir=fallback_dir)
+    use_daily = DAILY_OUT_SUBDIR_ENABLED if enabled is None else bool(enabled)
+    if not use_daily:
+        return base_out, base_out
     daily_dir = get_daily_output_dir(base_out, dt=dt)
     existed_before = os.path.normcase(os.path.abspath(daily_dir)) in _ENSURED_DIRS_TS
     try:

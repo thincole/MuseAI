@@ -1415,14 +1415,6 @@
             <span id="staleAccsCount" style="font-size:12px;color:var(--text-dim);"></span>
           </div>
 
-          <div style="background:rgba(56,189,248,0.08);border:1px solid rgba(56,189,248,0.25);border-radius:8px;padding:10px 14px;margin-bottom:14px;display:flex;align-items:center;gap:10px;">
-            <span style="font-size:20px;">🛡️</span>
-            <div style="font-size:12px;color:#94a3b8;line-height:1.5;">
-              <b style="color:#38bdf8;">Cơ chế bảo vệ máy tính khi nhập số lượng lớn (Ví dụ: 100 tài khoản):</b><br>
-              Hệ thống <b>không bao giờ</b> chạy cùng lúc 100 tài khoản gây đơ hoặc quá tải máy tính. Bạn hoàn toàn chủ động giới hạn tại mục <b>"Số luồng song song"</b> ở Tab Shopee (mặc định 2 luồng). Hệ thống sẽ tự động mượn luân phiên từng tài khoản rảnh từ kho 100 tài khoản để xử lý, làm xong trả về và chuyển sang tài khoản tiếp theo! Mỗi tài khoản được gắn <b>1 Proxy cố định</b> từ HomeProxy, chỉ đổi khi proxy bị chết.
-            </div>
-          </div>
-
           <table class="acc-table">
             <thead>
               <tr>
@@ -1746,14 +1738,18 @@
               <span>⚡ Tạm SSD</span>
             </label>
             <span id="sp_ssd_badge" style="font-size:11px;padding:3px 8px;border-radius:6px;background:rgba(16,185,129,0.12);border:1px solid rgba(16,185,129,0.35);color:#34d399;white-space:nowrap;cursor:pointer;" onclick="refreshSsdStagingInfo(true)" title="Bấm để quét lại ổ SSD tạm">⚡ Đang quét SSD...</span>
+            <label class="shopee-chk" style="margin-left:8px;" title="Tự tạo thư mục con theo ngày (dạng 06-12-2026) để lưu video hoàn chỉnh giúp lưu nhanh hơn. Thư mục temp vẫn giữ nguyên ở thư mục chính.">
+              <input type="checkbox" id="sp_daily_out_subdir" checked onchange="saveShopeeSettings()">
+              <span>📅 Tách mỗi ngày 1 folder</span>
+            </label>
           </div>
           </div>
         </div>
 
         <!-- Card 2: Nhận Lô Sản Phẩm từ Database Shopee -->
-        <div class="shopee-card">
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:8px;">
-            <div class="shopee-card-title" style="margin-bottom:0;">
+        <div class="shopee-card" id="cardShopeeDbClaim">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+            <div class="shopee-card-title" onclick="toggleShopeeDbClaimCard()" style="margin-bottom:0;cursor:pointer;user-select:none;" title="Bấm để thu nhỏ hoặc mở rộng phần này">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>
               📦 Nhận Lô Sản Phẩm từ Database Shopee
             </div>
@@ -1762,9 +1758,13 @@
               <button type="button" class="shopee-btn" onclick="openDatabaseConfigModal()" style="background:#1e293b;color:#93c5fd;border:1px solid #3b82f6;font-size:11px;padding:3px 9px;font-weight:700;display:inline-flex;align-items:center;gap:4px;" title="Chỉnh sửa địa chỉ máy chủ Database và thông tin máy trạm">
                 ✏️ Sửa DB
               </button>
+              <button type="button" class="shopee-btn" id="btnToggleShopeeDbClaim" onclick="event.stopPropagation(); toggleShopeeDbClaimCard();" style="background:#1e293b;color:#93c5fd;border:1px solid #3b82f6;font-size:11px;padding:4px 10px;font-weight:700;" title="Thu nhỏ / Mở rộng phần này">
+                <span id="iconToggleShopeeDbClaim">▲ Thu nhỏ</span>
+              </button>
             </div>
           </div>
 
+          <div id="bodyShopeeDbClaim" style="margin-top:10px;">
           <!-- Row 1: Số lượng, Ưu tiên, Thị trường, ItemID từ, Hoa hồng từ, SL bán từ -->
           <div class="shopee-row">
             <span class="shopee-lbl">Số lượng:</span>
@@ -1837,6 +1837,7 @@
             <button type="button" class="shopee-btn" style="background:#1e293b;color:#94a3b8;border:1px solid #334155;" onclick="clearShopeeProductsList()" title="Xóa toàn bộ sản phẩm trong hàng đợi hiện tại">
               🗑 Xóa DS
             </button>
+          </div>
           </div>
         </div>
 
@@ -4315,6 +4316,10 @@
         const elSsd = document.getElementById("sp_ssd_staging");
         if (elSsd) elSsd.checked = !!data.ssd_staging;
       }
+      if (data.daily_out_subdir !== undefined) {
+        const elDaily = document.getElementById("sp_daily_out_subdir");
+        if (elDaily) elDaily.checked = !!data.daily_out_subdir;
+      }
       if (data.ssd_staging_info) renderSsdStagingBadge(data.ssd_staging_info);
       if (data.auto_claim !== undefined) document.getElementById("sp_auto_claim").checked = !!data.auto_claim;
       if (data.skip_check_clips !== undefined) {
@@ -4538,6 +4543,7 @@
       del_img: document.getElementById("sp_del_img").checked,
       ghep_anh: document.getElementById("sp_ghep_anh").checked,
       ssd_staging: document.getElementById("sp_ssd_staging") ? !!document.getElementById("sp_ssd_staging").checked : true,
+      daily_out_subdir: document.getElementById("sp_daily_out_subdir") ? !!document.getElementById("sp_daily_out_subdir").checked : true,
       auto_claim: !!document.getElementById("sp_auto_claim")?.checked,
       skip_check_clips: !!document.getElementById("sp_skip_check_clips")?.checked,
       jobs_per_account: getShopeeJobsPerAccount(),
@@ -5643,6 +5649,7 @@
         target_name: targetFileName,
         ghep_anh: false,
         del_img: form.del_img,
+        daily_out_subdir: form.daily_out_subdir,
         image_url: prod.image_url || prod.image || (prod.images && prod.images[0]) || "",
         image_data_url: null,
         duration: form.duration
@@ -5832,6 +5839,7 @@
       target_name: targetFileName,
       ghep_anh: shouldGhepAnh,
       del_img: form.del_img,
+      daily_out_subdir: form.daily_out_subdir,
       image_url: imgUrl,
       // Tránh đẩy lại cả chuỗi Base64 lớn qua mạng khi server đã cache sẵn lúc tải ảnh từ Shopee CDN
       image_data_url: imgUrl ? "" : refImageDataUrl,
@@ -6641,10 +6649,11 @@
 
       const market = document.getElementById("sp_market") ? document.getElementById("sp_market").value : "PH";
 
+      const dailySubdir = document.getElementById("sp_daily_out_subdir") ? !!document.getElementById("sp_daily_out_subdir").checked : true;
       const res = await fetch("/api/shopee/auto-stitch-temp", {
         method: "POST",
         headers: getHeaders(),
-        body: JSON.stringify({ out_dir: outDir, product_images: prodImages, ghep_anh: ghepAnh, market: market })
+        body: JSON.stringify({ out_dir: outDir, product_images: prodImages, ghep_anh: ghepAnh, market: market, daily_out_subdir: dailySubdir })
       });
       const data = await res.json();
       if (!res.ok || !data.success) {
@@ -7664,6 +7673,25 @@
     }
   }
 
+  function toggleShopeeDbClaimCard() {
+    const body = document.getElementById("bodyShopeeDbClaim");
+    const icon = document.getElementById("iconToggleShopeeDbClaim");
+    const btn = document.getElementById("btnToggleShopeeDbClaim");
+    if (!body || !icon) return;
+    const isHidden = body.style.display === "none";
+    if (isHidden) {
+      body.style.display = "block";
+      icon.innerText = "▲ Thu nhỏ";
+      if (btn) btn.title = "Thu nhỏ phần này";
+      localStorage.setItem("shopee_db_claim_collapsed", "false");
+    } else {
+      body.style.display = "none";
+      icon.innerText = "▼ Mở rộng";
+      if (btn) btn.title = "Mở rộng xem chi tiết phần này";
+      localStorage.setItem("shopee_db_claim_collapsed", "true");
+    }
+  }
+
   function initBrowserProtectionCollapse() {
     const saved = localStorage.getItem("shopee_browser_protection_collapsed");
     if (saved === "true") {
@@ -7683,6 +7711,16 @@
       if (bodyVP) bodyVP.style.display = "none";
       if (iconVP) iconVP.innerText = "▼ Mở rộng";
       if (btnVP) btnVP.title = "Mở rộng xem chi tiết phần này";
+    }
+
+    const savedDb = localStorage.getItem("shopee_db_claim_collapsed");
+    if (savedDb === "true") {
+      const bodyDb = document.getElementById("bodyShopeeDbClaim");
+      const iconDb = document.getElementById("iconToggleShopeeDbClaim");
+      const btnDb = document.getElementById("btnToggleShopeeDbClaim");
+      if (bodyDb) bodyDb.style.display = "none";
+      if (iconDb) iconDb.innerText = "▼ Mở rộng";
+      if (btnDb) btnDb.title = "Mở rộng xem chi tiết phần này";
     }
   }
   // ==================== DATABASE CONFIG MODAL ====================

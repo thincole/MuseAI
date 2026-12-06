@@ -3919,6 +3919,7 @@ def _get_shopee_settings() -> dict:
         "threads_mode": "manual",
         "ffmpeg_concurrency": shopee_engine.FFMPEG_CONCURRENCY,
         "ssd_staging": shopee_engine.SSD_STAGING_ENABLED,
+        "daily_out_subdir": shopee_engine.DAILY_OUT_SUBDIR_ENABLED,
         "skip_check_clips": False,
         "skip_exhausted_accounts": True,
         "auto_delete_stale_accounts": False,
@@ -3941,6 +3942,7 @@ def _get_shopee_settings() -> dict:
         default_settings.get("account_dispatch_mode", "even")
     )
     default_settings["ssd_staging"] = bool(default_settings.get("ssd_staging", True))
+    default_settings["daily_out_subdir"] = bool(default_settings.get("daily_out_subdir", True))
     default_settings["skip_check_clips"] = bool(default_settings.get("skip_check_clips", False))
     default_settings["auto_delete_stale_accounts"] = bool(default_settings.get("auto_delete_stale_accounts", False))
     try:
@@ -3995,6 +3997,8 @@ def save_shopee_settings(settings: dict):
             clean_settings["auto_delete_stale_hours"] = 50
     if "ssd_staging" in clean_settings:
         clean_settings["ssd_staging"] = shopee_engine.set_ssd_staging_enabled(clean_settings["ssd_staging"])
+    if "daily_out_subdir" in clean_settings:
+        clean_settings["daily_out_subdir"] = shopee_engine.set_daily_out_subdir_enabled(clean_settings["daily_out_subdir"])
     if "skip_check_clips" in clean_settings:
         clean_settings["skip_check_clips"] = bool(clean_settings["skip_check_clips"])
     with open(SHOPEE_SETTINGS_FILE, "w", encoding="utf-8") as f:
@@ -4010,6 +4014,7 @@ def save_shopee_settings(settings: dict):
         "account_dispatch_mode": store.ACCOUNT_DISPATCH_MODE,
         "ffmpeg_concurrency": shopee_engine.FFMPEG_CONCURRENCY,
         "ssd_staging": shopee_engine.SSD_STAGING_ENABLED,
+        "daily_out_subdir": shopee_engine.DAILY_OUT_SUBDIR_ENABLED,
         "ssd_staging_info": shopee_engine.get_ssd_staging_info(out_dir=out_for_info),
     }
 
@@ -5706,7 +5711,10 @@ def get_temp_stitch_summary(out_dir: str = ""):
 def auto_stitch_temp_clips(req: dict):
     """Tự động quét thư mục temp, tìm tất cả cặp clip -a/-b và clip -raw chưa ghép và xử lý hoàn tất thành video xuất."""
     fallback_out = _resolve_shopee_out_dir()
-    out_dir, daily_dir = shopee_engine.ensure_daily_output_dir(req.get("out_dir"), fallback_dir=fallback_out)
+    daily_opt = req.get("daily_out_subdir") if "daily_out_subdir" in req else None
+    out_dir, daily_dir = shopee_engine.ensure_daily_output_dir(
+        req.get("out_dir"), fallback_dir=fallback_out, enabled=daily_opt
+    )
     temp_dir = os.path.join(out_dir, "temp")
 
     if not os.path.isdir(temp_dir):
@@ -6712,7 +6720,10 @@ def _save_rendered_video_sync(req: dict) -> dict:
 
     t_save0 = time.monotonic()
     try:
-        out_dir, daily_dir = shopee_engine.ensure_daily_output_dir(out_dir, fallback_dir=fallback_out)
+        daily_opt = req.get("daily_out_subdir") if "daily_out_subdir" in req else None
+        out_dir, daily_dir = shopee_engine.ensure_daily_output_dir(
+            out_dir, fallback_dir=fallback_out, enabled=daily_opt
+        )
         dst = os.path.join(daily_dir, target_name)
 
         # Tự động lấy image_url từ cache nếu client không gửi kèm
@@ -7553,6 +7564,7 @@ async def _startup():
     if sp_init.get("ffmpeg_concurrency"):
         shopee_engine.set_ffmpeg_concurrency(sp_init["ffmpeg_concurrency"])
     ssd_en = shopee_engine.set_ssd_staging_enabled(sp_init.get("ssd_staging", True))
+    shopee_engine.set_daily_out_subdir_enabled(sp_init.get("daily_out_subdir", True))
     if ssd_en:
         try:
             shopee_engine.get_ssd_staging_info(out_dir=sp_init.get("out_dir"), refresh=True)
