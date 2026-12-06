@@ -9,7 +9,7 @@ import os
 import sys
 import time
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT_DIR not in sys.path:
@@ -58,46 +58,57 @@ def _scan_dir_metrics(folder: str, window_min: int = 30) -> dict:
     parts_recent = 0
     stalls: list[tuple[float, str]] = []
     k32 = ctypes.windll.kernel32 if sys.platform == "win32" else None
-    try:
-        for e in os.scandir(folder):
-            name = e.name
-            if name.endswith(".part"):
-                try:
-                    if now - e.stat().st_mtime < 600:
-                        parts_recent += 1
-                except OSError:
-                    pass
-                continue
-            if not name.endswith(".mp4"):
-                continue
-            try:
-                st = e.stat()
-            except OSError:
-                continue
-            mt = st.st_mtime
-            if mt < cut_30:
-                continue
-            c30 += 1
-            if mt >= cut_10:
-                c10 += 1
-            if mt >= cut_5:
-                c5 += 1
-            if mt > latest_mtime:
-                latest_mtime = mt
-                latest_name = name
-            if k32 is not None:
-                h = k32.CreateFileW(e.path, 0x80, 7, None, 3, 0x02000000, None)
-                if h not in (-1, 0xFFFFFFFFFFFFFFFF):
+
+    # Quét cả thư mục ngày DD-MM-YYYY (hôm nay + hôm qua) lẫn thư mục chính (cho máy chưa update / file cũ)
+    scan_dirs: list[str] = []
+    today_dt = datetime.now()
+    for off in (0, 1):
+        sub = os.path.join(folder, (today_dt - timedelta(days=off)).strftime("%d-%m-%Y"))
+        if os.path.isdir(sub):
+            scan_dirs.append(sub)
+    scan_dirs.append(folder)
+
+    for sdir in scan_dirs:
+        try:
+            for e in os.scandir(sdir):
+                name = e.name
+                if name.endswith(".part"):
                     try:
-                        info = _FILE_BASIC_INFO()
-                        if k32.GetFileInformationByHandleEx(h, 0, ctypes.byref(info), ctypes.sizeof(info)):
-                            d = _ft_to_ts(info.ChangeTime) - _ft_to_ts(info.LastWriteTime)
-                            if d >= 3.0:
-                                stalls.append((d, name))
-                    finally:
-                        k32.CloseHandle(h)
-    except OSError as exc:
-        return {"exists": True, "error": str(exc)}
+                        if now - e.stat().st_mtime < 600:
+                            parts_recent += 1
+                    except OSError:
+                        pass
+                    continue
+                if not name.endswith(".mp4"):
+                    continue
+                try:
+                    st = e.stat()
+                except OSError:
+                    continue
+                mt = st.st_mtime
+                if mt < cut_30:
+                    continue
+                c30 += 1
+                if mt >= cut_10:
+                    c10 += 1
+                if mt >= cut_5:
+                    c5 += 1
+                if mt > latest_mtime:
+                    latest_mtime = mt
+                    latest_name = f"{os.path.basename(sdir)}/{name}" if sdir != folder else name
+                if k32 is not None:
+                    h = k32.CreateFileW(e.path, 0x80, 7, None, 3, 0x02000000, None)
+                    if h not in (-1, 0xFFFFFFFFFFFFFFFF):
+                        try:
+                            info = _FILE_BASIC_INFO()
+                            if k32.GetFileInformationByHandleEx(h, 0, ctypes.byref(info), ctypes.sizeof(info)):
+                                d = _ft_to_ts(info.ChangeTime) - _ft_to_ts(info.LastWriteTime)
+                                if d >= 3.0:
+                                    stalls.append((d, name))
+                        finally:
+                            k32.CloseHandle(h)
+        except OSError:
+            continue
     stalls.sort(reverse=True)
     return {
         "exists": True,

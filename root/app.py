@@ -5282,23 +5282,33 @@ class _ClipIndex:
                             if wanted_low is None or key in wanted_low:
                                 self._ab[m.group(1)].setdefault(key, []).append(path)
 
-        # Video hoàn chỉnh trong thư mục xuất (mọi độ dài)
+        # Video hoàn chỉnh trong thư mục xuất (ưu tiên thư mục con theo ngày DD-MM-YYYY gần đây, rồi mới tới thư mục gốc)
         self._final: dict[str, list[str]] = {}
         out_dirs: list[str] = []
         if self.target_out:
+            for d_sub in shopee_engine.list_date_subdirs(self.target_out, max_days=14):
+                if d_sub not in out_dirs:
+                    out_dirs.append(d_sub)
             # Với đường dẫn SMB, tránh chặn lâu nếu share mất kết nối -> kiểm tra nhanh bên trong _probe_final_direct
-            if _is_network_path(self.target_out) or os.path.isdir(self.target_out):
+            if (_is_network_path(self.target_out) or os.path.isdir(self.target_out)) and self.target_out not in out_dirs:
                 out_dirs.append(self.target_out)
-        if os.path.isdir(shopee_engine.DEFAULT_OUT_DIR) and shopee_engine.DEFAULT_OUT_DIR not in out_dirs:
-            out_dirs.append(shopee_engine.DEFAULT_OUT_DIR)
+        if os.path.isdir(shopee_engine.DEFAULT_OUT_DIR):
+            for d_sub in shopee_engine.list_date_subdirs(shopee_engine.DEFAULT_OUT_DIR, max_days=14):
+                if d_sub not in out_dirs:
+                    out_dirs.append(d_sub)
+            if shopee_engine.DEFAULT_OUT_DIR not in out_dirs:
+                out_dirs.append(shopee_engine.DEFAULT_OUT_DIR)
 
         for od in out_dirs:
             if time.monotonic() > deadline:
                 break
-            if wanted_list and (_is_network_path(od) or len(wanted_list) <= 20):
-                self._probe_final_direct(od, wanted_list, deadline)
+            pending_list = [sid for sid in wanted_list if sid.lower() not in self._final] if wanted_list else []
+            if wanted_list and not pending_list:
+                break
+            if pending_list and (_is_network_path(od) or len(pending_list) <= 20):
+                self._probe_final_direct(od, pending_list, deadline)
             else:
-                self._scan_final_local(od, wanted_low, deadline)
+                self._scan_final_local(od, {s.lower() for s in pending_list} if pending_list else wanted_low, deadline)
 
         self._cache = shopee_engine.get_cached_clips_many(cache_ids) if (self.check_temp and cache_ids) else None
 
@@ -5622,47 +5632,57 @@ def get_temp_stitch_summary(out_dir: str = ""):
     raw_ids = set(clips_raw.keys())
 
     # Chỉ kiểm tra đúng các ID đang có clip trong temp (tránh os.listdir + getsize 300k file qua SMB!)
+    # Kiểm tra cả thư mục ngày DD-MM-YYYY gần đây lẫn thư mục gốc để nhận diện đúng video đã ghép.
     candidate_ids = paired_ids | raw_ids
     final_ids = set()
     if candidate_ids:
+        search_dirs = shopee_engine.list_date_subdirs(target_out, max_days=14)
+        if target_out not in search_dirs:
+            search_dirs.append(target_out)
         remaining = set()
         for iid in candidate_ids:
             matched = False
-            for ext in (".mp4", ".mov", ".webm"):
-                p = os.path.join(target_out, f"{iid}{ext}")
-                try:
-                    if os.path.getsize(p) >= 50000:
-                        final_ids.add(iid)
-                        matched = True
-                        break
-                except OSError:
-                    continue
+            for sdir in search_dirs:
+                for ext in (".mp4", ".mov", ".webm"):
+                    p = os.path.join(sdir, f"{iid}{ext}")
+                    try:
+                        if os.path.getsize(p) >= 50000:
+                            final_ids.add(iid)
+                            matched = True
+                            break
+                    except OSError:
+                        continue
+                if matched:
+                    break
             if not matched:
                 remaining.add(iid)
         # Chỉ fallback scandir cục bộ cho kiểu đặt tên có tiền tố (không quét cả ổ mạng SMB 300k file)
         if remaining and not _is_network_path(target_out):
             scan_deadline = time.monotonic() + 5.0
-            try:
-                with os.scandir(target_out) as it:
-                    for idx_o, entry in enumerate(it):
-                        if (idx_o & 2047) == 0 and time.monotonic() > scan_deadline:
-                            break
-                        of_low = entry.name.lower()
-                        if not of_low.endswith((".mp4", ".mov", ".webm")):
-                            continue
-                        m_id = re.search(r"(\d{8,})", of_low)
-                        if not m_id or m_id.group(1) not in remaining:
-                            continue
-                        try:
-                            if entry.stat().st_size >= 50000:
-                                final_ids.add(m_id.group(1))
-                                remaining.discard(m_id.group(1))
-                                if not remaining:
-                                    break
-                        except OSError:
-                            continue
-            except OSError:
-                pass
+            for sdir in search_dirs:
+                if not remaining or time.monotonic() > scan_deadline:
+                    break
+                try:
+                    with os.scandir(sdir) as it:
+                        for idx_o, entry in enumerate(it):
+                            if (idx_o & 2047) == 0 and time.monotonic() > scan_deadline:
+                                break
+                            of_low = entry.name.lower()
+                            if not of_low.endswith((".mp4", ".mov", ".webm")):
+                                continue
+                            m_id = re.search(r"(\d{8,})", of_low)
+                            if not m_id or m_id.group(1) not in remaining:
+                                continue
+                            try:
+                                if entry.stat().st_size >= 50000:
+                                    final_ids.add(m_id.group(1))
+                                    remaining.discard(m_id.group(1))
+                                    if not remaining:
+                                        break
+                            except OSError:
+                                continue
+                except OSError:
+                    pass
 
     waiting_ids = [iid for iid in paired_ids if iid not in final_ids]
     waiting_raw_ids = [iid for iid in raw_ids if iid not in final_ids]
@@ -5685,7 +5705,8 @@ def get_temp_stitch_summary(out_dir: str = ""):
 @app.post("/api/shopee/auto-stitch-temp")
 def auto_stitch_temp_clips(req: dict):
     """Tự động quét thư mục temp, tìm tất cả cặp clip -a/-b và clip -raw chưa ghép và xử lý hoàn tất thành video xuất."""
-    out_dir = _resolve_shopee_out_dir(req.get("out_dir"))
+    fallback_out = _resolve_shopee_out_dir()
+    out_dir, daily_dir = shopee_engine.ensure_daily_output_dir(req.get("out_dir"), fallback_dir=fallback_out)
     temp_dir = os.path.join(out_dir, "temp")
 
     if not os.path.isdir(temp_dir):
@@ -5748,7 +5769,7 @@ def auto_stitch_temp_clips(req: dict):
             return
 
         target_name = f"{iid}.mp4"
-        out_final = os.path.join(out_dir, target_name)
+        out_final = os.path.join(daily_dir, target_name)
 
         try:
             ok = shopee_engine.concat_videos([f_a, f_b], out_final)
@@ -5808,7 +5829,7 @@ def auto_stitch_temp_clips(req: dict):
             return
 
         target_name = f"{iid}.mp4"
-        out_final = os.path.join(out_dir, target_name)
+        out_final = os.path.join(daily_dir, target_name)
 
         # Thứ tự tìm ảnh sản phẩm theo ItemID:
         #   1) danh sách SP đang mở trên giao diện -> 2) PostgreSQL -> 3) ảnh đã tải về máy
@@ -5857,12 +5878,16 @@ def auto_stitch_temp_clips(req: dict):
                         img_path = local_img
 
                 if img_path and os.path.isfile(img_path) and os.path.getsize(img_path) > 100:
-                    ok = shopee_engine.ghep_anh_12s(f_raw, img_path, out_final)
+                    ghep_meta: dict[str, Any] = {}
+                    ok = shopee_engine.ghep_anh_12s(f_raw, img_path, out_final, out_meta=ghep_meta)
                     if ok:
-                        valid, out_dur = shopee_engine.is_valid_12s_output(out_final)
+                        if ghep_meta.get("verified") and ghep_meta.get("duration") is not None:
+                            valid, out_dur = True, float(ghep_meta["duration"])
+                        else:
+                            valid, out_dur = shopee_engine.is_valid_12s_output(out_final)
                         if valid:
                             stitched_raw = True
-                            log.info("✓ [Auto Stitch] SP %s: đã ghép Outro ảnh -> video %.2fs", iid, out_dur)
+                            log.info("✓ [Auto Stitch] SP %s: đã ghép Outro ảnh -> video %.2fs (%s)", iid, out_dur, out_final)
                         else:
                             log.warning("⚠️ [Auto Stitch] SP %s: video sau ghép dài %s, không phải 12s -> hủy, giữ clip raw",
                                         iid, f"{out_dur:.2f}s" if out_dur else "?")
@@ -6687,8 +6712,8 @@ def _save_rendered_video_sync(req: dict) -> dict:
 
     t_save0 = time.monotonic()
     try:
-        out_dir, _ = shopee_engine.ensure_out_dir(out_dir, fallback_dir=fallback_out)
-        dst = os.path.join(out_dir, target_name)
+        out_dir, daily_dir = shopee_engine.ensure_daily_output_dir(out_dir, fallback_dir=fallback_out)
+        dst = os.path.join(daily_dir, target_name)
 
         # Tự động lấy image_url từ cache nếu client không gửi kèm
         if not image_url and not image_data_url and item_id:

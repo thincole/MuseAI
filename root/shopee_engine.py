@@ -7,6 +7,7 @@ import atexit
 import base64
 import collections
 import copy
+from datetime import datetime, timedelta
 import ipaddress
 import json
 import logging
@@ -897,6 +898,81 @@ def ensure_out_dir(raw_dir: str | None = None, fallback_dir: str | None = None, 
             local_full = os.path.join(local_fb, subdir) if subdir else local_fb
             os.makedirs(local_full, exist_ok=True)
             return local_fb, local_full
+
+
+_DATE_FOLDER_RE = re.compile(r"^\d{2}-\d{2}-\d{4}$")
+_DATE_SUBDIRS_LOCK = threading.Lock()
+_DATE_SUBDIRS_CACHE: dict[tuple[str, int], tuple[float, list[str]]] = {}
+_DATE_SUBDIRS_TTL = 60.0
+
+
+def get_daily_output_dir(out_dir: str, dt: datetime | None = None) -> str:
+    """Trả về thư mục con theo ngày dạng DD-MM-YYYY (vd 06-12-2026) để chứa video hoàn chỉnh.
+    Thư mục temp vẫn giữ ở thư mục chính (out_dir/temp), không tạo trong thư mục ngày.
+    Nếu out_dir đã kết thúc bằng DD-MM-YYYY thì giữ nguyên (tránh lồng 2 tầng ngày)."""
+    norm = os.path.normpath(str(out_dir or "").strip())
+    if not norm:
+        return norm
+    if _DATE_FOLDER_RE.match(os.path.basename(norm)):
+        return norm
+    day_str = (dt or datetime.now()).strftime("%d-%m-%Y")
+    return os.path.join(norm, day_str)
+
+
+def ensure_daily_output_dir(
+    raw_dir: str | None = None,
+    fallback_dir: str | None = None,
+    dt: datetime | None = None,
+) -> tuple[str, str]:
+    """Đảm bảo tạo được thư mục chính `base_out` (chứa temp/) và thư mục con theo ngày `base_out/DD-MM-YYYY`
+    chứa video hoàn chỉnh. Trả về `(base_out, daily_dir)`."""
+    base_out, _ = ensure_out_dir(raw_dir, fallback_dir=fallback_dir)
+    daily_dir = get_daily_output_dir(base_out, dt=dt)
+    existed_before = os.path.normcase(os.path.abspath(daily_dir)) in _ENSURED_DIRS_TS
+    try:
+        _makedirs_cached(daily_dir)
+        if not existed_before:
+            with _DATE_SUBDIRS_LOCK:
+                _DATE_SUBDIRS_CACHE.clear()
+        return base_out, daily_dir
+    except OSError:
+        # Nếu tạo thư mục ngày thất bại trên share -> thử đảm bảo lại trực tiếp hoặc rơi về base_out
+        try:
+            os.makedirs(daily_dir, exist_ok=True)
+            with _DATE_SUBDIRS_LOCK:
+                _DATE_SUBDIRS_CACHE.clear()
+            return base_out, daily_dir
+        except OSError:
+            return base_out, base_out
+
+
+def list_date_subdirs(base_out: str, *, max_days: int = 14) -> list[str]:
+    """Liệt kê các thư mục con DD-MM-YYYY tồn tại trong N ngày gần nhất (mới nhất trước).
+    Kiểm tra O(1) theo tên ngày + cache 60s để TUYỆT ĐỐI không scandir thư mục SMB 300k file."""
+    norm = os.path.normpath(str(base_out or "").strip())
+    if not norm:
+        return []
+    if _DATE_FOLDER_RE.match(os.path.basename(norm)):
+        return [norm] if os.path.isdir(norm) else []
+    days = max(1, min(int(max_days or 14), 60))
+    cache_key = (os.path.normcase(norm), days)
+    now_mono = time.monotonic()
+    with _DATE_SUBDIRS_LOCK:
+        hit = _DATE_SUBDIRS_CACHE.get(cache_key)
+        if hit is not None and (now_mono - hit[0]) < _DATE_SUBDIRS_TTL:
+            return list(hit[1])
+    today = datetime.now()
+    found: list[str] = []
+    for offset in range(days):
+        cand = os.path.join(norm, (today - timedelta(days=offset)).strftime("%d-%m-%Y"))
+        try:
+            if os.path.isdir(cand):
+                found.append(cand)
+        except OSError:
+            continue
+    with _DATE_SUBDIRS_LOCK:
+        _DATE_SUBDIRS_CACHE[cache_key] = (now_mono, found)
+    return list(found)
 
 
 # Đọc lại tại thời điểm gọi (không đóng băng giá trị lúc import) — dùng khi caller không truyền server_url/api_key.
