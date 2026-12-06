@@ -72,6 +72,85 @@ def find_openvpn_exe() -> str | None:
     return found if found and os.path.isfile(found) else None
 
 
+def find_tapctl_exe(openvpn_exe: str | None = None) -> str | None:
+    """Tìm đường dẫn tapctl.exe (đi kèm bộ cài OpenVPN 2.6+/2.7+) để tự tạo thêm card ovpn-dco cho Multi-Tunnel."""
+    candidates: list[str] = []
+    if openvpn_exe:
+        candidates.append(os.path.join(os.path.dirname(openvpn_exe), "tapctl.exe"))
+    candidates.extend([
+        r"C:\Program Files\OpenVPN\bin\tapctl.exe",
+        r"C:\Program Files (x86)\OpenVPN\bin\tapctl.exe",
+    ])
+    for p in candidates:
+        if p and os.path.isfile(p):
+            return p
+    found = shutil.which("tapctl")
+    return found if found and os.path.isfile(found) else None
+
+
+def list_ovpn_dco_adapters(openvpn_exe: str | None = None) -> list[str]:
+    """Liệt kê tên tất cả card mạng ảo OpenVPN Data Channel Offload (ovpn-dco) hiện có trên máy qua tapctl.exe."""
+    tapctl = find_tapctl_exe(openvpn_exe)
+    if not tapctl or os.name != "nt":
+        return []
+    flags = 0x08000000
+    try:
+        r = subprocess.run(
+            [tapctl, "list"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            creationflags=flags,
+        )
+    except Exception:
+        return []
+    names: list[str] = []
+    for line in (r.stdout or "").splitlines():
+        parts = [p.strip() for p in line.split("\t") if p.strip()]
+        if len(parts) >= 3 and parts[2].lower() == "ovpn-dco":
+            if parts[1] not in names:
+                names.append(parts[1])
+    return names
+
+
+def ensure_ovpn_dco_adapters(needed: int, openvpn_exe: str | None = None) -> list[str]:
+    """Đảm bảo Windows có đủ tối thiểu `needed` card ovpn-dco độc lập (tự gọi `tapctl create --hwid ovpn-dco` nếu thiếu).
+    Mỗi tunnel OpenVPN sẽ gắn cố định vào 1 card riêng qua `--dev-node`, loại bỏ hoàn toàn xung đột CreateFile failed."""
+    want = max(1, int(needed or 1))
+    names = list_ovpn_dco_adapters(openvpn_exe)
+    if len(names) >= want:
+        return names[:want]
+    tapctl = find_tapctl_exe(openvpn_exe)
+    if not tapctl or os.name != "nt" or not is_admin():
+        return names
+    flags = 0x08000000
+    for _ in range(want - len(names)):
+        try:
+            r = subprocess.run(
+                [tapctl, "create", "--hwid", "ovpn-dco"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=20,
+                creationflags=flags,
+            )
+            if r.returncode == 0:
+                for line in (r.stdout or "").splitlines():
+                    parts = [p.strip() for p in line.split("\t") if p.strip()]
+                    if len(parts) >= 2 and parts[1] not in names:
+                        names.append(parts[1])
+        except Exception:
+            break
+    # Đọc lại danh sách chuẩn sau khi tạo
+    refreshed = list_ovpn_dco_adapters(openvpn_exe)
+    if refreshed:
+        return refreshed[:want]
+    return names[:want]
+
+
 def find_wireguard_exe() -> str | None:
     """Tìm đường dẫn wireguard.exe chính chủ trên Windows."""
     for p in _WIREGUARD_SEARCH_PATHS:
@@ -201,6 +280,7 @@ def build_openvpn_command(
     config_path: str,
     log_path: str,
     auth_path: str | None = None,
+    dev_node: str = "",
 ) -> list[str]:
     """Tạo lệnh chạy openvpn.exe ở chế độ cô lập hoàn toàn:
     không bao giờ đẩy redirect-gateway / DNS lên Windows, chỉ gắn 0.0.0.0/0 metric 4000 trên card ảo OpenVPN."""
@@ -222,6 +302,8 @@ def build_openvpn_command(
         "--verb", "3",
         "--log", log_path,
     ]
+    if dev_node:
+        cmd.extend(["--dev-node", str(dev_node)])
     if auth_path:
         cmd.extend(["--auth-user-pass", auth_path])
     return cmd

@@ -60,6 +60,7 @@ _hma_meta: dict = {}
 _ovpn_proc: subprocess.Popen | None = None
 _wg_service_installed: bool = False
 _vpn_tunnels: list[dict] = []  # Multi-Tunnel OpenVPN: mỗi phần tử gồm {profile, code, ovpn_proc, bridge_proc, port, proxy, if_index, local_ip, adapter, isolated, started_at}
+_ovpn_starting: bool = False
 MAX_VPN_TUNNELS = 4
 
 
@@ -573,10 +574,12 @@ def _summarize_ovpn_error(log_text: str) -> str:
         return "Không phân giải được tên miền máy chủ VPN trong file .ovpn (kiểm tra mạng/DNS)."
     if "tls key negotiation failed" in low or "tls handshake failed" in low:
         return "Bắt tay TLS với máy chủ OpenVPN thất bại (máy chủ không phản hồi hoặc cổng UDP/TCP bị chặn)."
-    if "all tap-windows adapters on this system are currently in use" in low:
-        return "Card ảo OpenVPN đang bị tiến trình khác chiếm dụng (tắt OpenVPN GUI khác rồi thử lại)."
+    if "all tap-windows adapters on this system are currently in use" in low or "all dco adapters" in low or "no tap-windows adapters" in low:
+        return "Thiếu card mạng ảo OpenVPN DCO/TAP trống (các card hiện có đang bị chiếm dụng)."
+    if "createfile failed" in low and "ovpn-dco" in low:
+        return "Card mạng ảo OpenVPN DCO đang bận (cần thêm card DCO bằng tapctl.exe create --hwid ovpn-dco)."
     if "administrator" in low or "access is denied" in low or "createfile failed" in low:
-        return "OpenVPN cần quyền Administrator để mở card mạng ảo Wintun/DCO/TAP."
+        return "OpenVPN không mở được card mạng ảo Wintun/DCO/TAP (cần quyền Administrator hoặc card đang bị chiếm dụng)."
     lines = [ln.strip() for ln in (log_text or "").splitlines() if ln.strip()]
     key_lines = [
         ln for ln in lines
@@ -935,7 +938,7 @@ def start_managed_openvpn(
 ) -> dict:
     """Khởi chạy 1 hoặc nhiều tunnel openvpn.exe (tối đa MAX_VPN_TUNNELS=4 nước song song) ở chế độ cô lập hoàn toàn,
     gắn mỗi tunnel vào 1 cầu nối hma_proxy.py riêng (127.0.0.1:18888, 18889, 18890...) để tự chia đều TK qua nhiều IP."""
-    global _ovpn_proc, _hma_proc, _hma_port, _hma_meta
+    global _ovpn_proc, _hma_proc, _hma_port, _hma_meta, _ovpn_starting
     import hma_proxy
 
     ovpn_exe = hma_proxy.find_openvpn_exe()
@@ -1031,198 +1034,226 @@ def start_managed_openvpn(
             )
         prepared.append((pname, clean_ovpn, ovpn_info))
 
-    # Dừng cầu nối / VPN cũ nếu có
-    stop_hma_bridge(restore_routes=False, stop_managed=True)
-    time.sleep(0.35)
+    # Đảm bảo đủ số card ảo OpenVPN DCO (tự gọi tapctl.exe create --hwid ovpn-dco nếu Windows mới có 1 card mặc định)
+    dco_nodes = hma_proxy.ensure_ovpn_dco_adapters(len(prepared), openvpn_exe=ovpn_exe)
+    if len(prepared) > 1:
+        log.info("🛡️ [OpenVPN Multi-Tunnel] Đã chuẩn bị %d/%d card ovpn-dco: %s",
+                 len(dco_nodes), len(prepared), ", ".join(dco_nodes) or "(trống)")
 
-    base_port = int(port or get_hma_port_pref() or DEFAULT_HMA_PORT)
-    flags = 0x08000000 if os.name == "nt" else 0
-    started_tunnels: list[dict] = []
-    failed_tunnels: list[dict] = []
-    used_if_indices: set[int] = set()
-    used_ports: set[int] = set()
-
-    for idx, (pname, clean_ovpn, ovpn_info) in enumerate(prepared):
-        run_file = OVPN_RUN_FILE if idx == 0 else os.path.join(VPN_DATA_DIR, f"run_{idx}.ovpn")
-        log_file = OVPN_LOG_FILE if idx == 0 else os.path.join(VPN_DATA_DIR, f"openvpn_{idx}.log")
-        with open(run_file, "w", encoding="utf-8", newline="\n") as f:
-            f.write(clean_ovpn)
-        try:
-            with open(log_file, "w", encoding="utf-8") as f:
-                f.write("")
-        except OSError:
-            pass
-
-        before_if_indices = {
-            int(a["if_index"])
-            for a in hma_proxy.list_ipv4_adapters()
-            if a.get("ip") and a.get("if_index")
-        }
-        before_pairs = {
-            (int(a["if_index"]), str(a.get("ip") or ""))
-            for a in hma_proxy.list_ipv4_adapters()
-            if a.get("ip") and a.get("if_index")
-        }
-
-        cmd = hma_proxy.build_openvpn_command(ovpn_exe, run_file, log_file, auth_path)
-        proc = subprocess.Popen(
-            cmd,
-            cwd=VPN_DATA_DIR,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=flags,
-        )
-
-        tunnel_err = ""
-        connected = False
-        deadline = time.time() + max(10.0, float(timeout))
-        while time.time() < deadline:
-            log_txt = _tail_text_file(log_file, max_lines=60)
-            if "Initialization Sequence Completed" in log_txt:
-                connected = True
-                break
-            if proc.poll() is not None:
-                tunnel_err = f"OpenVPN dừng sớm (mã {proc.returncode}): {_summarize_ovpn_error(log_txt)}"
-                break
-            time.sleep(0.45)
-
-        if not connected and not tunnel_err:
-            log_txt = _tail_text_file(log_file, max_lines=60)
-            tunnel_err = f"Quá thời gian kết nối OpenVPN ({int(timeout)}s): {_summarize_ovpn_error(log_txt)}"
-
-        if tunnel_err:
-            _terminate_proc_safe(proc)
-            failed_tunnels.append({"profile": pname, "error": tunnel_err})
-            log.warning("🛡️ [OpenVPN Tunnel #%d] %s thất bại: %s", idx + 1, pname, tunnel_err)
-            continue
-
-        # Chờ Windows cấp IPv4 cho card OpenVPN DCO/Wintun/TAP mới mở (tuyệt đối không đụng used_if_indices)
-        chosen_ad = None
-        ad_deadline = time.time() + 8.0
-        while time.time() < ad_deadline:
-            cur_ads = hma_proxy.list_ipv4_adapters()
-            for a in cur_ads:
-                if not a.get("ip") or not a.get("if_index"):
-                    continue
-                a_idx = int(a["if_index"])
-                if a_idx in used_if_indices:
-                    continue
-                blob = f"{a.get('name', '')} {a.get('description', '')}"
-                if hma_proxy._HMA_DESKTOP_RE.search(blob) or hma_proxy._NON_VPN_EXCLUDE_RE.search(blob):
-                    continue
-                if a_idx not in before_if_indices and hma_proxy._STANDARD_VPN_RE.search(blob):
-                    chosen_ad = a
-                    break
-            if chosen_ad is not None:
-                break
-            # Trường hợp card cũ đã tồn tại nhưng vừa nhận IP mới
-            for a in cur_ads:
-                if not a.get("ip") or not a.get("if_index"):
-                    continue
-                a_idx = int(a["if_index"])
-                if a_idx in used_if_indices:
-                    continue
-                blob = f"{a.get('name', '')} {a.get('description', '')}"
-                if hma_proxy._HMA_DESKTOP_RE.search(blob) or hma_proxy._NON_VPN_EXCLUDE_RE.search(blob):
-                    continue
-                if (a_idx, str(a["ip"])) not in before_pairs and hma_proxy._STANDARD_VPN_RE.search(blob):
-                    chosen_ad = a
-                    break
-            if chosen_ad is not None:
-                break
-            # Fallback cho tunnel đầu tiên nếu card đã có sẵn IP trước đó
-            if idx == 0 and not used_if_indices:
-                det_std = hma_proxy.detect_hma_adapter("")
-                if det_std.get("found") and det_std.get("match_kind") == "standard_vpn":
-                    chosen_ad = det_std["adapter"]
-                    break
-            time.sleep(0.4)
-
-        if chosen_ad is None:
-            _terminate_proc_safe(proc)
-            err_msg = "OpenVPN đã kết nối nhưng không thấy card mạng ảo IPv4 mới (OpenVPN DCO/Wintun/TAP)"
-            failed_tunnels.append({"profile": pname, "error": err_msg})
-            log.warning("🛡️ [OpenVPN Tunnel #%d] %s: %s", idx + 1, pname, err_msg)
-            continue
-
-        if_idx = int(chosen_ad["if_index"])
-        local_ip = str(chosen_ad["ip"])
-        det_ad = hma_proxy.detect_hma_adapter(str(chosen_ad.get("name") or ""), preferred_if_index=if_idx)
-        isolated = not bool(det_ad.get("hijacking_system"))
-        if det_ad.get("hijacking_system") or not det_ad.get("has_default_route"):
-            ok_iso, iso_err = hma_proxy.isolate_hma_routes(if_idx, allow_uac=True)
-            if not ok_iso:
-                _terminate_proc_safe(proc)
-                failed_tunnels.append({"profile": pname, "error": f"Không tách được route VPN: {iso_err}"})
-                continue
-            time.sleep(0.35)
-            det_ad2 = hma_proxy.detect_hma_adapter(str(chosen_ad.get("name") or ""), preferred_if_index=if_idx)
-            if det_ad2.get("found") and det_ad2.get("adapter"):
-                chosen_ad = det_ad2["adapter"]
-                local_ip = str(chosen_ad["ip"])
-                isolated = not bool(det_ad2.get("hijacking_system"))
-            else:
-                isolated = True
-
-        req_port = base_port + idx
-        while req_port in used_ports:
-            req_port += 1
-        try:
-            bproc, actual_port = _spawn_hma_bridge_proc(
-                if_idx=if_idx,
-                local_ip=local_ip,
-                adapter_name=str(chosen_ad.get("name") or ""),
-                req_port=req_port,
-                isolate=True,
-            )
-        except Exception as be:
-            _terminate_proc_safe(proc)
-            failed_tunnels.append({"profile": pname, "error": str(be)})
-            continue
-
-        used_if_indices.add(if_idx)
-        used_ports.add(actual_port)
-        code = re.split(r"[._\- ]+", pname.lower())[0].upper()
-        t_rec = {
-            "profile": pname,
-            "code": code,
-            "ovpn_proc": proc,
-            "bridge_proc": bproc,
-            "port": actual_port,
-            "proxy": f"127.0.0.1:{actual_port}",
-            "if_index": if_idx,
-            "local_ip": local_ip,
-            "adapter": chosen_ad,
-            "isolated": isolated,
-            "remotes": ovpn_info.get("remotes") or [],
-            "started_at": int(time.time()),
-        }
-        started_tunnels.append(t_rec)
-        log.info(
-            "🛡️ [OpenVPN Tunnel #%d] %s -> 127.0.0.1:%d (%s, ifIndex=%d, IP ảo=%s, isolated=%s)",
-            len(started_tunnels), pname, actual_port, chosen_ad.get("name"), if_idx, local_ip, isolated,
-        )
-
-    if not started_tunnels:
-        err_summary = "; ".join(f"{x['profile']}: {x['error']}" for x in failed_tunnels) or "Không mở được tunnel OpenVPN nào"
-        raise RuntimeError(err_summary)
-
-    first = started_tunnels[0]
+    # Khóa _ovpn_starting để các luồng nền (health sweep / load_proxies) không chen vào gọi start_hma_bridge giữa chừng
     with _hma_lock:
-        _vpn_tunnels.clear()
-        _vpn_tunnels.extend(started_tunnels)
-        _ovpn_proc = first["ovpn_proc"]
-        _hma_proc = first["bridge_proc"]
-        _hma_port = first["port"]
-        _hma_meta = {
-            "if_index": first["if_index"],
-            "local_ip": first["local_ip"],
-            "adapter": first["adapter"],
-            "isolated": first["isolated"],
-            "started_at": first["started_at"],
-            "updated_at": int(time.time()),
-        }
+        _ovpn_starting = True
+    try:
+        # Dừng cầu nối / VPN cũ nếu có
+        stop_hma_bridge(restore_routes=False, stop_managed=True)
+        time.sleep(0.45)
+
+        base_port = int(port or get_hma_port_pref() or DEFAULT_HMA_PORT)
+        flags = 0x08000000 if os.name == "nt" else 0
+        started_tunnels: list[dict] = []
+        failed_tunnels: list[dict] = []
+        used_if_indices: set[int] = set()
+        used_ports: set[int] = set()
+
+        for idx, (pname, clean_ovpn, ovpn_info) in enumerate(prepared):
+            run_file = OVPN_RUN_FILE if idx == 0 else os.path.join(VPN_DATA_DIR, f"run_{idx}.ovpn")
+            log_file = OVPN_LOG_FILE if idx == 0 else os.path.join(VPN_DATA_DIR, f"openvpn_{idx}.log")
+            with open(run_file, "w", encoding="utf-8", newline="\n") as f:
+                f.write(clean_ovpn)
+            try:
+                with open(log_file, "w", encoding="utf-8") as f:
+                    f.write("")
+            except OSError:
+                pass
+
+            before_if_indices = {
+                int(a["if_index"])
+                for a in hma_proxy.list_ipv4_adapters()
+                if a.get("ip") and a.get("if_index")
+            }
+            before_pairs = {
+                (int(a["if_index"]), str(a.get("ip") or ""))
+                for a in hma_proxy.list_ipv4_adapters()
+                if a.get("ip") and a.get("if_index")
+            }
+
+            dev_node = dco_nodes[idx] if idx < len(dco_nodes) else ""
+            cmd = hma_proxy.build_openvpn_command(ovpn_exe, run_file, log_file, auth_path, dev_node=dev_node)
+            proc = subprocess.Popen(
+                cmd,
+                cwd=VPN_DATA_DIR,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=flags,
+            )
+
+            tunnel_err = ""
+            connected = False
+            deadline = time.time() + max(10.0, float(timeout))
+            while time.time() < deadline:
+                log_txt = _tail_text_file(log_file, max_lines=60)
+                if "Initialization Sequence Completed" in log_txt:
+                    connected = True
+                    break
+                if proc.poll() is not None:
+                    tunnel_err = f"OpenVPN dừng sớm (mã {proc.returncode}): {_summarize_ovpn_error(log_txt)}"
+                    break
+                time.sleep(0.45)
+
+            if not connected and not tunnel_err:
+                log_txt = _tail_text_file(log_file, max_lines=60)
+                tunnel_err = f"Quá thời gian kết nối OpenVPN ({int(timeout)}s): {_summarize_ovpn_error(log_txt)}"
+
+            if tunnel_err:
+                _terminate_proc_safe(proc)
+                failed_tunnels.append({"profile": pname, "error": tunnel_err})
+                log.warning("🛡️ [OpenVPN Tunnel #%d] %s thất bại: %s", idx + 1, pname, tunnel_err)
+                continue
+
+            # Chờ Windows cấp IPv4 cho đúng card dev_node (hoặc card OpenVPN mới mở, tuyệt đối không đụng used_if_indices)
+            chosen_ad = None
+            ad_deadline = time.time() + 8.0
+            want_node_low = dev_node.strip().lower()
+            while time.time() < ad_deadline:
+                cur_ads = hma_proxy.list_ipv4_adapters()
+                # Ưu tiên khớp chính xác tên card --dev-node vừa gán
+                if want_node_low:
+                    for a in cur_ads:
+                        if not a.get("ip") or not a.get("if_index"):
+                            continue
+                        a_idx = int(a["if_index"])
+                        if a_idx in used_if_indices:
+                            continue
+                        if str(a.get("name") or "").strip().lower() == want_node_low:
+                            chosen_ad = a
+                            break
+                if chosen_ad is not None:
+                    break
+                for a in cur_ads:
+                    if not a.get("ip") or not a.get("if_index"):
+                        continue
+                    a_idx = int(a["if_index"])
+                    if a_idx in used_if_indices:
+                        continue
+                    blob = f"{a.get('name', '')} {a.get('description', '')}"
+                    if hma_proxy._HMA_DESKTOP_RE.search(blob) or hma_proxy._NON_VPN_EXCLUDE_RE.search(blob):
+                        continue
+                    if a_idx not in before_if_indices and hma_proxy._STANDARD_VPN_RE.search(blob):
+                        chosen_ad = a
+                        break
+                if chosen_ad is not None:
+                    break
+                # Trường hợp card cũ đã tồn tại nhưng vừa nhận IP mới
+                for a in cur_ads:
+                    if not a.get("ip") or not a.get("if_index"):
+                        continue
+                    a_idx = int(a["if_index"])
+                    if a_idx in used_if_indices:
+                        continue
+                    blob = f"{a.get('name', '')} {a.get('description', '')}"
+                    if hma_proxy._HMA_DESKTOP_RE.search(blob) or hma_proxy._NON_VPN_EXCLUDE_RE.search(blob):
+                        continue
+                    if (a_idx, str(a["ip"])) not in before_pairs and hma_proxy._STANDARD_VPN_RE.search(blob):
+                        chosen_ad = a
+                        break
+                if chosen_ad is not None:
+                    break
+                # Fallback cho tunnel đầu tiên nếu card đã có sẵn IP trước đó
+                if idx == 0 and not used_if_indices:
+                    det_std = hma_proxy.detect_hma_adapter(dev_node)
+                    if det_std.get("found") and det_std.get("match_kind") in ("preferred", "standard_vpn"):
+                        chosen_ad = det_std["adapter"]
+                        break
+                time.sleep(0.4)
+
+            if chosen_ad is None:
+                _terminate_proc_safe(proc)
+                err_msg = f"OpenVPN đã kết nối nhưng không thấy card mạng ảo IPv4 mới ({dev_node or 'OpenVPN DCO'})"
+                failed_tunnels.append({"profile": pname, "error": err_msg})
+                log.warning("🛡️ [OpenVPN Tunnel #%d] %s: %s", idx + 1, pname, err_msg)
+                continue
+
+            if_idx = int(chosen_ad["if_index"])
+            local_ip = str(chosen_ad["ip"])
+            det_ad = hma_proxy.detect_hma_adapter(str(chosen_ad.get("name") or ""), preferred_if_index=if_idx)
+            isolated = not bool(det_ad.get("hijacking_system"))
+            if det_ad.get("hijacking_system") or not det_ad.get("has_default_route"):
+                ok_iso, iso_err = hma_proxy.isolate_hma_routes(if_idx, allow_uac=True)
+                if not ok_iso:
+                    _terminate_proc_safe(proc)
+                    failed_tunnels.append({"profile": pname, "error": f"Không tách được route VPN: {iso_err}"})
+                    continue
+                time.sleep(0.35)
+                det_ad2 = hma_proxy.detect_hma_adapter(str(chosen_ad.get("name") or ""), preferred_if_index=if_idx)
+                if det_ad2.get("found") and det_ad2.get("adapter"):
+                    chosen_ad = det_ad2["adapter"]
+                    local_ip = str(chosen_ad["ip"])
+                    isolated = not bool(det_ad2.get("hijacking_system"))
+                else:
+                    isolated = True
+
+            req_port = base_port + idx
+            while req_port in used_ports:
+                req_port += 1
+            try:
+                bproc, actual_port = _spawn_hma_bridge_proc(
+                    if_idx=if_idx,
+                    local_ip=local_ip,
+                    adapter_name=str(chosen_ad.get("name") or ""),
+                    req_port=req_port,
+                    isolate=True,
+                )
+            except Exception as be:
+                _terminate_proc_safe(proc)
+                failed_tunnels.append({"profile": pname, "error": str(be)})
+                continue
+
+            used_if_indices.add(if_idx)
+            used_ports.add(actual_port)
+            code = re.split(r"[._\- ]+", pname.lower())[0].upper()
+            t_rec = {
+                "profile": pname,
+                "code": code,
+                "ovpn_proc": proc,
+                "bridge_proc": bproc,
+                "port": actual_port,
+                "proxy": f"127.0.0.1:{actual_port}",
+                "if_index": if_idx,
+                "local_ip": local_ip,
+                "adapter": chosen_ad,
+                "isolated": isolated,
+                "remotes": ovpn_info.get("remotes") or [],
+                "started_at": int(time.time()),
+            }
+            started_tunnels.append(t_rec)
+            log.info(
+                "🛡️ [OpenVPN Tunnel #%d] %s -> 127.0.0.1:%d (%s, ifIndex=%d, IP ảo=%s, isolated=%s)",
+                len(started_tunnels), pname, actual_port, chosen_ad.get("name"), if_idx, local_ip, isolated,
+            )
+
+        if not started_tunnels:
+            err_summary = "; ".join(f"{x['profile']}: {x['error']}" for x in failed_tunnels) or "Không mở được tunnel OpenVPN nào"
+            raise RuntimeError(err_summary)
+
+        first = started_tunnels[0]
+        with _hma_lock:
+            _vpn_tunnels.clear()
+            _vpn_tunnels.extend(started_tunnels)
+            _ovpn_proc = first["ovpn_proc"]
+            _hma_proc = first["bridge_proc"]
+            _hma_port = first["port"]
+            _hma_meta = {
+                "if_index": first["if_index"],
+                "local_ip": first["local_ip"],
+                "adapter": first["adapter"],
+                "isolated": first["isolated"],
+                "started_at": first["started_at"],
+                "updated_at": int(time.time()),
+            }
+    finally:
+        with _hma_lock:
+            _ovpn_starting = False
 
     _update_settings(hma_port=first["port"])
     public_tunnels = [
@@ -1689,6 +1720,8 @@ def load_proxies_from_thinaptm() -> list[str]:
             active_list = _active_vpn_proxies_unlocked()
             if active_list:
                 return active_list
+            if _ovpn_starting:
+                return []
         try:
             res = start_hma_bridge(isolate=True, allow_uac=False)
             if res.get("proxies"):

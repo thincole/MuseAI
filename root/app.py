@@ -956,6 +956,8 @@ def _proxy_health_sweep():
     import proxy_manager
     if not proxy_manager.is_proxy_enabled():
         return
+    if getattr(proxy_manager, "_ovpn_starting", False):
+        return
     in_use = sorted({a.get("proxy") for a in store.list_accounts() if a.get("proxy")})
     if not in_use:
         return
