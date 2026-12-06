@@ -651,8 +651,82 @@ def _spawn_hma_bridge_proc(
         raise
 
 
+def _kill_orphan_managed_openvpn(exclude_pids: set[int] | None = None) -> int:
+    """Dọn các tiến trình openvpn.exe mồ côi do phiên MuseAI trước để lại (cmdline trỏ vào data/vpn/).
+    Tránh trường hợp restart app khiến openvpn.exe cũ giữ chặt card ovpn-dco + file openvpn.log
+    làm bản mới nhận nhầm IP nước cũ (VD: giao diện chọn CA nhưng thực tế vẫn đi qua tunnel SG mồ côi)."""
+    if os.name != "nt":
+        return 0
+    excl = set(exclude_pids or ())
+    vpn_dir_norm = os.path.normcase(os.path.abspath(VPN_DATA_DIR))
+    vpn_marker = os.path.normcase(os.path.join("data", "vpn", "run"))
+    orphan_pids: list[int] = []
+
+    used_psutil = False
+    try:
+        import psutil
+        used_psutil = True
+        for p in psutil.process_iter(["pid", "name", "cmdline"]):
+            try:
+                name = str(p.info.get("name") or "").lower()
+                if name != "openvpn.exe":
+                    continue
+                pid = int(p.info.get("pid") or 0)
+                if not pid or pid in excl:
+                    continue
+                cmd_str = os.path.normcase(" ".join(p.info.get("cmdline") or []))
+                if vpn_dir_norm in cmd_str or vpn_marker in cmd_str:
+                    orphan_pids.append(pid)
+            except (psutil.NoSuchProcess, psutil.AccessDenied, ValueError, TypeError):
+                continue
+    except Exception:
+        pass
+
+    if not used_psutil:
+        try:
+            flags = 0x08000000
+            ps_cmd = (
+                "Get-CimInstance Win32_Process -Filter \"Name='openvpn.exe'\" "
+                "| Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress"
+            )
+            r = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", ps_cmd],
+                capture_output=True, text=True, timeout=6, creationflags=flags,
+            )
+            raw = (r.stdout or "").strip()
+            if raw:
+                rows = json.loads(raw)
+                if isinstance(rows, dict):
+                    rows = [rows]
+                for row in rows:
+                    pid = int(row.get("ProcessId") or 0)
+                    cmd_str = os.path.normcase(str(row.get("CommandLine") or ""))
+                    if pid and pid not in excl and (vpn_dir_norm in cmd_str or vpn_marker in cmd_str):
+                        orphan_pids.append(pid)
+        except Exception:
+            pass
+
+    killed = 0
+    flags = 0x08000000
+    for pid in orphan_pids:
+        try:
+            r = subprocess.run(
+                ["taskkill", "/F", "/PID", str(pid)],
+                capture_output=True, text=True, timeout=5, creationflags=flags,
+            )
+            if r.returncode == 0:
+                killed += 1
+        except Exception:
+            pass
+    if killed:
+        time.sleep(0.5)
+        log.info("🛡️ [OpenVPN] Đã dọn %d tiến trình openvpn.exe mồ côi từ phiên MuseAI trước (PID: %s)",
+                 killed, ", ".join(str(x) for x in orphan_pids))
+    return killed
+
+
 def stop_managed_vpn() -> dict:
-    """Dừng sạch mọi tiến trình openvpn.exe do MuseAI khởi chạy (cả đơn lẻ lẫn Multi-Tunnel) và gỡ dịch vụ WireGuard."""
+    """Dừng sạch mọi tiến trình openvpn.exe do MuseAI khởi chạy (cả đơn lẻ, Multi-Tunnel lẫn mồ côi) và gỡ dịch vụ WireGuard."""
     global _ovpn_proc, _wg_service_installed
     stopped_ovpn = False
     stopped_wg = False
@@ -681,6 +755,9 @@ def stop_managed_vpn() -> dict:
             stopped_ovpn = True
     if stopped_ovpn:
         log.info("🛡️ [OpenVPN] Đã dừng %d tiến trình openvpn.exe của MuseAI", max(1, len(seen_pids)))
+
+    if _kill_orphan_managed_openvpn(exclude_pids=seen_pids) > 0:
+        stopped_ovpn = True
 
     # Luôn kiểm tra gỡ dịch vụ museai_wg nếu đã cài trong phiên này (hoặc sót từ lần trước)
     if uninstall_wg or os.path.isfile(WG_CONF_FILE):
@@ -1064,7 +1141,8 @@ def start_managed_openvpn(
                 with open(log_file, "w", encoding="utf-8") as f:
                     f.write("")
             except OSError:
-                pass
+                # Nếu file log cũ vẫn bị khóa -> dùng file log mới tinh, tuyệt đối không đọc nhầm dòng cũ
+                log_file = os.path.join(VPN_DATA_DIR, f"openvpn_{idx}_{int(time.time())}.log")
 
             before_if_indices = {
                 int(a["if_index"])
@@ -1093,11 +1171,11 @@ def start_managed_openvpn(
             deadline = time.time() + max(10.0, float(timeout))
             while time.time() < deadline:
                 log_txt = _tail_text_file(log_file, max_lines=60)
-                if "Initialization Sequence Completed" in log_txt:
-                    connected = True
-                    break
                 if proc.poll() is not None:
                     tunnel_err = f"OpenVPN dừng sớm (mã {proc.returncode}): {_summarize_ovpn_error(log_txt)}"
+                    break
+                if "Initialization Sequence Completed" in log_txt:
+                    connected = True
                     break
                 time.sleep(0.45)
 

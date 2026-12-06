@@ -1037,6 +1037,7 @@ def _classify_fail(err_str: str, refusal: bool = False) -> str:
         "Khu vực" in s or "Region" in s or "quốc gia/khu vực" in s
         or "không khả dụng ở quốc gia" in s or "không khả dụng tại quốc gia" in s
         or "not available in your country" in s.lower()
+        or "country or region" in s.lower()
     ):
         return "Bị chặn vùng"
     if "Ảnh tham chiếu chưa đính kèm" in s or "Đính kèm ảnh tham chiếu thất bại" in s or "KHÔNG kèm ảnh tham chiếu" in s:

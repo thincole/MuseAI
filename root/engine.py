@@ -3021,8 +3021,7 @@ _QUOTA_EXHAUSTED_RE = re.compile(
 
 # Nhận diện lỗi IP/Proxy hoặc gốc tài khoản bị chặn khu vực (403 Region Blocked / video_not_available)
 _REGION_BLOCKED_RE = re.compile(
-    r"isn't available in your country or region|"
-    r"not available in your (?:country|region)|"
+    r"(?:isn't|is\s+not|not)\s+available(?:\s+for\s+this\s+account)?\s+in\s+(?:your|its|this)\s+(?:country|region)|"
     r"video_not_available|"
     r"region(?:al)?\s*(?:restriction|block)|"
     r"区域不可用|地区不可用|国家或地区不可用|"

@@ -2533,7 +2533,7 @@ ACCOUNT_FAULT_MARKERS = (
     "Prompt chưa tới được máy ảo", "máy ảo Muse", "ngừng phản hồi quá",      # VM Muse không phản hồi / treo ngầm
     "Máy ảo Muse đọc sai đường dẫn ảnh",                                    # VM tìm ảnh ở /home/user/ thay vì /home/hatch/workspace/
     "Khu vực/Proxy không hỗ trợ", "403 Region Blocked", "区域不可用",         # Proxy bị Muse chặn vùng địa lý
-    "không khả dụng ở quốc gia", "không khả dụng tại quốc gia", "quốc gia/khu vực", "not available in your country",
+    "không khả dụng ở quốc gia", "không khả dụng tại quốc gia", "quốc gia/khu vực", "not available in your country", "country or region",
     "Muse is disconnected", "Muse đã ngắt kết nối", "Phiên TK hết hạn", "Something went wrong",
     "ProxyError", "Không có tài khoản nào khả dụng", "tất cả tài khoản đang bận", "Đã hết thời gian chờ tác vụ",
     "Lỗi xác thực tài khoản", "MuseAuthError", "hết hạn ngạch", "额度不足",
