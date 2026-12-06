@@ -1797,12 +1797,7 @@ async def create_video(req: VideoRequest, _=Depends(auth)):
             "progress": 10, "created_at": task["created_at"]}
 
 
-@app.get("/v1/videos/{task_id}")
-@app.get("/v1/videos/generations/{task_id}")
-def get_video(task_id: str, _=Depends(auth)):
-    t = store.get_task(task_id)
-    if not t:
-        raise HTTPException(404, "Tác vụ không tồn tại")
+def _format_video_task(t: dict) -> dict:
     out = dict(t)
     status = out.get("status")
     if status in ("succeeded", "success", "done"):
@@ -1821,6 +1816,30 @@ def get_video(task_id: str, _=Depends(auth)):
         if "video" not in out:
             out["video"] = {"url": vurl}
     return out
+
+
+@app.get("/v1/videos/batch-status")
+async def get_videos_batch_status(ids: str = "", _=Depends(auth)):
+    """Hỏi trạng thái hàng loạt (tối đa 250 task) trong 1 request duy nhất trên event loop,
+    giảm ~125x lưu lượng HTTP poll khi chạy 100-150 luồng song song."""
+    req_ids = [x.strip() for x in (ids or "").split(",") if x.strip()][:250]
+    tasks_out: dict[str, dict] = {}
+    for tid in req_ids:
+        t = store.get_task(tid)
+        if t:
+            tasks_out[tid] = _format_video_task(t)
+        else:
+            tasks_out[tid] = {"id": tid, "status": "not_found"}
+    return {"tasks": tasks_out}
+
+
+@app.get("/v1/videos/{task_id}")
+@app.get("/v1/videos/generations/{task_id}")
+async def get_video(task_id: str, _=Depends(auth)):
+    t = store.get_task(task_id)
+    if not t:
+        raise HTTPException(404, "Tác vụ không tồn tại")
+    return _format_video_task(t)
 
 
 # ------------------------- 对话（OpenAI 兼容） -------------------------
@@ -4657,8 +4676,8 @@ class SmartThreadController:
             else:
                 if reset or self._current <= 0:
                     shards_max = max(1, int(sys_cap.get("chrome_shards_max") or 1))
-                    # Khởi điểm tương xứng số Chrome Shard (1 Chrome <=40, 2 Chrome <=56, 3 Chrome <=64, 4 Chrome <=72)
-                    start_cap = max(AUTO_START_MAX, min(72, shards_max * 22)) if shards_max > 1 else AUTO_START_MAX
+                    # Khởi điểm tương xứng số Chrome Shard (1 Chrome <=24, 2 Chrome <=36, 4 Chrome <=72, 6-8 Chrome <=96)
+                    start_cap = max(AUTO_START_MAX, min(96, shards_max * 18)) if shards_max > 1 else AUTO_START_MAX
                     warm = int(round(hard_cap * 0.65))
                     self._current = max(floor, min(hard_cap, start_cap, warm))
                     self._reason = "Khởi động êm (AIMD)"
@@ -6127,20 +6146,58 @@ def set_proxy_provider(req: dict):
 
 
 def _finalize_local_vpn_activation(br: dict, cleanup_on_fail: bool = False) -> dict:
-    """Kiểm tra IP thực tế đi qua cầu nối 127.0.0.1:18888, so với IP gốc máy, rồi gán cho toàn bộ TK Muse."""
+    """Kiểm tra IP thực tế đi qua cầu nối 127.0.0.1:18888+ (1 hoặc nhiều tunnel), so với IP gốc máy, rồi chia đều cho toàn bộ TK Muse."""
+    import concurrent.futures
     import proxy_manager
-    proxy_str = br["proxy"]
-    ok_p, ip_or_err = proxy_manager.test_proxy(proxy_str, timeout=10.0)
-    if not ok_p:
+
+    tunnels_in = list(br.get("tunnels") or [])
+    proxies_list = list(br.get("proxies") or ([br["proxy"]] if br.get("proxy") else []))
+    if not proxies_list:
+        raise RuntimeError("Không có cổng cầu nối VPN nào khả dụng")
+
+    # Kiểm tra song song toàn bộ tunnel để không tốn 30s nối tiếp
+    ip_results: dict[str, tuple[bool, str]] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(proxies_list))) as ex:
+        futs = {px: ex.submit(proxy_manager.test_proxy, px, 10.0) for px in proxies_list}
+        for px, fut in futs.items():
+            try:
+                ip_results[px] = fut.result()
+            except Exception as exc:  # noqa: BLE001
+                ip_results[px] = (False, str(exc))
+
+    ok_proxies = [px for px in proxies_list if ip_results.get(px, (False, ""))[0]]
+    if not ok_proxies:
         if cleanup_on_fail:
             try:
                 proxy_manager.stop_hma_bridge(restore_routes=False, stop_managed=True)
             except Exception:
                 pass
+        first_err = ip_results.get(proxies_list[0], (False, "timeout"))[1]
         raise RuntimeError(
-            f"Cầu nối VPN ({proxy_str}) đã mở nhưng chưa ra được internet qua card ảo ({ip_or_err}). "
+            f"Cầu nối VPN ({', '.join(proxies_list)}) đã mở nhưng chưa ra được internet qua card ảo ({first_err}). "
             "Kiểm tra cấu hình VPN (.ovpn / .conf) hoặc tắt app HMA Desktop nếu đang mở."
         )
+
+    # Cập nhật public_ip cho từng tunnel và ghi cache vào RAM proxy_manager
+    for t in tunnels_in:
+        px = t.get("proxy") or f"127.0.0.1:{t.get('port')}"
+        ok_t, val_t = ip_results.get(px, (False, ""))
+        if ok_t:
+            t["public_ip"] = val_t
+            t["error"] = None
+        else:
+            t["public_ip"] = None
+            t["error"] = val_t
+    with proxy_manager._hma_lock:
+        for mt in proxy_manager._vpn_tunnels:
+            px = mt.get("proxy") or f"127.0.0.1:{mt.get('port')}"
+            ok_t, val_t = ip_results.get(px, (False, ""))
+            if ok_t:
+                mt["public_ip"] = val_t
+
+    ips_ok = [ip_results[px][1] for px in ok_proxies]
+    hma_ip_summary = " | ".join(ips_ok) if len(ips_ok) > 1 else ips_ok[0]
+
     host_ip = None
     try:
         import requests as _req
@@ -6156,25 +6213,37 @@ def _finalize_local_vpn_activation(br: dict, cleanup_on_fail: bool = False) -> d
         engine.close_all_sessions()
     except Exception as exc:  # noqa: BLE001
         log.warning("Làm mới phiên trình duyệt sau khi bật VPN riêng lỗi: %s", exc)
+    failed_tunnels = list(br.get("failed_tunnels") or [])
+    if len(tunnels_in) > 1:
+        t_desc = ", ".join(f"{t.get('code') or '?'}:{t.get('port')}->{t.get('public_ip') or 'lỗi'}" for t in tunnels_in)
+        msg = f"Đã bật {len(ok_proxies)}/{len(tunnels_in)} tunnel OpenVPN ({t_desc}) — đã chia đều {sync_res.get('total_accounts', 0)} TK"
+    else:
+        msg = (
+            f"Đã bật VPN riêng cho MuseAI ({ok_proxies[0]} -> IP {ips_ok[0]}"
+            + (f", IP gốc máy: {host_ip})" if host_ip else ")")
+        )
     return {
         "success": True,
         "running": True,
-        "proxy": proxy_str,
+        "proxy": ok_proxies[0],
+        "proxies": ok_proxies,
         "port": br["port"],
+        "ports": br.get("ports") or [br["port"]],
+        "tunnels": tunnels_in,
+        "failed_tunnels": failed_tunnels,
+        "tunnel_count": len(ok_proxies),
         "adapter": br["adapter"],
         "isolated": br["isolated"],
         "is_admin": br["is_admin"],
         "vpn_mode": br.get("vpn_mode") or "bridge",
         "ovpn_filename": br.get("ovpn_filename") or "",
+        "ovpn_profiles_selected": br.get("ovpn_profiles_selected") or [],
         "wg_filename": br.get("wg_filename") or "",
-        "hma_ip": ip_or_err,
+        "hma_ip": hma_ip_summary,
         "host_ip": host_ip,
-        "split_verified": bool(host_ip and ip_or_err and host_ip != ip_or_err),
+        "split_verified": bool(host_ip and all(ip != host_ip for ip in ips_ok)),
         "assigned_accounts": sync_res.get("total_accounts", 0),
-        "message": (
-            f"Đã bật VPN riêng cho MuseAI ({proxy_str} -> IP {ip_or_err}"
-            + (f", IP gốc máy: {host_ip})" if host_ip else ")")
-        ),
+        "message": msg,
     }
 
 
@@ -6216,6 +6285,8 @@ async def connect_managed_openvpn(req: dict | None = None):
     ovpn_content = str(req.get("ovpn_content") or "")
     filename = str(req.get("filename") or "").strip()
     profile_name = str(req.get("profile_name") or "").strip()
+    raw_multi = req.get("profile_names")
+    profile_names = [str(x).strip() for x in raw_multi if str(x).strip()] if isinstance(raw_multi, list) else []
     username = str(req.get("username") or "").strip()
     password = str(req.get("password") or "")
     auto_connect = req.get("auto_connect")
@@ -6231,6 +6302,7 @@ async def connect_managed_openvpn(req: dict | None = None):
             username=username,
             password=password,
             profile_name=profile_name,
+            profile_names=profile_names or None,
             auto_connect=auto_connect_val,
         )
         return _finalize_local_vpn_activation(br, cleanup_on_fail=True)
@@ -6371,7 +6443,7 @@ def rotate_account_proxy(acc_id: str):
 
 # ------------------------- Cấu hình máy -> số luồng tối đa an toàn -------------------------
 RAM_PER_THREAD_GB = 0.5   # mỗi luồng = 1 tab Chrome đang render (đo thực tế ~0,5 GB)
-THREADS_PER_CPU = 2       # mỗi luồng CPU (logical) gánh tối đa ~2 tab
+THREADS_PER_CPU = 2.25    # mỗi luồng CPU (logical) gánh tối đa ~2.25 tab (72 CPU -> 162 luồng)
 RAM_RESERVE_GB_MIN = 6    # chừa cho Windows + app + FFmpeg ghép video
 
 
@@ -6408,7 +6480,7 @@ def system_capacity():
     cpu = os.cpu_count() or 1
     reserve = max(RAM_RESERVE_GB_MIN, total_gb * 0.1)
     ram_cap = max(1, int((total_gb - reserve) / RAM_PER_THREAD_GB))
-    cpu_cap = max(1, cpu * THREADS_PER_CPU)
+    cpu_cap = max(1, int(cpu * THREADS_PER_CPU))
     hw_max = min(ram_cap, cpu_cap)
     max_shards = max(1, int(getattr(engine, "max_chrome_instances", 1) or 1))
     tabs_per = max(12, int(getattr(engine, "tabs_per_chrome", 40) or 40))

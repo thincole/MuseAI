@@ -190,7 +190,7 @@ _SSD_MIN_FREE_GB: float = 4.0
 _SSD_SYS_MIN_FREE_GB: float = 10.0
 _SSD_AMPLE_FREE_GB: float = 15.0
 _SSD_SYS_AMPLE_FREE_GB: float = 30.0
-_HDD_IO_CONCURRENCY: int = max(1, min(8, int(os.environ.get("MUSE2API_HDD_IO_CONCURRENCY", "2") or 2)))
+_HDD_IO_CONCURRENCY: int = max(1, min(12, int(os.environ.get("MUSE2API_HDD_IO_CONCURRENCY", "4") or 4)))
 _SSD_STAGE_PREFIX: str = "muse_stage_"
 
 _SSD_PROBE_LOCK = threading.Lock()

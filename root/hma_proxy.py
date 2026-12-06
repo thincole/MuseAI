@@ -464,7 +464,11 @@ def _has_split_default(ad: dict) -> bool:
     return any(r.get("prefix") in ("0.0.0.0/1", "128.0.0.0/1") for r in (ad.get("routes") or []))
 
 
-def detect_hma_adapter(preferred_name: str = "", adapters_override: list[dict] | None = None) -> dict:
+def detect_hma_adapter(
+    preferred_name: str = "",
+    adapters_override: list[dict] | None = None,
+    preferred_if_index: int = 0,
+) -> dict:
     """Tìm card mạng ảo VPN đang kết nối (ưu tiên OpenVPN / WireGuard chuẩn trước app HMA Desktop).
 
     Trả về {
@@ -473,10 +477,26 @@ def detect_hma_adapter(preferred_name: str = "", adapters_override: list[dict] |
     }."""
     adapters = adapters_override if adapters_override is not None else list_ipv4_adapters()
     pref = (preferred_name or "").strip().lower()
+    pref_idx = int(preferred_if_index or 0)
     chosen = None
     match_kind = ""
 
-    if pref:
+    # 0a. Khớp chính xác if_index trước (bắt buộc khi chạy Multi-Tunnel nhiều card OpenVPN DCO song song)
+    if pref_idx > 0:
+        for ad in adapters:
+            if int(ad.get("if_index") or 0) == pref_idx and ad.get("ip"):
+                chosen = ad
+                match_kind = "preferred_if"
+                break
+
+    # 0b. Khớp chính xác tên card trước, sau đó mới khớp chuỗi con (tránh 'OpenVPN DCO' khớp nhầm 'OpenVPN DCO 2')
+    if chosen is None and pref:
+        for ad in adapters:
+            if str(ad.get("name") or "").strip().lower() == pref and ad.get("ip"):
+                chosen = ad
+                match_kind = "preferred"
+                break
+    if chosen is None and pref:
         for ad in adapters:
             blob = f"{ad.get('name', '')} {ad.get('description', '')}".lower()
             if pref in blob and ad.get("ip"):
@@ -901,7 +921,7 @@ async def _watchdog_loop(state: _BridgeState):
             # Nếu IP ảo vẫn gắn ổn định -> không cần spawn PowerShell liên tục gây tốn CPU/executor
             if _ip_still_bound(state.local_ip) and (ticks % 12 != 0):
                 continue
-            info = await loop.run_in_executor(None, detect_hma_adapter, state.adapter_name)
+            info = await loop.run_in_executor(None, detect_hma_adapter, state.adapter_name, None, state.if_index)
             if not info.get("found") or not info.get("adapter"):
                 continue
             ad = info["adapter"]

@@ -1587,8 +1587,15 @@
                   <button type="button" class="shopee-btn" onclick="checkHmaLocalStatus(true)" style="background:#1e293b; color:#fdba74; border:1px solid rgba(249,115,22,0.5); font-size:11px; padding:4px 10px; font-weight:600;">🔍 Kiểm tra IP (VPN vs Máy)</button>
                   <button type="button" class="shopee-btn" onclick="disableHmaLocalProxy()" style="background:#475569; color:#f8fafc; font-size:11px; padding:4px 10px; font-weight:600;">⏹ Tắt VPN riêng</button>
                 </div>
+                <div id="sp_ovpn_multi_wrap" style="display:none; margin-top:6px; padding:6px 8px; border-radius:7px; background:rgba(15,23,42,0.55); border:1px dashed rgba(249,115,22,0.35);">
+                  <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                    <span style="font-size:11px; font-weight:700; color:#fdba74; white-space:nowrap;" title="Mở song song 2–4 tunnel OpenVPN khác nước để tự chia đều tài khoản ra nhiều IP (chống bóp luồng trên máy 100–150 luồng)">⚡ Đa luồng IP (Multi-Tunnel, tối đa 4 nước):</span>
+                    <div id="sp_ovpn_multi_pills" style="display:inline-flex; gap:6px; flex-wrap:wrap; align-items:center;"></div>
+                    <span id="sp_ovpn_multi_hint" style="font-size:10.5px; color:#94a3b8;">(Bỏ tích = dùng 1 nước ở ô chọn trên)</span>
+                  </div>
+                </div>
                 <div id="sp_hma_status_text" style="font-size:11.5px; color:var(--text-dim); margin-top:6px; line-height:1.45;">
-                  Chọn 1 nước trong thư mục <code>OpenVPN</code> — MuseAI tự chạy <code>openvpn.exe</code> ở chế độ cô lập (không chạm default route/DNS của Windows) rồi chỉ chuyển luồng MuseAI qua cầu nối <code>127.0.0.1:18888</code>. Toàn bộ máy tính, Tailscale và DB giữ nguyên mạng gốc VN.
+                  Chọn 1 nước (hoặc tích 2–4 nước Multi-Tunnel cho máy 100–150 luồng) trong thư mục <code>OpenVPN</code> — MuseAI tự chạy <code>openvpn.exe</code> ở chế độ cô lập và chia đều tài khoản qua các cầu nối <code>127.0.0.1:18888+</code>. Toàn bộ máy tính, Tailscale và DB giữ nguyên mạng gốc VN.
                 </div>
               </div>
               <div id="sp_manual_proxy_wrap" style="display:none; flex-basis:100%; margin-top:2px;">
@@ -5111,6 +5118,107 @@
     });
   }
 
+  // --- Gom nhóm hỏi trạng thái video (/v1/videos/batch-status) ---
+  // 100-150 luồng render cùng lúc chỉ gửi 1 request HTTP mỗi 2.5s thay vì 50 request lẻ/giây -> hết nghẽn WebView2 & Uvicorn.
+  const _pendingVideoTasks = new Map();
+  let _videoPollRunning = false;
+  let _videoBatchEndpointSupported = true;
+
+  function _settleVideoTaskEntry(taskId, entry, pData) {
+    if (!pData || !entry) return false;
+    if (pData.status === "completed" || pData.status === "succeeded") {
+      _pendingVideoTasks.delete(taskId);
+      if (pData.result && pData.result.kind === "image") {
+        entry.reject(new Error("Muse.ai sinh ra file ảnh thay vì video. Đang bỏ qua kết quả hỏng!"));
+        return true;
+      }
+      const fname = pData.result?.filename || `clip_${taskId}.mp4`;
+      const lowFname = fname.toLowerCase();
+      if (lowFname.endsWith(".jpg") || lowFname.endsWith(".jpeg") || lowFname.endsWith(".png") || lowFname.endsWith(".webp")) {
+        entry.reject(new Error(`Muse.ai sinh ra định dạng ảnh (${fname}) thay vì video. Đang bỏ qua kết quả hỏng!`));
+        return true;
+      }
+      entry.resolve(fname);
+      return true;
+    }
+    if (pData.status === "failed") {
+      _pendingVideoTasks.delete(taskId);
+      entry.reject(new Error(pData.error || "Muse.ai báo lỗi render video"));
+      return true;
+    }
+    const elapsedSec = Math.round((Date.now() - entry.startPoll) / 1000);
+    if (elapsedSec - entry.lastProgressLogSec >= 60) {
+      entry.lastProgressLogSec = elapsedSec;
+      appendShopeeLog(`> [Luồng ${entry.workerId}] Task ${taskId.slice(0, 16)}... vẫn đang render trên Muse.ai (${elapsedSec}s/600s, tiến độ ~${pData.progress || 0}%)...`);
+    }
+    return false;
+  }
+
+  async function _ensureVideoTaskPoller() {
+    if (_videoPollRunning) return;
+    _videoPollRunning = true;
+    try {
+      while (_pendingVideoTasks.size > 0) {
+        await bgSleep(2500);
+        if (_pendingVideoTasks.size === 0) break;
+        const nowMs = Date.now();
+        for (const [tid, entry] of Array.from(_pendingVideoTasks.entries())) {
+          if (shopeeForceStopRequested) {
+            _pendingVideoTasks.delete(tid);
+            entry.reject(new Error("Tiến trình bị buộc dừng khẩn cấp bởi người dùng"));
+          } else if (nowMs - entry.startPoll >= entry.maxPollMs) {
+            _pendingVideoTasks.delete(tid);
+            entry.reject(new Error("Hết thời gian chờ render clip video (đã chờ quá 10 phút)"));
+          }
+        }
+        if (_pendingVideoTasks.size === 0) break;
+
+        const allIds = Array.from(_pendingVideoTasks.keys());
+        if (_videoBatchEndpointSupported) {
+          for (let i = 0; i < allIds.length; i += 100) {
+            const chunk = allIds.slice(i, i + 100);
+            try {
+              const res = await shopeeFetch(
+                `/v1/videos/batch-status?ids=${encodeURIComponent(chunk.join(","))}`,
+                { headers: getHeaders() },
+                { preferSameOrigin: true, retries: 1, timeoutMs: 10000 }
+              );
+              if (res.status === 404 || res.status === 405 || res.status === 422) {
+                _videoBatchEndpointSupported = false;
+                break;
+              }
+              if (!res.ok) continue;
+              const data = await res.json();
+              const tasks = (data && data.tasks) || {};
+              for (const tid of chunk) {
+                const entry = _pendingVideoTasks.get(tid);
+                if (!entry) continue;
+                const pData = tasks[tid];
+                if (pData && pData.status !== "not_found") {
+                  _settleVideoTaskEntry(tid, entry, pData);
+                }
+              }
+            } catch (_) {}
+          }
+        } else {
+          // Fallback tương thích ngược nếu server backend chưa có /v1/videos/batch-status
+          await Promise.all(allIds.map(async (tid) => {
+            const entry = _pendingVideoTasks.get(tid);
+            if (!entry) return;
+            try {
+              const pollRes = await shopeeFetch(`/v1/videos/${tid}`, { headers: getHeaders() }, { retries: 1, timeoutMs: 8000 });
+              if (!pollRes.ok) return;
+              const pData = await pollRes.json();
+              _settleVideoTaskEntry(tid, entry, pData);
+            } catch (_) {}
+          }));
+        }
+      }
+    } finally {
+      _videoPollRunning = false;
+    }
+  }
+
   async function renderSingleVideoClip(promptText, refImageDataUrl, ar, durationSec, workerId, label) {
     const videoPayload = {
       prompt: promptText,
@@ -5137,52 +5245,28 @@
     const taskId = vData.id || vData.task_id;
     appendShopeeLog(`> [Luồng ${workerId}] Task ID: ${taskId}. Đang đợi Muse.ai render...`);
 
-    const startPoll = Date.now();
-    const maxPollMs = 600000; // 10 phút (600s), khớp hoàn toàn với Backend timeout CFG.video_timeout
-    let lastProgressLogSec = 0;
-    while (Date.now() - startPoll < maxPollMs) {
-      if (shopeeForceStopRequested) break;
-      await bgSleep(3000);
-      // Lỗi mạng khi hỏi trạng thái (WebView/máy chủ chập chờn vài giây) không có nghĩa là render hỏng:
-      // task vẫn chạy trên máy chủ -> hỏi lại lần sau thay vì báo lỗi SP.
-      let pData;
-      try {
-        const pollRes = await shopeeFetch(`/v1/videos/${taskId}`, { headers: getHeaders() }, { retries: 1 });
-        if (!pollRes.ok) continue;
-        pData = await pollRes.json();
-      } catch (_) {
-        continue;
+    return await new Promise((resolve, reject) => {
+      if (shopeeForceStopRequested) {
+        reject(new Error("Tiến trình bị buộc dừng khẩn cấp bởi người dùng"));
+        return;
       }
-      if (pData.status === "completed" || pData.status === "succeeded") {
-        if (pData.result && pData.result.kind === "image") {
-          throw new Error("Muse.ai sinh ra file ảnh thay vì video. Đang bỏ qua kết quả hỏng!");
-        }
-        const fname = pData.result?.filename || `clip_${taskId}.mp4`;
-        const lowFname = fname.toLowerCase();
-        if (lowFname.endsWith(".jpg") || lowFname.endsWith(".jpeg") || lowFname.endsWith(".png") || lowFname.endsWith(".webp")) {
-          throw new Error(`Muse.ai sinh ra định dạng ảnh (${fname}) thay vì video. Đang bỏ qua kết quả hỏng!`);
-        }
-        return fname;
-      } else if (pData.status === "failed") {
-        throw new Error(pData.error || "Muse.ai báo lỗi render video");
-      }
-      const elapsedSec = Math.round((Date.now() - startPoll) / 1000);
-      if (elapsedSec - lastProgressLogSec >= 60) {
-        lastProgressLogSec = elapsedSec;
-        appendShopeeLog(`> [Luồng ${workerId}] Task ${taskId.slice(0, 16)}... vẫn đang render trên Muse.ai (${elapsedSec}s/600s, tiến độ ~${pData.progress || 0}%)...`);
-      }
-    }
-    if (shopeeForceStopRequested) throw new Error("Tiến trình bị buộc dừng khẩn cấp bởi người dùng");
-    throw new Error("Hết thời gian chờ render clip video (đã chờ quá 10 phút)");
+      _pendingVideoTasks.set(taskId, {
+        resolve,
+        reject,
+        workerId,
+        startPoll: Date.now(),
+        maxPollMs: 600000,
+        lastProgressLogSec: 0
+      });
+      _ensureVideoTaskPoller();
+    });
   }
 
   // --- Giải phóng giới hạn 6 kết nối HTTP/1.1 mỗi Origin của Chromium/WebView2 ---
   // Chromium giới hạn tối đa 6 socket đồng thời trên cùng 1 origin (http://127.0.0.1:18610).
-  // Khi chạy 40-60 luồng, hàng chục request save-rendered-video / download-image sẽ bị kẹt cứng (Stalled)
-  // trong trình duyệt trước cả khi tới được FFmpeg trên server.
   // Giải pháp kép:
-  // 1) Chia tải qua dải IP Loopback 127.0.0.2 -> 127.0.0.17 (16 origin x 6 = 96 luồng kết nối độc lập).
-  // 2) Chế độ Bất đồng bộ (async_mode: true) trả job_id trong < 2ms và gom nhóm hỏi trạng thái (Batch Poll).
+  // 1) Chia tải qua dải IP Loopback 127.0.0.2 -> 127.0.0.33 (32 origin x 6 = 192 luồng kết nối độc lập).
+  // 2) Gom nhóm hỏi trạng thái (/v1/videos/batch-status & /api/shopee/save-jobs-status).
   let _shopeeShardSeq = 0;
   let _loopbackShardReady = false;
   (function probeLoopbackShards() {
@@ -5202,7 +5286,7 @@
 
   function shopeeBgUrl(path) {
     if (_loopbackShardReady) {
-      const idx = (_shopeeShardSeq++ % 16) + 2; // 127.0.0.2 .. 127.0.0.17
+      const idx = (_shopeeShardSeq++ % 32) + 2; // 127.0.0.2 .. 127.0.0.33 (192 socket)
       const port = window.location.port || "18610";
       return `http://127.0.0.${idx}:${port}${path}`;
     }
@@ -6199,8 +6283,8 @@
           spawnedWorkers += 1;
           workerPromises.push(workerLoop(spawnedWorkers));
           if (spawnedWorkers < targetCount) {
-            // Giãn cách khởi động 400ms giữa các luồng mới để êm CDP/Proxy
-            await bgSleep(400);
+            // Giãn cách khởi động êm CDP/Proxy (200ms khi >= 80 luồng để không mất tới 60s mới lên đủ luồng)
+            await bgSleep(targetCount >= 80 ? 200 : 350);
           }
         }
       } finally {
@@ -6940,6 +7024,78 @@
     ev.target.value = "";
   }
 
+  function _getSelectedMultiOvpnProfiles() {
+    const box = document.getElementById("sp_ovpn_multi_pills");
+    if (!box) return [];
+    const checked = Array.from(box.querySelectorAll("input[type='checkbox']:checked"))
+      .map(el => (el.value || "").trim())
+      .filter(Boolean);
+    return checked.slice(0, 4);
+  }
+
+  function _updateMultiOvpnHint() {
+    const hint = document.getElementById("sp_ovpn_multi_hint");
+    const chosen = _getSelectedMultiOvpnProfiles();
+    if (!hint) return;
+    if (chosen.length >= 2) {
+      hint.textContent = `Đã chọn ${chosen.length} tunnel song song (${chosen.map(n => n.split(/[._-]/)[0].toUpperCase()).join(" + ")}) — tự chia đều TK ra ${chosen.length} IP`;
+      hint.style.color = "#34d399";
+    } else if (chosen.length === 1) {
+      hint.textContent = `Đang chọn 1 nước (${chosen[0].split(/[._-]/)[0].toUpperCase()}) — tích thêm nước khác để chạy Multi-Tunnel`;
+      hint.style.color = "#fde68a";
+    } else {
+      hint.textContent = "(Bỏ tích = dùng 1 nước ở ô chọn trên)";
+      hint.style.color = "#94a3b8";
+    }
+  }
+
+  function _renderMultiOvpnPills(profiles, savedSelected) {
+    const wrap = document.getElementById("sp_ovpn_multi_wrap");
+    const box = document.getElementById("sp_ovpn_multi_pills");
+    if (!wrap || !box) return;
+    if (!Array.isArray(profiles) || profiles.length < 2) {
+      wrap.style.display = "none";
+      return;
+    }
+    wrap.style.display = "";
+    const prevChecked = new Set(_getSelectedMultiOvpnProfiles());
+    const initSet = prevChecked.size > 0
+      ? prevChecked
+      : new Set(Array.isArray(savedSelected) && savedSelected.length >= 2 ? savedSelected : []);
+    box.innerHTML = "";
+    for (const p of profiles) {
+      const pname = p.name || "";
+      const code = p.code || pname.split(/[._-]/)[0].toUpperCase();
+      const flag = (p.label || "").split(" ")[0] || "🌐";
+      const lbl = document.createElement("label");
+      lbl.style.cssText = "display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700;cursor:pointer;user-select:none;background:rgba(30,41,59,0.85);border:1px solid rgba(251,191,36,0.35);color:#fde68a;";
+      lbl.title = p.label || pname;
+      const chk = document.createElement("input");
+      chk.type = "checkbox";
+      chk.value = pname;
+      chk.checked = initSet.has(pname);
+      chk.onchange = () => {
+        const cur = _getSelectedMultiOvpnProfiles();
+        if (chk.checked && box.querySelectorAll("input[type='checkbox']:checked").length > 4) {
+          chk.checked = false;
+          showToast("Tối đa 4 tunnel OpenVPN song song trên 1 máy!", "warning");
+          return;
+        }
+        if (cur.length > 0) {
+          pendingOvpnContent = "";
+          pendingOvpnName = "";
+        }
+        _updateMultiOvpnHint();
+      };
+      const sp = document.createElement("span");
+      sp.textContent = `${flag} ${code}`;
+      lbl.appendChild(chk);
+      lbl.appendChild(sp);
+      box.appendChild(lbl);
+    }
+    _updateMultiOvpnHint();
+  }
+
   async function connectManagedOvpn() {
     const sel = document.getElementById("sp_ovpn_profile");
     const userEl = document.getElementById("sp_ovpn_user");
@@ -6948,18 +7104,25 @@
     const btn = document.getElementById("btnConnectOvpn");
     const btnAcc = document.getElementById("btnHmaLocalAcc");
     const btnSp = document.getElementById("btnHmaLocalShopee");
+    const multiProfiles = _getSelectedMultiOvpnProfiles();
     const profile_name = sel ? sel.value.trim() : "";
     const username = userEl ? userEl.value.trim() : "";
     const password = passEl ? passEl.value : "";
     const auto_connect = autoEl ? !!autoEl.checked : true;
     const hasSaved = !!(lastHmaStatusData && lastHmaStatusData.ovpn_saved_name);
-    if (!pendingOvpnContent && !profile_name && !hasSaved) {
-      showToast("Hãy chọn 1 nước trong danh sách hoặc bấm 'Nạp file khác' trước khi kết nối", "warning");
+    if (!pendingOvpnContent && multiProfiles.length === 0 && !profile_name && !hasSaved) {
+      showToast("Hãy chọn 1 nước (hoặc tích 2–4 nước Multi-Tunnel) trước khi kết nối", "warning");
       return;
     }
-    if (btn) { btn.disabled = true; btn.innerText = "⏳ Đang nối OpenVPN (tối đa 30s)..."; }
-    if (btnAcc) { btnAcc.disabled = true; btnAcc.innerText = "⏳ Đang bật OpenVPN..."; }
-    if (btnSp) { btnSp.disabled = true; btnSp.innerText = "⏳ Đang bật OpenVPN..."; }
+    const isMulti = multiProfiles.length >= 2 && !pendingOvpnContent;
+    if (btn) {
+      btn.disabled = true;
+      btn.innerText = isMulti
+        ? `⏳ Đang mở ${multiProfiles.length} tunnel OpenVPN...`
+        : "⏳ Đang nối OpenVPN (tối đa 30s)...";
+    }
+    if (btnAcc) { btnAcc.disabled = true; btnAcc.innerText = isMulti ? `⏳ Đang mở ${multiProfiles.length} tunnel...` : "⏳ Đang bật OpenVPN..."; }
+    if (btnSp) { btnSp.disabled = true; btnSp.innerText = isMulti ? `⏳ Đang mở ${multiProfiles.length} tunnel...` : "⏳ Đang bật OpenVPN..."; }
     try {
       const res = await fetch("/api/proxy/hma/ovpn-connect", {
         method: "POST",
@@ -6967,7 +7130,8 @@
         body: JSON.stringify({
           ovpn_content: pendingOvpnContent,
           filename: pendingOvpnName,
-          profile_name,
+          profile_name: multiProfiles.length === 1 ? multiProfiles[0] : profile_name,
+          profile_names: !pendingOvpnContent && multiProfiles.length > 0 ? multiProfiles : [],
           username,
           password,
           auto_connect
@@ -6975,11 +7139,18 @@
       });
       const d = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(d.detail || `HTTP ${res.status}`);
-      _updateHmaButtonsUI(true, true, d.hma_ip || "");
+      const badgeTxt = (d.tunnel_count && d.tunnel_count > 1)
+        ? `${d.tunnel_count} IP`
+        : (d.hma_ip || "");
+      _updateHmaButtonsUI(true, true, badgeTxt);
       showToast(
-        `✓ OpenVPN riêng MuseAI đã bật (${d.ovpn_filename || d.proxy} -> IP ${d.hma_ip}${d.host_ip ? `, IP gốc máy: ${d.host_ip}` : ""})`,
+        d.message || `✓ OpenVPN riêng MuseAI đã bật (${d.ovpn_filename || d.proxy} -> IP ${d.hma_ip})`,
         "success"
       );
+      if (Array.isArray(d.failed_tunnels) && d.failed_tunnels.length > 0) {
+        const failStr = d.failed_tunnels.map(f => `${f.profile}: ${f.error}`).join(" | ");
+        showToast(`⚠️ Có ${d.failed_tunnels.length} tunnel lỗi (các tunnel khác vẫn chạy): ${failStr}`, "warning");
+      }
       await fetchProxyStatus();
       await loadAccounts();
       await checkHmaLocalStatus(false);
@@ -7069,11 +7240,15 @@
       if (!res.ok) return null;
       const d = await res.json();
       lastHmaStatusData = d;
-      _updateHmaButtonsUI(d.running, d.provider_active, d.hma_ip || "");
+      const badgeLabel = (d.tunnel_count && d.tunnel_count > 1)
+        ? `${d.tunnel_count} IP`
+        : (d.hma_ip || "");
+      _updateHmaButtonsUI(d.running, d.provider_active, badgeLabel);
       if (badgeEl) {
         const ovpnB = d.openvpn_installed ? `<span style="color:#34d399;">OpenVPN ✓</span>` : `<span style="color:#f87171;">OpenVPN ✗</span>`;
         const admB = d.is_admin ? `<span style="color:#34d399;">Admin ✓</span>` : `<span style="color:#fbbf24;">Admin ✗</span>`;
-        badgeEl.innerHTML = `${ovpnB} · ${admB}`;
+        const tunB = (d.tunnel_count && d.tunnel_count > 1) ? ` · <span style="color:#38bdf8;font-weight:700;">Multi-Tunnel ${d.tunnel_count} IP</span>` : "";
+        badgeEl.innerHTML = `${ovpnB} · ${admB}${tunB}`;
       }
       const ovpnSel = document.getElementById("sp_ovpn_profile");
       if (ovpnSel && Array.isArray(d.ovpn_profiles)) {
@@ -7093,6 +7268,7 @@
         if (want && d.ovpn_profiles.some(p => p.name === want)) {
           ovpnSel.value = want;
         }
+        _renderMultiOvpnPills(d.ovpn_profiles, d.ovpn_saved_profiles || []);
       }
       const userEl = document.getElementById("sp_ovpn_user");
       const passEl = document.getElementById("sp_ovpn_pass");
@@ -7118,6 +7294,17 @@
       if (!d.adapter_found) {
         const ads = (d.all_adapters || []).map(a => `${a.name} (${a.ip || "no-ip"})`).join(", ");
         infoEl.innerHTML = `<span style="color:#fbbf24;">ℹ ${d.reason || "Chưa có card mạng ảo VPN nào đang kết nối"}</span>${ads ? `<br><span style="color:var(--text-dim);">Card mạng hiện có: ${ads}</span>` : ""}`;
+        return d;
+      }
+      if (Array.isArray(d.tunnels) && d.tunnels.length > 1) {
+        const rows = d.tunnels.map((t, i) => {
+          const ipTag = t.public_ip
+            ? `<b style="color:#34d399;">${_escHtml(t.public_ip)}</b>`
+            : (t.error ? `<span style="color:#f87171;">${_escHtml(t.error)}</span>` : `<span style="color:#94a3b8;">(bấm Kiểm tra IP)</span>`);
+          return `Tunnel ${i + 1}: <b>${_escHtml(t.code || t.profile)}</b> (<code>${_escHtml(t.proxy)}</code>, IP ảo ${_escHtml(t.local_ip || "?")}) → ${ipTag}`;
+        }).join("<br>");
+        const hostLine = d.host_ip ? `<br>IP gốc máy: <b>${_escHtml(d.host_ip)}</b> <span style="color:#34d399;">(✓ tách riêng hoàn toàn khỏi ${d.tunnels.length} tunnel VPN)</span>` : "";
+        infoEl.innerHTML = `<span style="color:#38bdf8;font-weight:700;">⚡ Đang chạy Multi-Tunnel OpenVPN (${d.tunnels.length} IP chia đều TK):</span><br>${rows}${hostLine}`;
         return d;
       }
       const ad = d.adapter || {};

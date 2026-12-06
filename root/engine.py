@@ -409,23 +409,35 @@ def _detect_total_ram_gb() -> float:
         return 16.0
 
 
-def _auto_chrome_instances(tabs_per_chrome: int = 40) -> int:
-    """Tính số tiến trình Chrome tối ưu theo cấu hình máy (mỗi Chrome gánh ~40 tab, lazy-start khi tải vượt ngưỡng)."""
+def _auto_chrome_instances(tabs_per_chrome: int = 25) -> int:
+    """Tính số tiến trình Chrome tối ưu theo cấu hình máy (mỗi Chrome ~25 tab cho mượt IPC, lazy-start khi tải vượt ngưỡng)."""
     total_gb = _detect_total_ram_gb()
     cpu = os.cpu_count() or 4
     reserve = max(6.0, total_gb * 0.1)
-    hw_max = max(1, min(int((total_gb - reserve) / 0.5), cpu * 2))
-    # Giới hạn cứng theo RAM vật lý để máy RAM nhỏ không bao giờ sinh thêm Chrome thừa
+    hw_max = max(1, min(int((total_gb - reserve) / 0.5), int(cpu * 2.25)))
+    # Giới hạn cứng theo RAM vật lý: 16GB->1, 32GB->2, 64GB->4, >=96GB (128GB)->8 Chrome (gánh 150-200 tab mượt)
     if total_gb < 24.0:
         ram_shard_cap = 1
     elif total_gb < 48.0:
         ram_shard_cap = 2
     elif total_gb < 96.0:
-        ram_shard_cap = 3
-    else:
         ram_shard_cap = 4
+    else:
+        ram_shard_cap = 8
     needed = max(1, (hw_max + max(12, tabs_per_chrome) - 1) // max(12, tabs_per_chrome))
-    return max(1, min(4, ram_shard_cap, needed))
+    return max(1, min(8, ram_shard_cap, needed))
+
+
+def _auto_max_idle_sessions() -> int:
+    """Tự co giãn số tab ấm giữ sẵn trong RAM theo tổng RAM máy (tránh 100-150 luồng phải mở tab lạnh liên tục)."""
+    total_gb = _detect_total_ram_gb()
+    if total_gb >= 96.0:
+        return 64
+    if total_gb >= 48.0:
+        return 36
+    if total_gb >= 24.0:
+        return 24
+    return 16
 
 
 def _find_free_cdp_port(preferred: int) -> int:
@@ -629,10 +641,10 @@ class _ChromeShard:
 class MuseEngine:
     def __init__(self, cfg):
         self.cfg = cfg
-        self.tabs_per_chrome = max(12, min(60, int(getattr(cfg, "tabs_per_chrome", 40) or 40)))
+        self.tabs_per_chrome = max(12, min(60, int(getattr(cfg, "tabs_per_chrome", 25) or 25)))
         cfg_shards = int(getattr(cfg, "chrome_instances", 0) or 0)
         self.max_chrome_instances = (
-            max(1, min(6, cfg_shards)) if cfg_shards > 0 else _auto_chrome_instances(self.tabs_per_chrome)
+            max(1, min(12, cfg_shards)) if cfg_shards > 0 else _auto_chrome_instances(self.tabs_per_chrome)
         )
         self._shards_lock = threading.Lock()
         primary = _ChromeShard(0, int(cfg.cdp_port), cfg.profile_dir)
@@ -652,7 +664,8 @@ class MuseEngine:
         self.proc_started_at = time.time()
         self.browser_ttl_seconds = int(getattr(cfg, "browser_ttl_seconds", 1800))
         self.browser_max_tasks = int(getattr(cfg, "browser_max_tasks", 5))
-        self.browser_max_idle_sessions = max(0, int(getattr(cfg, "browser_max_idle_sessions", 16)))
+        cfg_idle = int(getattr(cfg, "browser_max_idle_sessions", 0) or 0)
+        self.browser_max_idle_sessions = cfg_idle if cfg_idle > 0 else _auto_max_idle_sessions()
         self.browser_idle_timeout_seconds = max(30, int(getattr(cfg, "browser_idle_timeout_seconds", 300)))
         os.makedirs(cfg.profile_dir, exist_ok=True)
 
@@ -680,7 +693,7 @@ class MuseEngine:
         """Chọn tiến trình Chrome ít tải nhất; tự mở thêm Chrome Shard mới (lazy-start) khi các Chrome hiện tại
         đã đạt ~80% sức chứa (~32 tab/Chrome) để tránh nghẽn IPC/CPU trên 1 Chrome duy nhất."""
         self.start()
-        scale_at = max(10, int(self.tabs_per_chrome * 0.80))
+        scale_at = max(10, int(self.tabs_per_chrome * 0.75))
         shard_to_start: _ChromeShard | None = None
         with self._shards_lock:
             running = [s for s in self._shards if s.is_running()]

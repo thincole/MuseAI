@@ -136,12 +136,12 @@ class Config:
     # Trình duyệt Anti-Detect & TTL (Tránh phát hiện bot & rò rỉ IP)
     browser_ttl_seconds: int = field(default_factory=lambda: int(_env("MUSE2API_BROWSER_TTL", "1800")))
     browser_max_tasks: int = field(default_factory=lambda: int(_env("MUSE2API_BROWSER_MAX_TASKS", "6")))
-    browser_max_idle_sessions: int = field(default_factory=lambda: int(_env("MUSE2API_MAX_IDLE_SESSIONS", "16")))
+    browser_max_idle_sessions: int = field(default_factory=lambda: int(_env("MUSE2API_MAX_IDLE_SESSIONS", "0")))
     browser_idle_timeout_seconds: int = field(default_factory=lambda: int(_env("MUSE2API_IDLE_SESSION_TTL", "300")))
     browser_process_ttl_seconds: int = field(default_factory=lambda: int(_env("MUSE2API_PROCESS_TTL", "7200")))
-    # Multi-Chrome Pool: 0 = tự động chọn số tiến trình Chrome theo RAM/CPU (tối đa 4 Chrome, mỗi Chrome ~40 tab)
+    # Multi-Chrome Pool: 0 = tự động chọn số tiến trình Chrome theo RAM/CPU (tối đa 8 Chrome trên máy >=96GB, mỗi Chrome ~25 tab)
     chrome_instances: int = field(default_factory=lambda: int(_env("MUSE2API_CHROME_INSTANCES", "0")))
-    tabs_per_chrome: int = field(default_factory=lambda: int(_env("MUSE2API_TABS_PER_CHROME", "40")))
+    tabs_per_chrome: int = field(default_factory=lambda: int(_env("MUSE2API_TABS_PER_CHROME", "25")))
     anti_detect: bool = field(default_factory=lambda: _env("MUSE2API_ANTI_DETECT", "1").strip() != "0")
 
     @property
