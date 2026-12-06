@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import base64
+import io
 import ipaddress
 import mimetypes
 import socket
@@ -521,6 +522,10 @@ class _ChromeShard:
                 cfg.chromium,
                 "--headless=new", "--no-sandbox", "--disable-gpu",
                 "--disable-dev-shm-usage", "--disable-background-networking",
+                "--disable-background-timer-throttling",
+                "--disable-backgrounding-occluded-windows",
+                "--disable-renderer-backgrounding",
+                "--disable-ipc-flooding-protection",
                 "--no-first-run", "--no-default-browser-check",
                 "--disable-extensions",
                 "--disable-component-extensions-with-background-pages",
@@ -3337,12 +3342,110 @@ class MuseWorkerSession:
             err.kind = "wrong"
             raise err
 
+    @staticmethod
+    def _normalize_attach_bytes(b64: str, mime: str) -> tuple[bytes, str, str]:
+        """Giải mã ảnh tham chiếu và tự chuyển WebP/AVIF sang JPEG chuẩn để Muse.ai không âm thầm bỏ qua ảnh."""
+        raw = base64.b64decode(b64)
+        cur_mime = (mime or "image/jpeg").lower().strip()
+        is_webp = (len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP") or ("webp" in cur_mime)
+        is_avif = (len(raw) >= 12 and raw[4:8] == b"ftyp") or ("avif" in cur_mime) or ("heic" in cur_mime)
+        if is_webp or is_avif or cur_mime not in ("image/jpeg", "image/jpg", "image/png"):
+            try:
+                from PIL import Image
+                with Image.open(io.BytesIO(raw)) as im:
+                    if im.mode not in ("RGB",):
+                        im = im.convert("RGB")
+                    out_buf = io.BytesIO()
+                    im.save(out_buf, format="JPEG", quality=92)
+                    conv = out_buf.getvalue()
+                    if len(conv) > 100:
+                        raw = conv
+                        cur_mime = "image/jpeg"
+                        b64 = base64.b64encode(raw).decode("ascii")
+            except Exception:
+                pass
+        if cur_mime == "image/jpg":
+            cur_mime = "image/jpeg"
+        return raw, cur_mime, b64
+
+    def _cdp_set_file_input(self, file_path: str) -> tuple[bool, str]:
+        """Gắn tệp ảnh qua CDP DOM.setFileInputFiles (native Chromium, isTrusted=true, không qua JS DataTransfer)."""
+        _FIND_INPUT_JS = """(function(){
+            var inputs = Array.from(document.querySelectorAll('input[type="file"]'));
+            if (!inputs.length) return null;
+            var ov = document.querySelector('[data-testid="hatch-composer-placeholder-overlay"]');
+            var composer = (ov && ov.closest('form')) || document.querySelector('form:has(textarea)') || null;
+            var input = null;
+            if (composer) {
+                input = inputs.find(function(x){ return composer.contains(x); }) || null;
+            }
+            if (!input) {
+                input = inputs.find(function(x){
+                    return !x.closest('[class*=chat-user-bubble], [class*="group/msg"]');
+                }) || inputs[0];
+            }
+            if (input) {
+                if (!input.getAttribute('accept')) input.setAttribute('accept', 'image/*');
+                try { input.value = ''; } catch(_) {}
+            }
+            return input;
+        })()"""
+        try:
+            ev = self.page.send(
+                "Runtime.evaluate",
+                {"expression": _FIND_INPUT_JS, "returnByValue": False},
+                timeout=10,
+            )
+            res = ev.get("result", {}).get("result", {})
+            oid = res.get("objectId")
+            if not oid:
+                return False, "no-file-input"
+            try:
+                desc = self.page.send("DOM.describeNode", {"objectId": oid}, timeout=10)
+                bid = (desc.get("result", {}).get("node") or {}).get("backendNodeId")
+                if not bid:
+                    return False, "no-backend-node-id"
+                self.page.send(
+                    "DOM.setFileInputFiles",
+                    {"backendNodeId": int(bid), "files": [os.path.abspath(file_path)]},
+                    timeout=15,
+                )
+                return True, "cdp"
+            finally:
+                try:
+                    self.page.send("Runtime.releaseObject", {"objectId": oid}, timeout=5)
+                except Exception:
+                    pass
+        except Exception as exc:  # noqa: BLE001
+            return False, f"cdp-err:{type(exc).__name__}:{str(exc)[:80]}"
+
     def _attach_image(self, image_data: str):
         b64, mime = self.engine._normalize_image(image_data)
         if not b64:
             # Không có ảnh mà prompt lại ghi "dựa trên ảnh vừa tải lên" -> Muse trả lời "không nhận được ảnh",
             # phí 1-4 phút. Dừng ngay để đổi tài khoản / báo lỗi rõ ràng.
             raise MuseGenerationError("Không đọc được ảnh tham chiếu, đã dừng trước khi gửi prompt")
+        try:
+            raw_bytes, mime, b64 = self._normalize_attach_bytes(b64, mime)
+        except Exception as exc:  # noqa: BLE001
+            raise MuseGenerationError(f"Không giải mã được ảnh tham chiếu ({exc}), đã dừng trước khi gửi prompt") from exc
+        if len(raw_bytes) < 100:
+            raise MuseGenerationError("Ảnh tham chiếu rỗng/hỏng (<100B), đã dừng trước khi gửi prompt")
+
+        ext_clean = "png" if "png" in mime else "jpg"
+        tmp_attach_dir = os.path.join(self.cfg.data_dir, "tmp_attach")
+        tmp_attach_path = ""
+        try:
+            os.makedirs(tmp_attach_dir, exist_ok=True)
+            tmp_attach_path = os.path.join(
+                tmp_attach_dir,
+                f"ref_{os.getpid()}_{uuid.uuid4().hex[:12]}.{ext_clean}",
+            )
+            with open(tmp_attach_path, "wb") as tf:
+                tf.write(raw_bytes)
+        except OSError:
+            tmp_attach_path = ""
+
         _INJECT_JS = """
         (function(b64, mime) {
             try {
@@ -3360,7 +3463,7 @@ class MuseWorkerSession:
                 var inputs = Array.from(document.querySelectorAll('input[type="file"]'));
                 if (!inputs.length) return JSON.stringify({ok: false, err: 'no-file-input'});
                 var ov = document.querySelector('[data-testid="hatch-composer-placeholder-overlay"]');
-                var composer = ov ? ov.closest('form') : null;
+                var composer = (ov && ov.closest('form')) || document.querySelector('form:has(textarea)') || null;
                 var input = null;
                 if (composer) {
                     input = inputs.find(function(x){ return composer.contains(x); }) || null;
@@ -3413,7 +3516,11 @@ class MuseWorkerSession:
             });
             if (hasRemove) return 'remove';
             var ov = document.querySelector('[data-testid="hatch-composer-placeholder-overlay"]');
-            var composer = ov ? (ov.closest('form') || (ov.parentElement && ov.parentElement.parentElement && ov.parentElement.parentElement.parentElement)) : null;
+            var ta = document.querySelector('textarea');
+            var composer = (ov && ov.closest('form'))
+                || (ta && ta.closest('form'))
+                || (ov && ov.parentElement && ov.parentElement.parentElement && ov.parentElement.parentElement.parentElement)
+                || null;
             if (composer) {
                 var media = composer.querySelectorAll('img, video');
                 if (media.length > 0) return 'thumb';
@@ -3431,77 +3538,104 @@ class MuseWorkerSession:
                 time.sleep(0.3)
             return ""
 
-        # Phiên vừa mở: DOM ô soạn tin có rồi nhưng xử lý của trang có thể chưa gắn xong -> sự kiện 'change' bị bỏ qua,
-        # ảnh không bao giờ hiện. Trước đây app chậm nên vô tình chờ đủ lâu; sau khi app nhanh (09/10) lỗi lộ ra hàng
-        # loạt trên phiên mới. -> Chờ trang tải xong, rồi đưa ảnh tối đa 3 lần (chỉ đưa lại khi lần trước chưa hiện).
-        ready_deadline = time.time() + 18.0
-        while time.time() < ready_deadline:
-            self._raise_if_disconnected()
-            try:
-                if self.page.js("document.readyState === 'complete' && "
-                                "!!document.querySelector('[data-testid=\"hatch-composer-placeholder-overlay\"]') && "
-                                "!!document.querySelector('input[type=\"file\"]')"):
-                    break
-            except Exception:  # noqa: BLE001
-                pass
-            time.sleep(0.3)
-        attached = ""
-        for attempt, wait_s in enumerate((7.0, 9.0, 12.0), 1):
-            inject_err = ""
-            try:
-                raw_res = self.page.js(_INJECT_JS % (json.dumps(b64), json.dumps(mime)))
-                res_obj = json.loads(raw_res) if isinstance(raw_res, str) else raw_res
-                if not res_obj.get("ok"):
-                    inject_err = str(res_obj.get("err") or "unknown")
-            except Exception as e:  # noqa: BLE001
-                inject_err = f"{type(e).__name__}: {e}"[:120]
-            if inject_err:
-                # Ghi rõ lý do (trước đây nuốt mất: 'no-file-input' = trang chưa/không dựng ô soạn tin) và phân biệt
-                # trường hợp TK bị Muse ngắt kết nối. Qua proxy chậm, trang lỗi / chuyển sang Instagram có thể hiện CHẬM hơn
-                # 15 giây chờ ở trên -> với 'no-file-input' đợi thêm tối đa 12 giây xem trang có hiện màn hình lỗi không.
+        try:
+            # Phiên vừa mở: DOM ô soạn tin có rồi nhưng xử lý của trang có thể chưa gắn xong -> sự kiện 'change' bị bỏ qua,
+            # ảnh không bao giờ hiện. Chờ trang tải xong + input[type=file] sẵn sàng, ưu tiên CDP DOM.setFileInputFiles
+            # (trusted native event), dự phòng JS DataTransfer và ClipboardEvent('paste').
+            ready_deadline = time.time() + 18.0
+            while time.time() < ready_deadline:
                 self._raise_if_disconnected()
-                if "no-file-input" in inject_err:
-                    for _ in range(12):
-                        time.sleep(1.0)
-                        self._raise_if_disconnected()
-                raise MuseGenerationError(f"Đính kèm ảnh tham chiếu thất bại, đã dừng tạo ({inject_err})")
-            attached = _wait_attached(wait_s)
-            if attached:
-                if attempt > 1:
-                    log.info("📎 TK %s: ảnh tham chiếu hiện ra ở lần đưa thứ %d (%s)", self.account_id, attempt, attached)
-                break
-            if attempt == 2:
-                # Dự phòng ClipboardEvent('paste') nếu React bỏ qua sự kiện change của input[type=file] trên phiên mới
                 try:
-                    self.page.js(_PASTE_INJECT_JS % (json.dumps(b64), json.dumps(mime)))
-                    attached = _wait_attached(5.0)
-                    if attached:
-                        log.info("📎 TK %s: ảnh tham chiếu hiện ra qua dự phòng paste (%s)", self.account_id, attached)
+                    if self.page.js("document.readyState === 'complete' && "
+                                    "!!document.querySelector('textarea') && "
+                                    "!!document.querySelector('input[type=\"file\"]')"):
                         break
-                except Exception:
+                except Exception:  # noqa: BLE001
                     pass
-        if not attached:
-            self._raise_if_disconnected()
-            raise MuseGenerationError("Ảnh tham chiếu chưa đính kèm được vào ô soạn tin sau 3 lần thử, đã dừng trước khi gửi prompt")
+                time.sleep(0.3)
+            attached = ""
+            last_method = ""
+            for attempt, wait_s in enumerate((7.0, 9.0, 12.0), 1):
+                inject_err = ""
+                cdp_ok = False
+                if tmp_attach_path and attempt in (1, 2):
+                    cdp_ok, cdp_msg = self._cdp_set_file_input(tmp_attach_path)
+                    last_method = cdp_msg
+                    if not cdp_ok and cdp_msg == "no-file-input":
+                        inject_err = "no-file-input"
+                if not cdp_ok and not inject_err:
+                    last_method = "js-dt"
+                    try:
+                        raw_res = self.page.js(_INJECT_JS % (json.dumps(b64), json.dumps(mime)))
+                        res_obj = json.loads(raw_res) if isinstance(raw_res, str) else raw_res
+                        if not res_obj.get("ok"):
+                            inject_err = str(res_obj.get("err") or "unknown")
+                    except Exception as e:  # noqa: BLE001
+                        inject_err = f"{type(e).__name__}: {e}"[:120]
+                if inject_err:
+                    self._raise_if_disconnected()
+                    if "no-file-input" in inject_err:
+                        for _ in range(12):
+                            time.sleep(1.0)
+                            self._raise_if_disconnected()
+                    raise MuseGenerationError(f"Đính kèm ảnh tham chiếu thất bại, đã dừng tạo ({inject_err})")
+                attached = _wait_attached(wait_s)
+                if attached:
+                    if attempt > 1:
+                        log.info("📎 TK %s: ảnh tham chiếu hiện ra ở lần đưa thứ %d (%s/%s)",
+                                 self.account_id, attempt, last_method, attached)
+                    break
+                if attempt == 2:
+                    # Dự phòng ClipboardEvent('paste') nếu cả CDP lẫn change event chưa kịp kích hoạt React
+                    try:
+                        self.page.js(_PASTE_INJECT_JS % (json.dumps(b64), json.dumps(mime)))
+                        attached = _wait_attached(5.0)
+                        if attached:
+                            log.info("📎 TK %s: ảnh tham chiếu hiện ra qua dự phòng paste (%s)", self.account_id, attached)
+                            break
+                    except Exception:
+                        pass
+            if not attached:
+                self._raise_if_disconnected()
+                try:
+                    diag = self.page.js(
+                        "JSON.stringify({url:location.href,rs:document.readyState,"
+                        "inps:document.querySelectorAll('input[type=\"file\"]').length,"
+                        "ta:!!document.querySelector('textarea')})"
+                    )
+                except Exception:
+                    diag = "?"
+                log.warning("📎 [Attach Fail] TK %s (%s, %dB, %s): diag=%s",
+                            self.account_id, mime, len(raw_bytes), last_method, diag)
+                raise MuseGenerationError("Ảnh tham chiếu chưa đính kèm được vào ô soạn tin sau 3 lần thử, đã dừng trước khi gửi prompt")
 
-        # Ảnh xem trước hiện ra ngay khi chọn file, nhưng upload lên Muse có thể chưa xong (nhất là qua proxy).
-        # Chờ (tối đa 45s) cho các dấu hiệu "đang tải" trong ô soạn tin biến mất rồi mới gửi.
-        busy_deadline = time.time() + 45.0
-        while time.time() < busy_deadline:
-            try:
-                busy = self.page.js(
-                    """(function(){
-                    var ov = document.querySelector('[data-testid="hatch-composer-placeholder-overlay"]');
-                    var c = ov ? (ov.closest('form') || ov.parentElement.parentElement.parentElement) : null;
-                    if (!c) return false;
-                    return !!c.querySelector('[role="progressbar"],[aria-busy="true"],[class*="animate-spin"],[class*="uploading" i]');
-                    })()""")
-            except Exception:
-                busy = False
-            if not busy:
-                break
+            # Ảnh xem trước hiện ra ngay khi chọn file, nhưng upload lên Muse có thể chưa xong (nhất là qua proxy).
+            # Chờ (tối đa 45s) cho các dấu hiệu "đang tải" trong ô soạn tin biến mất rồi mới gửi.
+            busy_deadline = time.time() + 45.0
+            while time.time() < busy_deadline:
+                try:
+                    busy = self.page.js(
+                        """(function(){
+                        var ov = document.querySelector('[data-testid="hatch-composer-placeholder-overlay"]');
+                        var ta = document.querySelector('textarea');
+                        var c = (ov && ov.closest('form')) || (ta && ta.closest('form'))
+                            || (ov && ov.parentElement && ov.parentElement.parentElement && ov.parentElement.parentElement.parentElement) || null;
+                        if (!c) return false;
+                        return !!c.querySelector('[role="progressbar"],[aria-busy="true"],[class*="animate-spin"],[class*="uploading" i]');
+                        })()""")
+                except Exception:
+                    busy = False
+                if not busy:
+                    break
+                time.sleep(0.5)
             time.sleep(0.5)
-        time.sleep(0.5)
+        finally:
+            if tmp_attach_path:
+                try:
+                    if os.path.isfile(tmp_attach_path):
+                        os.remove(tmp_attach_path)
+                except OSError:
+                    pass
 
     def _send(self, prompt: str):
         try:
