@@ -5212,6 +5212,7 @@
   async function shopeeFetch(path, init = {}, opts = {}) {
     const preferSameOrigin = !!opts.preferSameOrigin;
     const maxRetries = Math.max(0, Number.isFinite(opts.retries) ? opts.retries : 2);
+    const timeoutMs = Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0 ? opts.timeoutMs : 0;
     let lastErr = null;
     let lastUrl = path;
 
@@ -5219,12 +5220,16 @@
       const useSameOrigin = preferSameOrigin || attempt > 0 || !_loopbackShardReady;
       const url = useSameOrigin ? path : shopeeBgUrl(path);
       lastUrl = url;
+      const hasOuterSignal = !!(init && init.signal);
+      const ctrl = (!hasOuterSignal && timeoutMs > 0 && typeof AbortController !== "undefined") ? new AbortController() : null;
+      const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
       try {
-        return await fetch(url, init);
+        const reqInit = ctrl ? { ...init, signal: ctrl.signal } : init;
+        return await fetch(url, reqInit);
       } catch (err) {
         lastErr = err;
-        // Nếu người dùng/timeout chủ động abort -> không retry
-        if (init && init.signal && init.signal.aborted) throw err;
+        // Nếu người dùng/timeout bên ngoài chủ động abort -> không retry
+        if (hasOuterSignal && init.signal.aborted) throw err;
         // Cross-origin 127.0.0.2..17 gặp Failed to fetch (CORS/PNA/loopback) -> tắt shard & chuyển thẳng về same-origin ngay
         if (!useSameOrigin && url !== path) {
           _loopbackShardReady = false;
@@ -5233,6 +5238,8 @@
         if (attempt < maxRetries) {
           await bgSleep(350 * (attempt + 1));
         }
+      } finally {
+        if (timer) clearTimeout(timer);
       }
     }
     const baseMsg = (lastErr && lastErr.message) ? lastErr.message : String(lastErr || "Failed to fetch");
@@ -5243,6 +5250,7 @@
 
   const _pendingSaveVideoJobs = new Map();
   let _saveJobsPollRunning = false;
+  const SAVE_JOB_MAX_WAIT_MS = 300000; // 5 phút tối đa cho 1 job lưu/ghép (tránh treo vĩnh viễn 'đang lưu/ghép')
 
   async function _ensureSaveJobsPoller() {
     if (_saveJobsPollRunning) return;
@@ -5251,6 +5259,18 @@
       while (_pendingSaveVideoJobs.size > 0) {
         await bgSleep(450);
         if (_pendingSaveVideoJobs.size === 0) break;
+        const nowMs = Date.now();
+        for (const [jid, entry] of Array.from(_pendingSaveVideoJobs.entries())) {
+          if (entry && entry.createdAt && (nowMs - entry.createdAt) > SAVE_JOB_MAX_WAIT_MS) {
+            _pendingSaveVideoJobs.delete(jid);
+            entry.resolve({
+              ok: false,
+              status: 504,
+              errorText: "Hết thời gian chờ lưu/ghép video (300s)"
+            });
+          }
+        }
+        if (_pendingSaveVideoJobs.size === 0) break;
         try {
           const allIds = Array.from(_pendingSaveVideoJobs.keys());
           for (let i = 0; i < allIds.length; i += 40) {
@@ -5258,7 +5278,7 @@
             const res = await shopeeFetch(
               `/api/shopee/save-jobs-status?ids=${encodeURIComponent(chunk.join(","))}`,
               { headers: getHeaders() },
-              { preferSameOrigin: true, retries: 1 }
+              { preferSameOrigin: true, retries: 1, timeoutMs: 10000 }
             );
             if (!res.ok) continue;
             const data = await res.json();
@@ -5297,7 +5317,7 @@
         headers: getHeaders(),
         body: JSON.stringify({ ...payload, async_mode: true })
       },
-      { preferSameOrigin: true, retries: 3 }
+      { preferSameOrigin: true, retries: 3, timeoutMs: 15000 }
     );
     if (!res.ok) {
       const errText = await res.text();
@@ -5306,7 +5326,7 @@
     const data = await res.json();
     if (data && data.async_job_id) {
       return await new Promise((resolve) => {
-        _pendingSaveVideoJobs.set(data.async_job_id, { resolve });
+        _pendingSaveVideoJobs.set(data.async_job_id, { resolve, createdAt: Date.now() });
         _ensureSaveJobsPoller();
       });
     }
@@ -5742,12 +5762,16 @@
         appendShopeeLog(`⚠️ [Luồng ${workerId}] SP ${prod.item_id}: chưa ghép được Outro 12s (${saveOut.status}) -> giữ video AI trong temp/${prod.item_id}-raw.mp4, bấm "Ghép Clip Temp" để ghép sau.`);
         const pendingPath = outDir ? `${outDir}/${targetFileName}` : targetFileName;
         if (!prod._is_imported) {
-          await shopeeFetch("/api/shopee/complete", {
-            method: "POST",
-            headers: getHeaders(),
-            body: JSON.stringify({ item_id: prod.item_id, status: "completed", video_path: pendingPath })
-          }, { preferSameOrigin: true, retries: 2 });
-          appendShopeeLog(`✓ [Luồng ${workerId}] Đã báo hoàn tất Job ID: ${prod.item_id} về Database (video AI chờ ghép 12s trong temp).`);
+          try {
+            await shopeeFetch("/api/shopee/complete", {
+              method: "POST",
+              headers: getHeaders(),
+              body: JSON.stringify({ item_id: prod.item_id, status: "completed", video_path: pendingPath })
+            }, { preferSameOrigin: true, retries: 2, timeoutMs: 15000 });
+            appendShopeeLog(`✓ [Luồng ${workerId}] Đã báo hoàn tất Job ID: ${prod.item_id} về Database (video AI chờ ghép 12s trong temp).`);
+          } catch (ce) {
+            appendShopeeLog(`⚠️ [Luồng ${workerId}] SP ${prod.item_id} đã lưu vào temp nhưng báo DB lỗi (${ce.message || ce}).`);
+          }
         }
         updateTempStitchButtonStatus();
         return;
@@ -5765,16 +5789,20 @@
     }
 
     if (!prod._is_imported) {
-      await shopeeFetch("/api/shopee/complete", {
-        method: "POST",
-        headers: getHeaders(),
-        body: JSON.stringify({
-          item_id: prod.item_id,
-          status: "completed",
-          video_path: finalSavedPath
-        })
-      }, { preferSameOrigin: true, retries: 2 });
-      appendShopeeLog(`✓ [Luồng ${workerId}] Đã báo cáo hoàn tất Job ID: ${prod.item_id} về Database Shopee.`);
+      try {
+        await shopeeFetch("/api/shopee/complete", {
+          method: "POST",
+          headers: getHeaders(),
+          body: JSON.stringify({
+            item_id: prod.item_id,
+            status: "completed",
+            video_path: finalSavedPath
+          })
+        }, { preferSameOrigin: true, retries: 2, timeoutMs: 15000 });
+        appendShopeeLog(`✓ [Luồng ${workerId}] Đã báo cáo hoàn tất Job ID: ${prod.item_id} về Database Shopee.`);
+      } catch (ce) {
+        appendShopeeLog(`⚠️ [Luồng ${workerId}] Video SP ${prod.item_id} đã lưu xong tại ${finalSavedPath} nhưng báo DB chậm/lỗi (${ce.message || ce}).`);
+      }
     } else {
       appendShopeeLog(`✓ [Luồng ${workerId}] Hoàn tất xuất video cho Link Shopee: ${prod.item_id} (Lưu tại: ${finalSavedPath})`);
     }

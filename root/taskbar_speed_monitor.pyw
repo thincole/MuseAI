@@ -41,8 +41,8 @@ SHOPEE_SETTINGS_PATH = os.path.join(DATA_DIR, "shopee_settings.json")
 
 DEFAULT_MACHINES = ["XEON-CT2A", "XEON-may2"]
 DEFAULT_WINDOW_MIN = 3
-DEFAULT_POLL_MIN = 5
-VALID_POLL_MINS = (5, 10, 30, 60)
+DEFAULT_POLL_MIN = 1
+VALID_POLL_MINS = (1, 5, 10, 30, 60)
 AUTORUN_REG_NAME = "MuseAITaskbarSpeedMonitor"
 
 
@@ -854,7 +854,7 @@ class TaskbarSpeedWidget(QWidget):
         poll_menu = menu.addMenu("🔁 Chu kỳ cập nhật")
         pgrp = QActionGroup(poll_menu)
         pgrp.setExclusive(True)
-        for mval, label in ((5, "Mỗi 5 phút (mặc định)"), (10, "Mỗi 10 phút"), (30, "Mỗi 30 phút"), (60, "Mỗi 60 phút")):
+        for mval, label in ((1, "Mỗi 1 phút (mặc định)"), (5, "Mỗi 5 phút"), (10, "Mỗi 10 phút"), (30, "Mỗi 30 phút")):
             pa = QAction(label, poll_menu, checkable=True)
             pa.setChecked(int(self.cfg.get("poll_minutes", DEFAULT_POLL_MIN)) == mval)
             pa.triggered.connect(lambda checked, v=mval: self._set_poll_minutes(v))

@@ -49,6 +49,33 @@ $user   = $env:SHARE_USER
 $pass   = $env:SHARE_PASS
 $shares = @($env:SHARE_1, $env:SHARE_2)
 
+function Invoke-ExeTimeout {
+    param(
+        [string]$FileName,
+        [string]$Arguments,
+        [int]$TimeoutMs = 10000
+    )
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $FileName
+    $psi.Arguments = $Arguments
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $p = New-Object System.Diagnostics.Process
+    $p.StartInfo = $psi
+    [void]$p.Start()
+    $p.StandardInput.Close()
+    $outTask = $p.StandardOutput.ReadToEndAsync()
+    $errTask = $p.StandardError.ReadToEndAsync()
+    if (-not $p.WaitForExit($TimeoutMs)) {
+        try { $p.Kill() } catch {}
+        return @{ Code = -1; TimedOut = $true; Out = ''; Err = 'TIMEOUT' }
+    }
+    return @{ Code = $p.ExitCode; TimedOut = $false; Out = $outTask.Result.Trim(); Err = $errTask.Result.Trim() }
+}
+
 Write-Host "[1/5] Kiem tra cong SMB 445 toi $ip..." -ForegroundColor Cyan
 $tcpOk = $false
 try {
@@ -70,14 +97,14 @@ if (-not $tcpOk) {
 Write-Host "  -> TCP 445 OK." -ForegroundColor Green
 
 Write-Host "[2/5] Xoa phien SMB cu va luu credential co dinh (cmdkey)..." -ForegroundColor Cyan
-& net use "\\$ip\IPC$" /delete /y 2>$null | Out-Null
+[void](Invoke-ExeTimeout 'net.exe' "use `"\\$ip\IPC$`" /delete /y" 5000)
 foreach ($sh in $shares) {
-    & net use "\\$ip\$sh" /delete /y 2>$null | Out-Null
+    [void](Invoke-ExeTimeout 'net.exe' "use `"\\$ip\$sh`" /delete /y" 5000)
 }
-& cmdkey "/delete:$ip" 2>$null | Out-Null
-& cmdkey "/add:$ip" "/user:$user" "/pass:$pass" | Out-Null
-if ($LASTEXITCODE -ne 0) {
-    Write-Host "  [LOI] Khong luu duoc thong tin dang nhap vao Credential Manager." -ForegroundColor Red
+[void](Invoke-ExeTimeout 'cmdkey.exe' "/delete:$ip" 5000)
+$ck = Invoke-ExeTimeout 'cmdkey.exe' "/add:$ip /user:$user /pass:$pass" 5000
+if ($ck.Code -ne 0) {
+    Write-Host "  [LOI] Khong luu duoc credential: $($ck.Err) $($ck.Out)" -ForegroundColor Red
     exit 2
 }
 Write-Host "  -> Da luu credential cho $ip." -ForegroundColor Green
@@ -88,26 +115,54 @@ try {
     Set-SmbClientConfiguration -RequireSecuritySignature $false -Confirm:$false -ErrorAction Stop
 } catch {}
 
-Write-Host "[4/5] Mo ket noi toi 2 share HDD..." -ForegroundColor Cyan
+Write-Host "[4/5] Mo ket noi toi 2 share HDD (timeout 10s, tu reset SMB client neu treo)..." -ForegroundColor Cyan
+$needReset = $false
 foreach ($sh in $shares) {
     $unc = "\\$ip\$sh"
-    & net use $unc "/user:$user" $pass /persistent:yes | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host "  [CANH BAO] net use $unc tra ve ma $LASTEXITCODE" -ForegroundColor Yellow
+    $r = Invoke-ExeTimeout 'net.exe' "use `"$unc`" `"$pass`" /user:`"$user`" /persistent:yes" 10000
+    if ($r.TimedOut -or $r.Err -match '1219') {
+        $needReset = $true
+        Write-Host "  [TREO/1219] Phien SMB cu dang ket tren Windows ($($r.Err)) -> dang reset LanmanWorkstation..." -ForegroundColor Yellow
+        break
+    } elseif ($r.Code -ne 0) {
+        Write-Host "  [CANH BAO] $unc -> ma $($r.Code): $($r.Err) $($r.Out)" -ForegroundColor Yellow
     } else {
         Write-Host "  -> Da ket noi: $unc" -ForegroundColor Green
     }
 }
 
-Write-Host "[5/5] Test ghi/xoa file that qua UNC va liet ke thu muc thi truong..." -ForegroundColor Cyan
+if ($needReset) {
+    try {
+        Restart-Service -Name LanmanWorkstation -Force -ErrorAction Stop
+        Start-Sleep -Seconds 2
+        Write-Host "  -> Da reset dich vu SMB client (LanmanWorkstation)." -ForegroundColor Cyan
+    } catch {
+        Write-Host "  [CANH BAO] Khong reset duoc LanmanWorkstation: $($_.Exception.Message)" -ForegroundColor Yellow
+    }
+    foreach ($sh in $shares) {
+        $unc = "\\$ip\$sh"
+        $r2 = Invoke-ExeTimeout 'net.exe' "use `"$unc`" `"$pass`" /user:`"$user`" /persistent:yes" 10000
+        if ($r2.Code -ne 0) {
+            Write-Host "  [LOI] $unc -> ma $($r2.Code): $($r2.Err) $($r2.Out)" -ForegroundColor Red
+        } else {
+            Write-Host "  -> Da ket noi sau reset: $unc" -ForegroundColor Green
+        }
+    }
+}
+
+Write-Host "[5/5] Test ghi/xoa file 4MB qua LAN va liet ke thu muc thi truong..." -ForegroundColor Cyan
 $allOk = $true
+$buf = New-Object byte[] (4 * 1024 * 1024)
 foreach ($sh in $shares) {
     $unc = "\\$ip\$sh"
     $tmp = Join-Path $unc "_muse_lan_test_$PID.tmp"
     try {
-        [System.IO.File]::WriteAllText($tmp, 'ok')
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        [System.IO.File]::WriteAllBytes($tmp, $buf)
+        $sw.Stop()
         Remove-Item -LiteralPath $tmp -Force
-        Write-Host "  [OK] Doc/Ghi/Xoa thanh cong: $unc" -ForegroundColor Green
+        $mbs = [math]::Round(4.0 / [math]::Max(0.001, $sw.Elapsed.TotalSeconds), 1)
+        Write-Host "  [OK] Ghi 4MB thanh cong: $unc (~$mbs MB/s)" -ForegroundColor Green
         $dirs = Get-ChildItem -LiteralPath $unc -Directory -ErrorAction SilentlyContinue |
             Where-Object { $_.Name -notmatch '^\$|System Volume Information|RECYCLE' } |
             Select-Object -ExpandProperty Name
