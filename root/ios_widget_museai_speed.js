@@ -3,26 +3,28 @@
 // icon-color: orange; icon-glyph: bolt;
 
 /**
- * MuseAI Speed Monitor — iOS Widget (Scriptable)
+ * MuseAI Speed & Today Monitor — iOS Widget (Scriptable)
  * Phiên bản iPhone của taskbar_speed_monitor.pyw / Mo_Thanh_Toc_Do.bat
+ * Hiển thị tốc độ (vid/phút) + tổng số video đã tạo trong ngày hôm nay (giờ VN).
  *
- * Cách dùng nhanh trên iPhone:
- * 1. Tải app "Scriptable" miễn phí trên App Store.
- * 2. Tạo script mới -> dán toàn bộ file này -> đặt tên "MuseAI Speed".
- * 3. Ra Màn hình chính -> giữ trống -> bấm "+" -> chọn "Scriptable" (Small / Medium / Large).
- * 4. Nhấn giữ widget -> "Edit Widget" -> chọn Script: "MuseAI Speed".
- *    (Tuỳ chọn) Ô "Parameter" có thể nhập:
- *      - Để trống: dùng danh sách mặc định (XEON-VOTINH, XEON-may2, XEON-CT2A · cửa sổ 3p)
- *      - "all": hiện toàn bộ máy đang chạy
- *      - "XEON-VOTINH,XEON-may2": chỉ định máy riêng
- *      - "window=5;all" hoặc "window=10;XEON-VOTINH": đổi cửa sổ 3p/5p/10p
+ * Nguồn dữ liệu:
+ * 1) Ưu tiên Hub Server (https://hub.aptm.io.vn/api/hub/machine-speeds) -> có c_today + total_today (cache 20s)
+ * 2) Tự fallback sang https://db.aptm.io.vn/api/machine-speeds nếu Hub chưa khởi động lại / ngoại tuyến
+ *
+ * Parameter tuỳ chọn khi Edit Widget trên iPhone:
+ * - Để trống: hiện đúng 3 máy XEON-CT2A, XEON-APTM, XEON-VOTINH + tổng hôm nay (cửa sổ 3p)
+ * - "all": hiện toàn bộ máy đang chạy
+ * - "XEON-CT2A,XEON-APTM": chỉ định máy riêng
+ * - "window=5" hoặc "window=10;all": đổi cửa sổ 3p/5p/10p
  */
 
 const DEFAULT_CONFIG = {
+  hubBase: "https://hub.aptm.io.vn",
   apiBase: "https://db.aptm.io.vn",
   apiKey: "shopee_secret_2026",
-  machines: ["XEON-VOTINH", "XEON-may2", "XEON-CT2A"],
+  machines: ["XEON-CT2A", "XEON-APTM", "XEON-VOTINH"],
   autoAllMachines: false,
+  showOthers: false,
   windowMinutes: 3, // 3 | 5 | 10
   refreshMinutes: 5,
   cacheFileName: "museai_speed_widget_cache.json",
@@ -39,6 +41,7 @@ const PALETTE = {
   machineText: "#d1d5db",
   goldText: "#fbbf24",
   alertText: "#f87171",
+  todayText: "#34d399",
   mutedText: "#9ca3af",
 };
 
@@ -83,10 +86,14 @@ function parseWidgetConfig(paramText) {
     const low = part.toLowerCase();
     if (low === "all" || low === "*") {
       cfg.autoAllMachines = true;
+      cfg.showOthers = true;
     } else if (/^(window|w)\s*=\s*(3|5|10)$/i.test(part)) {
       cfg.windowMinutes = Number(part.split("=")[1]);
     } else if (/^(3|5|10)p?$/i.test(low)) {
       cfg.windowMinutes = Number(low.replace("p", ""));
+    } else if (low.startsWith("hub=")) {
+      const h = part.slice(4).trim();
+      if (h) cfg.hubBase = h;
     } else if (low.startsWith("machines=")) {
       const list = normalizeMachines(part.slice(9));
       if (list.length) {
@@ -120,12 +127,34 @@ function fmtTime(tsMs) {
   return `${hh}:${mm}`;
 }
 
+function fmtNum(val) {
+  if (val === null || val === undefined || Number.isNaN(Number(val))) return "--";
+  return String(Math.round(Number(val))).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+}
+
+function fmtK(val) {
+  if (val === null || val === undefined || Number.isNaN(Number(val))) return "--";
+  const n = Number(val);
+  if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
+  return String(Math.round(n));
+}
+
 function round1(val) {
   return Math.round(val * 10) / 10;
 }
 
-function transformApiRows(rows, cfg) {
+function parseTodayField(r) {
+  const raw = r ? (r.c_today !== undefined ? r.c_today : r.today) : null;
+  if (raw === null || raw === undefined || raw === "") return null;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : null;
+}
+
+function transformApiRows(rows, cfg, meta = {}) {
   const byName = new Map();
+  let anyRowHasToday = Boolean(meta.has_today);
+  let allRowsTodaySum = 0;
+
   for (const r of rows || []) {
     const key = String(r.claimed_by || "").trim();
     if (!key) continue;
@@ -133,6 +162,11 @@ function transformApiRows(rows, cfg) {
     const c5 = Number(r.c5 || 0);
     const c10 = Number(r.c10 || 0);
     const c60 = Number(r.c60 || 0);
+    const cToday = parseTodayField(r);
+    if (cToday !== null) {
+      anyRowHasToday = true;
+      allRowsTodaySum += cToday;
+    }
     const secAgo = r.sec_ago !== null && r.sec_ago !== undefined ? Number(r.sec_ago) : null;
     byName.set(key, {
       name: key,
@@ -140,6 +174,7 @@ function transformApiRows(rows, cfg) {
       c5,
       c10,
       c60,
+      c_today: cToday,
       r3: round1(c3 / 3.0),
       r5: round1(c5 / 5.0),
       r10: round1(c10 / 10.0),
@@ -163,18 +198,29 @@ function transformApiRows(rows, cfg) {
       }
     }
     if (!info) {
-      info = { name: m, c3: 0, c5: 0, c10: 0, c60: 0, r3: 0.0, r5: 0.0, r10: 0.0, sec_ago: null };
+      info = {
+        name: m,
+        c3: 0,
+        c5: 0,
+        c10: 0,
+        c60: 0,
+        c_today: anyRowHasToday ? 0 : null,
+        r3: 0.0,
+        r5: 0.0,
+        r10: 0.0,
+        sec_ago: null,
+      };
     }
     primary.push(info);
   }
 
   let others = [];
   for (const [k, v] of byName.entries()) {
-    if (!seenLow.has(k.toLowerCase()) && v.c10 > 0) {
+    if (!seenLow.has(k.toLowerCase()) && (v.c10 > 0 || (cfg.autoAllMachines && (v.c_today || 0) > 0))) {
       others.push(v);
     }
   }
-  others.sort((a, b) => b.c10 - a.c10);
+  others.sort((a, b) => (b.c10 - a.c10) || ((b.c_today || 0) - (a.c_today || 0)));
 
   if (cfg.autoAllMachines && others.length > 0) {
     primary.push(...others);
@@ -191,7 +237,25 @@ function transformApiRows(rows, cfg) {
 
   const totalRate = round1(primary.reduce((acc, it) => acc + Number(it[rateKey] || 0), 0));
   const totalAllRate = round1(allActive.reduce((acc, it) => acc + Number(it[rateKey] || 0), 0));
-  return { primary, others, rateKey, totalRate, totalAllRate };
+
+  let totalToday = null;
+  let totalAllToday = null;
+  if (anyRowHasToday) {
+    totalToday = primary.reduce((acc, it) => acc + Number(it.c_today || 0), 0);
+    const metaTotal = meta.total_today !== null && meta.total_today !== undefined ? Number(meta.total_today) : NaN;
+    totalAllToday = Number.isFinite(metaTotal) ? metaTotal : allRowsTodaySum;
+  }
+
+  return {
+    primary,
+    others,
+    rateKey,
+    totalRate,
+    totalAllRate,
+    hasToday: anyRowHasToday,
+    totalToday,
+    totalAllToday,
+  };
 }
 
 function readLocalCache(fileName) {
@@ -213,48 +277,83 @@ function writeLocalCache(fileName, payload) {
   } catch (_) {}
 }
 
+async function requestJson(url, apiKey, timeoutSec = 8) {
+  const req = new Request(url);
+  req.method = "GET";
+  req.timeoutInterval = timeoutSec;
+  req.headers = {
+    "X-API-Key": apiKey,
+    "User-Agent": "MuseAI-iOS-Widget/1.1",
+  };
+  const data = await req.loadJSON();
+  const code = req.response && req.response.statusCode ? Number(req.response.statusCode) : 200;
+  if (code >= 400) {
+    throw new Error(`HTTP ${code}`);
+  }
+  if (!data || !data.success || !Array.isArray(data.rows)) {
+    throw new Error((data && (data.error || data.detail)) || "API không trả rows hợp lệ");
+  }
+  return data;
+}
+
 async function fetchSpeedSnapshot(cfg) {
-  const url = `${cfg.apiBase.replace(/\/+$/, "")}/api/machine-speeds`;
-  try {
-    const req = new Request(url);
-    req.method = "GET";
-    req.timeoutInterval = 8;
-    req.headers = {
-      "X-API-Key": cfg.apiKey,
-      "User-Agent": "MuseAI-iOS-Widget/1.0",
-    };
-    const data = await req.loadJSON();
-    if (!data || !data.success) {
-      throw new Error((data && data.error) || "API không trả success=true");
+  const endpoints = [];
+  if (cfg.hubBase) {
+    endpoints.push({ url: `${cfg.hubBase.replace(/\/+$/, "")}/api/hub/machine-speeds`, timeout: 9 });
+  }
+  if (cfg.apiBase) {
+    endpoints.push({ url: `${cfg.apiBase.replace(/\/+$/, "")}/api/machine-speeds`, timeout: 7 });
+  }
+
+  let chosen = null;
+  let lastErr = null;
+  for (const ep of endpoints) {
+    try {
+      const d = await requestJson(ep.url, cfg.apiKey, ep.timeout);
+      if (!chosen) chosen = d;
+      const hasToday = Boolean(d.has_today) || d.rows.some((r) => parseTodayField(r) !== null);
+      if (hasToday) {
+        chosen = d;
+        break;
+      }
+    } catch (err) {
+      lastErr = err;
     }
+  }
+
+  if (chosen) {
     const ts = Date.now();
-    const parsed = transformApiRows(data.rows || [], cfg);
-    writeLocalCache(cfg.cacheFileName, { ts, rows: data.rows || [] });
+    const meta = { has_today: chosen.has_today, total_today: chosen.total_today };
+    const parsed = transformApiRows(chosen.rows || [], cfg, meta);
+    writeLocalCache(cfg.cacheFileName, { ts, rows: chosen.rows || [], meta });
     return { ok: true, stale: false, error: "", ts, ...parsed };
-  } catch (err) {
-    const cached = readLocalCache(cfg.cacheFileName);
-    if (cached && Array.isArray(cached.rows)) {
-      const parsed = transformApiRows(cached.rows, cfg);
-      return {
-        ok: true,
-        stale: true,
-        error: String(err && err.message ? err.message : err),
-        ts: cached.ts || Date.now(),
-        ...parsed,
-      };
-    }
+  }
+
+  const cached = readLocalCache(cfg.cacheFileName);
+  if (cached && Array.isArray(cached.rows)) {
+    const parsed = transformApiRows(cached.rows, cfg, cached.meta || {});
     return {
-      ok: false,
-      stale: false,
-      error: String(err && err.message ? err.message : err),
-      ts: Date.now(),
-      primary: [],
-      others: [],
-      rateKey: "r3",
-      totalRate: 0.0,
-      totalAllRate: 0.0,
+      ok: true,
+      stale: true,
+      error: String(lastErr && lastErr.message ? lastErr.message : lastErr),
+      ts: cached.ts || Date.now(),
+      ...parsed,
     };
   }
+  return {
+    ok: false,
+    stale: false,
+    error: String(lastErr && lastErr.message ? lastErr.message : lastErr),
+    ts: Date.now(),
+    primary: [],
+    others: [],
+    rateKey: "r3",
+    totalRate: 0.0,
+    totalAllRate: 0.0,
+    hasToday: false,
+    totalToday: null,
+    totalAllToday: null,
+  };
 }
 
 function applyWidgetBackground(w) {
@@ -267,46 +366,97 @@ function applyWidgetBackground(w) {
 function addInlinePill(container, item, rateKey, options = {}) {
   const compact = Boolean(options.compact);
   const twoLine = Boolean(options.twoLine);
+  const compactTwoLine = Boolean(options.compactTwoLine);
+  const dense = Boolean(options.dense);
   const rate = Number(item[rateKey] || 0);
   const isDead = rate <= 0.0;
   const short = shortMachineName(item.name);
+  const hasTodayVal = item.c_today !== null && item.c_today !== undefined;
+  const todayStr = hasTodayVal ? fmtNum(item.c_today) : "--";
 
   const pill = container.addStack();
   pill.backgroundColor = new Color(isDead ? PALETTE.pillAlertBg : PALETTE.pillGoldBg, 0.96);
   pill.borderColor = new Color(isDead ? PALETTE.pillAlertBorder : PALETTE.pillGoldBorder, 0.48);
   pill.borderWidth = 1;
-  pill.cornerRadius = 8;
+  pill.cornerRadius = compactTwoLine ? 7 : 8;
 
-  if (twoLine) {
+  if (compactTwoLine) {
     pill.layoutVertically();
-    pill.setPadding(7, 8, 7, 8);
+    pill.setPadding(2, dense ? 6 : 7, 2, dense ? 6 : 7);
 
     const top = pill.addStack();
     top.layoutHorizontally();
     top.centerAlignContent();
     const bolt = top.addText("⚡");
-    bolt.font = Font.boldSystemFont(11);
+    bolt.font = Font.boldSystemFont(dense ? 10 : 10.5);
     bolt.textColor = new Color(PALETTE.bolt);
-    top.addSpacer(3);
+    top.addSpacer(2);
     const nameTxt = top.addText(short);
-    nameTxt.font = Font.semiboldSystemFont(11);
+    nameTxt.font = Font.semiboldSystemFont(dense ? 10 : 10.5);
     nameTxt.textColor = new Color(PALETTE.machineText);
     nameTxt.lineLimit = 1;
-    nameTxt.minimumScaleFactor = 0.75;
-
-    pill.addSpacer(3);
-    const rateTxt = pill.addText(`${rate.toFixed(1)} vid/p`);
-    rateTxt.font = Font.boldSystemFont(15);
+    nameTxt.minimumScaleFactor = 0.7;
+    top.addSpacer();
+    const rateTxt = top.addText(`${rate.toFixed(1)}/p`);
+    rateTxt.font = Font.boldSystemFont(dense ? 10 : 11);
     rateTxt.textColor = new Color(isDead ? PALETTE.alertText : PALETTE.goldText);
     rateTxt.lineLimit = 1;
     rateTxt.minimumScaleFactor = 0.75;
 
-    pill.addSpacer(2);
-    const metaTxt = pill.addText(`1h: ${item.c60} · ${fmtAgo(item.sec_ago)}`);
-    metaTxt.font = Font.regularSystemFont(10);
-    metaTxt.textColor = new Color(PALETTE.mutedText);
-    metaTxt.lineLimit = 1;
-    metaTxt.minimumScaleFactor = 0.75;
+    pill.addSpacer(1);
+    const bot = pill.addStack();
+    bot.layoutHorizontally();
+    bot.centerAlignContent();
+    const tdTxt = bot.addText(`HN: ${todayStr}`);
+    tdTxt.font = Font.semiboldSystemFont(dense ? 9 : 9.5);
+    tdTxt.textColor = new Color(hasTodayVal ? PALETTE.todayText : PALETTE.mutedText);
+    tdTxt.lineLimit = 1;
+    tdTxt.minimumScaleFactor = 0.75;
+    bot.addSpacer();
+    const agoTxt = bot.addText(fmtAgo(item.sec_ago));
+    agoTxt.font = Font.regularSystemFont(dense ? 8.5 : 9);
+    agoTxt.textColor = new Color(PALETTE.mutedText);
+    agoTxt.lineLimit = 1;
+    agoTxt.minimumScaleFactor = 0.75;
+    return pill;
+  }
+
+  if (twoLine) {
+    pill.layoutVertically();
+    pill.setPadding(6, 7, 6, 7);
+
+    const top = pill.addStack();
+    top.layoutHorizontally();
+    top.centerAlignContent();
+    const bolt = top.addText("⚡");
+    bolt.font = Font.boldSystemFont(10.5);
+    bolt.textColor = new Color(PALETTE.bolt);
+    top.addSpacer(2);
+    const nameTxt = top.addText(short);
+    nameTxt.font = Font.semiboldSystemFont(10.5);
+    nameTxt.textColor = new Color(PALETTE.machineText);
+    nameTxt.lineLimit = 1;
+    nameTxt.minimumScaleFactor = 0.7;
+    top.addSpacer();
+    const agoTxt = top.addText(fmtAgo(item.sec_ago));
+    agoTxt.font = Font.regularSystemFont(9.5);
+    agoTxt.textColor = new Color(PALETTE.mutedText);
+    agoTxt.lineLimit = 1;
+    agoTxt.minimumScaleFactor = 0.7;
+
+    pill.addSpacer(4);
+    const rateTxt = pill.addText(`${rate.toFixed(1)} vid/p`);
+    rateTxt.font = Font.boldSystemFont(14);
+    rateTxt.textColor = new Color(isDead ? PALETTE.alertText : PALETTE.goldText);
+    rateTxt.lineLimit = 1;
+    rateTxt.minimumScaleFactor = 0.68;
+
+    pill.addSpacer(3);
+    const tdTxt = pill.addText(`HN: ${todayStr}`);
+    tdTxt.font = Font.boldSystemFont(11);
+    tdTxt.textColor = new Color(hasTodayVal ? PALETTE.todayText : PALETTE.mutedText);
+    tdTxt.lineLimit = 1;
+    tdTxt.minimumScaleFactor = 0.7;
     return pill;
   }
 
@@ -323,22 +473,33 @@ function addInlinePill(container, item, rateKey, options = {}) {
   nameTxt.font = Font.semiboldSystemFont(compact ? 11 : 12);
   nameTxt.textColor = new Color(PALETTE.machineText);
   nameTxt.lineLimit = 1;
-  nameTxt.minimumScaleFactor = 0.75;
+  nameTxt.minimumScaleFactor = 0.7;
 
   pill.addSpacer(compact ? 4 : 6);
 
-  const valTxt = pill.addText(`${rate.toFixed(1)} vid/p`);
+  const rateTxtStr = (compact && options.showTodayInline) || options.showMeta
+    ? `${rate.toFixed(1)}/p`
+    : `${rate.toFixed(1)} vid/p`;
+  const valTxt = pill.addText(rateTxtStr);
   valTxt.font = Font.boldSystemFont(compact ? 11 : 12);
   valTxt.textColor = new Color(isDead ? PALETTE.alertText : PALETTE.goldText);
   valTxt.lineLimit = 1;
-  valTxt.minimumScaleFactor = 0.75;
+  valTxt.minimumScaleFactor = 0.7;
 
-  if (!compact && options.showMeta) {
+  if (options.showTodayInline) {
+    pill.addSpacer(3);
+    const tdInline = pill.addText(`· ${todayStr}`);
+    tdInline.font = Font.semiboldSystemFont(10);
+    tdInline.textColor = new Color(PALETTE.todayText);
+    tdInline.lineLimit = 1;
+    tdInline.minimumScaleFactor = 0.65;
+  } else if (!compact && options.showMeta) {
     pill.addSpacer();
-    const metaTxt = pill.addText(`${item.c60}/h · ${fmtAgo(item.sec_ago)}`);
-    metaTxt.font = Font.regularSystemFont(10);
-    metaTxt.textColor = new Color(PALETTE.mutedText);
+    const metaTxt = pill.addText(`HN: ${todayStr} · ${fmtAgo(item.sec_ago)}`);
+    metaTxt.font = Font.mediumSystemFont(10);
+    metaTxt.textColor = new Color(item.c_today !== null && item.c_today !== undefined ? PALETTE.todayText : PALETTE.mutedText);
     metaTxt.lineLimit = 1;
+    metaTxt.minimumScaleFactor = 0.7;
   }
   return pill;
 }
@@ -355,6 +516,8 @@ function buildLockScreenWidget(snap, cfg, family) {
       (it) => `${shortMachineName(it.name)} ${Number(it[snap.rateKey] || 0).toFixed(1)}`
     );
     parts.push(`Σ${snap.totalRate.toFixed(1)}`);
+    const inlineToday = cfg.showOthers ? snap.totalAllToday : snap.totalToday;
+    if (snap.hasToday) parts.push(`HN:${fmtK(inlineToday)}`);
     const t = w.addText(`⚡ ${parts.join(" · ")}`);
     t.lineLimit = 1;
     return w;
@@ -368,15 +531,19 @@ function buildLockScreenWidget(snap, cfg, family) {
     e.font = Font.regularSystemFont(11);
     return w;
   }
-  const head = w.addText(`⚡ MuseAI · Σ ${snap.totalRate.toFixed(1)} vid/p (${cfg.windowMinutes}p)`);
+  const rectToday = cfg.showOthers ? snap.totalAllToday : snap.totalToday;
+  const hnHdr = snap.hasToday ? ` · HN ${fmtNum(rectToday)}` : "";
+  const head = w.addText(`⚡ Σ ${snap.totalRate.toFixed(1)}/p${hnHdr}`);
   head.font = Font.boldSystemFont(11);
   head.lineLimit = 1;
+  head.minimumScaleFactor = 0.75;
   for (const it of items.slice(0, 3)) {
     const r = Number(it[snap.rateKey] || 0).toFixed(1);
-    const row = w.addText(`${shortMachineName(it.name)}: ${r} vid/p (${fmtAgo(it.sec_ago)})`);
+    const td = it.c_today !== null && it.c_today !== undefined ? ` · ${fmtNum(it.c_today)}` : ` (${fmtAgo(it.sec_ago)})`;
+    const row = w.addText(`${shortMachineName(it.name)}: ${r}/p${td}`);
     row.font = Font.mediumSystemFont(11);
     row.lineLimit = 1;
-    row.minimumScaleFactor = 0.8;
+    row.minimumScaleFactor = 0.75;
   }
   return w;
 }
@@ -413,79 +580,100 @@ function buildWidget(snap, cfg, family) {
 
   const items = snap.primary || [];
   const timeLabel = `${fmtTime(snap.ts)}${snap.stale ? " (cache)" : ""}`;
+  const todayMainLabel = snap.hasToday ? fmtNum(snap.totalToday) : "--";
+  const todayAllLabel = snap.hasToday ? fmtNum(snap.totalAllToday) : "--";
 
   if (family === "small") {
-    w.setPadding(10, 10, 10, 10);
+    w.setPadding(8, 9, 8, 9);
     const hdr = w.addStack();
     hdr.layoutHorizontally();
     hdr.centerAlignContent();
-    const title = hdr.addText(`⚡ ${cfg.windowMinutes}p`);
-    title.font = Font.boldSystemFont(12);
+    const title = hdr.addText(`⚡ ${cfg.windowMinutes}p · ${snap.totalRate.toFixed(1)}/p`);
+    title.font = Font.boldSystemFont(10.5);
     title.textColor = new Color(PALETTE.goldText);
+    title.lineLimit = 1;
+    title.minimumScaleFactor = 0.75;
     hdr.addSpacer();
     const tm = hdr.addText(timeLabel);
-    tm.font = Font.regularSystemFont(10);
+    tm.font = Font.regularSystemFont(9.5);
     tm.textColor = new Color(snap.stale ? PALETTE.alertText : PALETTE.mutedText);
 
-    w.addSpacer(6);
+    w.addSpacer(4);
     for (let i = 0; i < Math.min(3, items.length); i++) {
-      addInlinePill(w, items[i], snap.rateKey, { compact: true });
-      if (i < Math.min(3, items.length) - 1) w.addSpacer(5);
+      addInlinePill(w, items[i], snap.rateKey, { compactTwoLine: true, dense: true });
+      if (i < Math.min(3, items.length) - 1) w.addSpacer(3);
     }
     w.addSpacer();
-    const ftr = w.addText(`Tổng: ${snap.totalRate.toFixed(1)} vid/p`);
-    ftr.font = Font.semiboldSystemFont(10);
-    ftr.textColor = new Color(PALETTE.mutedText);
+    const ftr = w.addText(
+      snap.hasToday
+        ? `Hôm nay (${items.length} máy): ${todayMainLabel} vid`
+        : `Tổng tốc độ: ${snap.totalRate.toFixed(1)} vid/p`
+    );
+    ftr.font = Font.semiboldSystemFont(9.5);
+    ftr.textColor = new Color(snap.hasToday ? PALETTE.todayText : PALETTE.mutedText);
+    ftr.lineLimit = 1;
+    ftr.minimumScaleFactor = 0.7;
     return w;
   }
 
   if (family === "medium") {
-    w.setPadding(11, 13, 11, 13);
+    w.setPadding(8, 11, 8, 11);
     const hdr = w.addStack();
     hdr.layoutHorizontally();
     hdr.centerAlignContent();
-    const title = hdr.addText(`⚡ MuseAI Speed (${cfg.windowMinutes}p)`);
-    title.font = Font.boldSystemFont(13);
+    const title = hdr.addText(`⚡ MuseAI (${cfg.windowMinutes}p)`);
+    title.font = Font.boldSystemFont(12.5);
     title.textColor = new Color("#f3f4f6");
+    title.lineLimit = 1;
+    title.minimumScaleFactor = 0.8;
     hdr.addSpacer();
     const rightHdr = hdr.addText(`Σ ${snap.totalRate.toFixed(1)} vid/p · ${timeLabel}`);
-    rightHdr.font = Font.semiboldSystemFont(11);
+    rightHdr.font = Font.semiboldSystemFont(10.5);
     rightHdr.textColor = new Color(snap.stale ? PALETTE.alertText : PALETTE.goldText);
+    rightHdr.lineLimit = 1;
+    rightHdr.minimumScaleFactor = 0.75;
 
-    w.addSpacer(8);
+    w.addSpacer(6);
     if (items.length <= 3) {
-      // Bố cục 3 thẻ ngang giống hệt thanh Taskbar Windows
+      // Bố cục 3 thẻ ngang giống hệt thanh Taskbar Windows kèm chỉ số hôm nay
       const row = w.addStack();
       row.layoutHorizontally();
       for (let i = 0; i < items.length; i++) {
         addInlinePill(row, items[i], snap.rateKey, { twoLine: true });
-        if (i < items.length - 1) row.addSpacer();
+        if (i < items.length - 1) row.addSpacer(6);
       }
     } else {
+      // Bố cục 2 cột x 3 dòng (khi dùng Parameter "all"): mỗi thẻ có dòng 2 riêng cho HN:
       const showItems = items.slice(0, 6);
       for (let i = 0; i < showItems.length; i += 2) {
         const row = w.addStack();
         row.layoutHorizontally();
-        addInlinePill(row, showItems[i], snap.rateKey, { compact: true });
+        addInlinePill(row, showItems[i], snap.rateKey, { compactTwoLine: true });
+        row.addSpacer(6);
         if (i + 1 < showItems.length) {
-          row.addSpacer(6);
-          addInlinePill(row, showItems[i + 1], snap.rateKey, { compact: true });
+          addInlinePill(row, showItems[i + 1], snap.rateKey, { compactTwoLine: true });
+        } else {
+          const ghost = row.addStack();
+          ghost.layoutVertically();
+          const sp = ghost.addStack();
+          sp.addSpacer();
         }
-        if (i + 2 < showItems.length) w.addSpacer(5);
+        if (i + 2 < showItems.length) w.addSpacer(3);
       }
     }
 
     w.addSpacer();
-    const others = snap.others || [];
-    const ftrText = others.length
-      ? `Máy khác (${snap.totalAllRate.toFixed(1)} tổng): ` +
-        others.slice(0, 3).map((o) => `${shortMachineName(o.name)} ${Number(o[snap.rateKey] || 0).toFixed(1)}`).join(" · ")
-      : `Cập nhật ${timeLabel} · Nhấn để xem chi tiết`;
-    const ftr = w.addText(ftrText);
-    ftr.font = Font.regularSystemFont(10);
-    ftr.textColor = new Color(PALETTE.mutedText);
-    ftr.lineLimit = 1;
-    ftr.minimumScaleFactor = 0.8;
+    const ftrRow = w.addStack();
+    ftrRow.layoutHorizontally();
+    ftrRow.centerAlignContent();
+    const ftrLabel = snap.hasToday
+      ? `Hôm nay (${items.length} máy): ${cfg.showOthers ? todayAllLabel : todayMainLabel} video`
+      : "Hôm nay: -- (chưa kết nối Hub/PG)";
+    const ftrToday = ftrRow.addText(ftrLabel);
+    ftrToday.font = Font.semiboldSystemFont(10.5);
+    ftrToday.textColor = new Color(snap.hasToday ? PALETTE.todayText : PALETTE.mutedText);
+    ftrToday.lineLimit = 1;
+    ftrToday.minimumScaleFactor = 0.75;
     return w;
   }
 
@@ -498,26 +686,39 @@ function buildWidget(snap, cfg, family) {
   title.font = Font.boldSystemFont(14);
   title.textColor = new Color("#f3f4f6");
   hdr.addSpacer();
-  const sum = hdr.addText(`Tổng: ${snap.totalAllRate.toFixed(1)} vid/p · ${timeLabel}`);
+  const largeRate = cfg.showOthers ? snap.totalAllRate : snap.totalRate;
+  const sum = hdr.addText(`Σ ${largeRate.toFixed(1)} vid/p · ${timeLabel}`);
   sum.font = Font.semiboldSystemFont(11);
   sum.textColor = new Color(snap.stale ? PALETTE.alertText : PALETTE.goldText);
 
-  w.addSpacer(8);
-  for (let i = 0; i < Math.min(5, items.length); i++) {
+  w.addSpacer(4);
+  const largeToday = cfg.showOthers ? todayAllLabel : todayMainLabel;
+  const largeSub = snap.hasToday
+    ? `Hôm nay (${items.length} máy): ${largeToday} video`
+    : "Hôm nay: -- (chờ Hub/PG)";
+  const subToday = w.addText(largeSub);
+  subToday.font = Font.semiboldSystemFont(11);
+  subToday.textColor = new Color(snap.hasToday ? PALETTE.todayText : PALETTE.mutedText);
+  subToday.lineLimit = 1;
+  subToday.minimumScaleFactor = 0.75;
+
+  w.addSpacer(7);
+  const others = cfg.showOthers ? (snap.others || []) : [];
+  const maxPrimaryRows = others.length > 0 ? 5 : 8;
+  for (let i = 0; i < Math.min(maxPrimaryRows, items.length); i++) {
     addInlinePill(w, items[i], snap.rateKey, { showMeta: true });
     w.addSpacer(5);
   }
 
-  const others = snap.others || [];
   if (others.length > 0) {
-    w.addSpacer(4);
+    w.addSpacer(3);
     const subHdr = w.addText("Máy khác đang chạy:");
     subHdr.font = Font.semiboldSystemFont(11);
     subHdr.textColor = new Color(PALETTE.mutedText);
     w.addSpacer(4);
-    const maxExtra = Math.max(0, 9 - Math.min(5, items.length));
+    const maxExtra = Math.max(0, 8 - Math.min(5, items.length));
     for (let i = 0; i < Math.min(maxExtra, others.length); i++) {
-      addInlinePill(w, others[i], snap.rateKey, { compact: true, showMeta: true });
+      addInlinePill(w, others[i], snap.rateKey, { showMeta: true });
       w.addSpacer(4);
     }
   }
@@ -530,29 +731,35 @@ function fillUITable(table, snap, cfg) {
 
   const hRow = new UITableRow();
   hRow.isHeader = true;
-  hRow.height = 54;
+  hRow.height = 58;
+  const tblRate = cfg.showOthers ? snap.totalAllRate : snap.totalRate;
+  const tblToday = cfg.showOthers ? snap.totalAllToday : snap.totalToday;
+  const hnSub = snap.hasToday
+    ? `Hôm nay (${snap.primary.length} máy): ${fmtNum(tblToday)} video`
+    : "Hôm nay: -- (chưa kết nối Hub/PG)";
   const hCell = hRow.addText(
-    `⚡ MuseAI Tốc Độ (${cfg.windowMinutes}p) · Tổng ${snap.totalAllRate.toFixed(1)} vid/p`,
+    `⚡ MuseAI (${cfg.windowMinutes}p) · Σ ${tblRate.toFixed(1)} vid/p`,
     snap.ok
-      ? `Cập nhật lúc ${fmtTime(snap.ts)}${snap.stale ? " (dữ liệu cache)" : ""} · Nhấn dòng để xem thử Widget`
+      ? `${hnSub} · Lúc ${fmtTime(snap.ts)}${snap.stale ? " (cache)" : ""}`
       : `Lỗi kết nối: ${snap.error}`
   );
   hCell.titleColor = new Color(snap.ok ? PALETTE.goldText : PALETTE.alertText);
-  hCell.subtitleColor = new Color(PALETTE.mutedText);
+  hCell.subtitleColor = new Color(snap.hasToday ? PALETTE.todayText : PALETTE.mutedText);
   table.addRow(hRow);
 
-  const combined = [...(snap.primary || []), ...(snap.others || [])];
+  const combined = cfg.showOthers ? [...(snap.primary || []), ...(snap.others || [])] : [...(snap.primary || [])];
   for (const it of combined) {
     const r = Number(it[snap.rateKey] || 0);
+    const tdStr = it.c_today !== null && it.c_today !== undefined ? `HN: ${fmtNum(it.c_today)}` : "HN: --";
     const row = new UITableRow();
-    row.height = 52;
+    row.height = 54;
     const left = row.addText(
       `${it.name}`,
-      `3p: ${it.r3.toFixed(1)} · 5p: ${it.r5.toFixed(1)} · 10p: ${it.r10.toFixed(1)} · 1h: ${it.c60} · ${fmtAgo(it.sec_ago)}`
+      `${tdStr} · 3p: ${it.r3.toFixed(1)} · 5p: ${it.r5.toFixed(1)} · 1h: ${it.c60} · ${fmtAgo(it.sec_ago)}`
     );
-    left.widthWeight = 72;
+    left.widthWeight = 70;
     const right = row.addText(`${r.toFixed(1)} vid/p`);
-    right.widthWeight = 28;
+    right.widthWeight = 30;
     right.rightAligned();
     right.titleColor = new Color(r <= 0 ? PALETTE.alertText : PALETTE.goldText);
     row.onSelect = () => {

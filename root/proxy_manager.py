@@ -480,10 +480,15 @@ def _kill_forwarder_procs():
             proc.kill()
         except Exception:
             pass
-    try:
-        stop_hma_bridge(restore_routes=False)
-    except Exception:
-        pass
+    # Chỉ dọn cầu nối / VPN nếu chính tiến trình này thực sự đã khởi chạy chúng
+    # (tránh script phụ chỉ `import proxy_manager` lúc thoát lại tắt nhầm openvpn.exe của app đang chạy).
+    with _hma_lock:
+        owns_vpn = bool(_hma_proc is not None or _ovpn_proc is not None or _vpn_tunnels or _wg_service_installed)
+    if owns_vpn:
+        try:
+            stop_hma_bridge(restore_routes=False, stop_managed=True, kill_orphans=False)
+        except Exception:
+            pass
 
 
 # Tiến trình con cũng tự thoát khi app đóng stdin; atexit để chắc chắn khi app thoát bình thường
@@ -725,7 +730,7 @@ def _kill_orphan_managed_openvpn(exclude_pids: set[int] | None = None) -> int:
     return killed
 
 
-def stop_managed_vpn() -> dict:
+def stop_managed_vpn(kill_orphans: bool = True) -> dict:
     """Dừng sạch mọi tiến trình openvpn.exe do MuseAI khởi chạy (cả đơn lẻ, Multi-Tunnel lẫn mồ côi) và gỡ dịch vụ WireGuard."""
     global _ovpn_proc, _wg_service_installed
     stopped_ovpn = False
@@ -756,11 +761,11 @@ def stop_managed_vpn() -> dict:
     if stopped_ovpn:
         log.info("🛡️ [OpenVPN] Đã dừng %d tiến trình openvpn.exe của MuseAI", max(1, len(seen_pids)))
 
-    if _kill_orphan_managed_openvpn(exclude_pids=seen_pids) > 0:
+    if kill_orphans and _kill_orphan_managed_openvpn(exclude_pids=seen_pids) > 0:
         stopped_ovpn = True
 
-    # Luôn kiểm tra gỡ dịch vụ museai_wg nếu đã cài trong phiên này (hoặc sót từ lần trước)
-    if uninstall_wg or os.path.isfile(WG_CONF_FILE):
+    # Luôn kiểm tra gỡ dịch vụ museai_wg nếu đã cài trong phiên này (hoặc sót từ lần trước khi kill_orphans=True)
+    if uninstall_wg or (kill_orphans and os.path.isfile(WG_CONF_FILE)):
         try:
             import hma_proxy
             wg_exe = hma_proxy.find_wireguard_exe()
@@ -1334,6 +1339,7 @@ def start_managed_openvpn(
             _ovpn_starting = False
 
     _update_settings(hma_port=first["port"])
+    _ensure_ovpn_watchdog_started()
     public_tunnels = [
         {
             "profile": t["profile"],
@@ -1473,7 +1479,7 @@ def start_managed_wireguard(
     return br
 
 
-def stop_hma_bridge(restore_routes: bool = False, stop_managed: bool = True) -> dict:
+def stop_hma_bridge(restore_routes: bool = False, stop_managed: bool = True, kill_orphans: bool = True) -> dict:
     """Dừng toàn bộ cầu nối VPN cục bộ (đơn lẻ & Multi-Tunnel) và dừng openvpn.exe / WireGuard tunnel do MuseAI bật."""
     global _hma_proc, _hma_port, _hma_meta
     if_idx = None
@@ -1500,7 +1506,7 @@ def stop_hma_bridge(restore_routes: bool = False, stop_managed: bool = True) -> 
             seen_bp.add(pid)
         _terminate_proc_safe(bp)
 
-    managed_res = stop_managed_vpn() if stop_managed else {"stopped_ovpn": False, "stopped_wg": False}
+    managed_res = stop_managed_vpn(kill_orphans=kill_orphans) if stop_managed else {"stopped_ovpn": False, "stopped_wg": False}
     with _hma_lock:
         _vpn_tunnels.clear()
 
@@ -1633,6 +1639,155 @@ def get_hma_status(check_ip: bool = False) -> dict:
             else:
                 out["hma_error"] = ip_or_err
     return out
+
+
+_ovpn_watchdog_started = False
+_ovpn_watchdog_lock = threading.Lock()
+_vpn_reconnect_callbacks: list = []
+
+
+def register_vpn_reconnect_callback(fn) -> None:
+    """Đăng ký hàm dọn phiên trình duyệt (vd: engine.close_all_sessions) khi watchdog tự nối lại OpenVPN."""
+    if callable(fn) and fn not in _vpn_reconnect_callbacks:
+        _vpn_reconnect_callbacks.append(fn)
+
+
+def _probe_local_proxy_tunnel(port: int, timeout: float = 5.0) -> bool:
+    """Thử mở TCP CONNECT qua cầu nối 127.0.0.1:<port> tới 1.1.1.1:443 / 8.8.8.8:443 để phát hiện tunnel ovpn-dco kẹt ngầm."""
+    import socket
+    for target in ("1.1.1.1:443", "8.8.8.8:443"):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(timeout)
+        try:
+            s.connect(("127.0.0.1", int(port)))
+            req = f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode("ascii")
+            s.sendall(req)
+            resp = s.recv(128)
+            if resp.startswith((b"HTTP/1.1 200", b"HTTP/1.0 200")):
+                return True
+        except OSError:
+            pass
+        finally:
+            try:
+                s.close()
+            except OSError:
+                pass
+    return False
+
+
+def _host_internet_alive(timeout: float = 3.5) -> bool:
+    """Kiểm tra nhanh mạng gốc Ethernet còn thông không (tránh bật/tắt VPN vô ích khi mất mạng nhà)."""
+    import socket
+    for ip in ("1.1.1.1", "8.8.8.8"):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(timeout)
+        try:
+            s.connect((ip, 443))
+            return True
+        except OSError:
+            pass
+        finally:
+            try:
+                s.close()
+            except OSError:
+                pass
+    return False
+
+
+def _ovpn_liveness_watchdog() -> None:
+    """Watchdog nền kiểm tra lưu thông thật của các tunnel OpenVPN quản lý mỗi 20s.
+
+    Trên Windows, driver ovpn-dco đôi khi treo data channel ngầm (không in lỗi vào openvpn.log,
+    IP ảo vẫn còn nhưng toàn bộ gói tin timeout). Nếu 1 tunnel mất lưu thông 3 lần liên tiếp (~60s)
+    trong khi mạng gốc vẫn thông -> tự kết nối lại OpenVPN, chia lại tài khoản và đóng phiên Chrome cũ.
+    """
+    fail_streak = 0
+    last_reconnect_at = 0.0
+    while True:
+        time.sleep(20.0)
+        try:
+            if not is_proxy_enabled() or get_provider() != PROVIDER_HMA:
+                fail_streak = 0
+                continue
+            with _hma_lock:
+                if _ovpn_starting or not _vpn_tunnels:
+                    fail_streak = 0
+                    continue
+                snapshot = [
+                    {
+                        "profile": t.get("profile") or "",
+                        "code": t.get("code") or "?",
+                        "port": int(t.get("port") or 0),
+                        "ovpn_proc": t.get("ovpn_proc"),
+                        "bridge_proc": t.get("bridge_proc"),
+                    }
+                    for t in _vpn_tunnels
+                ]
+            dead: list[str] = []
+            for t in snapshot:
+                op = t["ovpn_proc"]
+                bp = t["bridge_proc"]
+                port = t["port"]
+                if op is None or op.poll() is not None or bp is None or bp.poll() is not None or port <= 0:
+                    dead.append(f"{t['code']}:{port}(proc-dead)")
+                elif not _probe_local_proxy_tunnel(port, timeout=5.0):
+                    dead.append(f"{t['code']}:{port}(timeout)")
+            if not dead:
+                fail_streak = 0
+                continue
+            fail_streak += 1
+            log.warning(
+                "🛡️ [OpenVPN Watchdog] Tunnel mất lưu thông (%d/3): %s",
+                fail_streak, ", ".join(dead),
+            )
+            if fail_streak < 3:
+                continue
+            now_m = time.monotonic()
+            if (now_m - last_reconnect_at) < 90.0:
+                continue
+            if not _host_internet_alive(timeout=3.5):
+                log.warning("🛡️ [OpenVPN Watchdog] Mạng gốc Ethernet cũng đang mất kết nối -> tạm chờ, chưa khởi động lại VPN")
+                fail_streak = 1
+                continue
+            profiles = [t["profile"] for t in snapshot if t["profile"]]
+            last_reconnect_at = now_m
+            fail_streak = 0
+            log.warning(
+                "🛡️ [OpenVPN Watchdog] Tunnel kẹt ngầm 3 lần liên tiếp (%s) -> tự động kết nối lại OpenVPN (%s)...",
+                ", ".join(dead), ", ".join(profiles) or "saved",
+            )
+            br = start_managed_openvpn(profile_names=profiles or None, timeout=30.0)
+            proxies = br.get("proxies") or ([br["proxy"]] if br.get("proxy") else [])
+            ok_ips = []
+            for px in proxies:
+                ok_p, ip_or_err = test_proxy(px, timeout=10.0)
+                if ok_p:
+                    ok_ips.append(f"{px}->{ip_or_err}")
+            sync_all_accounts_with_homeproxy(rebalance=True)
+            for cb in list(_vpn_reconnect_callbacks):
+                try:
+                    cb()
+                except Exception as cb_exc:  # noqa: BLE001
+                    log.debug("OpenVPN watchdog callback error: %s", cb_exc)
+            log.info(
+                "🛡️ [OpenVPN Watchdog] Đã tự hồi phục %d tunnel thành công: %s",
+                len(ok_ips), ", ".join(ok_ips) or ", ".join(proxies),
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.warning("🛡️ [OpenVPN Watchdog] Lỗi trong vòng kiểm tra/tự nối lại: %s", exc)
+
+
+def _ensure_ovpn_watchdog_started() -> None:
+    global _ovpn_watchdog_started
+    with _ovpn_watchdog_lock:
+        if _ovpn_watchdog_started:
+            return
+        _ovpn_watchdog_started = True
+        threading.Thread(
+            target=_ovpn_liveness_watchdog,
+            daemon=True,
+            name="ovpn-liveness-watchdog",
+        ).start()
 
 
 def auto_connect_saved_ovpn_if_enabled() -> None:

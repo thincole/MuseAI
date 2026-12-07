@@ -349,6 +349,9 @@ class Store:
         self._sync_from_disk()
         self.tasks: dict[str, dict] = _read(cfg.tasks_file, {})
         self._tasks_written_at = 0.0
+        self._tasks_dirty = False
+        self._tasks_flush_ev = threading.Event()
+        self._tasks_flusher_started = False
         self._archive_tasks_if_oversized()
         # --- Trạng thái Hub Client (khi máy này chạy ở chế độ Máy Trạm kết nối Máy Chủ) ---
         self._HUB_ACCOUNTS: dict[str, dict] = {}
@@ -1193,11 +1196,14 @@ class Store:
             self._save_accounts(force=False)
 
     def flush(self):
-        """Ghi ép toàn bộ dữ liệu tài khoản xuống đĩa ngay (dùng khi tắt app)."""
-        if self.is_hub_client():
-            return
-        with _LOCK:
-            self._save_accounts(force=True)
+        """Ghi ép toàn bộ dữ liệu tài khoản và tasks xuống đĩa ngay (dùng khi tắt app)."""
+        if not self.is_hub_client():
+            with _LOCK:
+                self._save_accounts(force=True)
+        try:
+            self._flush_tasks_now()
+        except Exception:  # noqa: BLE001
+            pass
 
     def release_account(self, aid: str):
         """Trả tài khoản lại cho Pool sau khi worker hoàn thành tác vụ."""
@@ -1398,19 +1404,53 @@ class Store:
             self._flush_tasks_locked()
 
     def _flush_tasks_locked(self):
-        """Ghi tasks.json (gọi khi đang giữ _TASK_LOCK)."""
+        """Ghi tasks.json đồng bộ (chỉ dùng cho khởi động/tắt app; runtime dùng nền để không nghẽn event loop)."""
         self.tasks = self._pruned_tasks()
         _write(self.cfg.tasks_file, self.tasks, compact=True)
         self._tasks_written_at = time.time()
+        self._tasks_dirty = False
 
-    def create_task(self, kind: str, prompt: str) -> dict:
+    def _flush_tasks_now(self):
+        """Chụp bản sao tasks dưới khóa (<0.2ms) rồi ghi đĩa + fsync NGOÀI khóa _TASK_LOCK."""
+        with _TASK_LOCK:
+            if not getattr(self, "_tasks_dirty", False):
+                return
+            self.tasks = self._pruned_tasks()
+            snapshot = {k: dict(v) for k, v in self.tasks.items()}
+            self._tasks_dirty = False
+        _write(self.cfg.tasks_file, snapshot, compact=True)
+        self._tasks_written_at = time.time()
+
+    def _tasks_flusher_loop(self):
+        """Gom nhiều thay đổi tasks.json và ghi nền tối đa mỗi TASK_PERSIST_INTERVAL giây (không chặn Uvicorn event loop)."""
+        while True:
+            self._tasks_flush_ev.wait()
+            self._tasks_flush_ev.clear()
+            wait_s = max(0.2, TASK_PERSIST_INTERVAL - (time.time() - getattr(self, "_tasks_written_at", 0.0)))
+            time.sleep(min(wait_s, TASK_PERSIST_INTERVAL))
+            try:
+                self._flush_tasks_now()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _schedule_tasks_flush_locked(self):
+        self._tasks_dirty = True
+        if not getattr(self, "_tasks_flusher_started", False):
+            self._tasks_flusher_started = True
+            threading.Thread(target=self._tasks_flusher_loop, daemon=True, name="tasks-json-flusher").start()
+        self._tasks_flush_ev.set()
+
+    def create_task(self, kind: str, prompt: str, **extra) -> dict:
         with _TASK_LOCK:
             tid = "task_" + uuid.uuid4().hex[:20]
+            now_i = int(time.time())
             t = {"id": tid, "object": "task", "kind": kind, "prompt": prompt,
-                 "status": "queued", "created_at": int(time.time()),
-                 "updated_at": int(time.time()), "result": None, "error": None}
+                 "status": "queued", "created_at": now_i,
+                 "updated_at": now_i, "result": None, "error": None}
+            if extra:
+                t.update(extra)
             self.tasks[tid] = t
-            self._flush_tasks_locked()
+            self._schedule_tasks_flush_locked()
             return t
 
     def update_task(self, tid: str, **kw):
@@ -1420,10 +1460,7 @@ class Store:
                 return None
             t.update(kw)
             t["updated_at"] = int(time.time())
-            # Chỉ đổi progress: RAM đã cập nhật (API đọc từ RAM), ghi đĩa tối đa mỗi TASK_PERSIST_INTERVAL giây.
-            if set(kw) <= {"progress"} and time.time() - self._tasks_written_at < TASK_PERSIST_INTERVAL:
-                return t
-            self._flush_tasks_locked()
+            self._schedule_tasks_flush_locked()
             return t
 
     def get_task(self, tid: str) -> dict | None:

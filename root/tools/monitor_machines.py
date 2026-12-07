@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only health & throughput snapshot for XEON-VOTINH and XEON-may2 (plus DB benchmarks)."""
+"""Read-only health & throughput snapshot for XEON-CT2A and XEON-APTM (plus DB benchmarks)."""
 from __future__ import annotations
 
 import ctypes
@@ -26,8 +26,8 @@ DB_KEY = "shopee_secret_2026"
 LOG_PATH = os.path.join(ROOT_DIR, "data", "monitor_machines.log")
 
 LAN_MACHINES = [
-    ("XEON-VOTINH", "192.168.1.61", r"D:\PH"),
-    ("XEON-may2", "192.168.1.152", r"G:\PH"),
+    ("XEON-CT2A", "127.0.0.1", r"D:\PH"),
+    ("XEON-APTM", "192.168.1.150", ""),
 ]
 
 
@@ -162,17 +162,20 @@ def main() -> int:
     summary_parts = [now_str]
 
     for name, ip, folder in LAN_MACHINES:
-        print(f"\n--- {name} ({ip}) | {folder} ---")
-        disk = _scan_dir_metrics(folder, window_min=30)
-        print(
-            f"  Disk({folder}): 5m={disk.get('vpm5', 0)}/p  10m={disk.get('vpm10', 0)}/p  "
-            f"30m={disk.get('vpm30', 0)}/p ({disk.get('c30', 0)} files)  "
-            f"last={disk.get('last_ago_s')}s ({disk.get('latest', '')})  "
-            f"rename_stalls>=3s={disk.get('rename_stalls_3s', 0)} (max={disk.get('max_rename_stall_s', 0)}s)  "
-            f"active_parts={disk.get('recent_parts', 0)}"
-        )
+        print(f"\n--- {name} ({ip}) | {folder or 'remote-local-disk'} ---")
+        if folder:
+            disk = _scan_dir_metrics(folder, window_min=30)
+            print(
+                f"  Disk({folder}): 5m={disk.get('vpm5', 0)}/p  10m={disk.get('vpm10', 0)}/p  "
+                f"30m={disk.get('vpm30', 0)}/p ({disk.get('c30', 0)} files)  "
+                f"last={disk.get('last_ago_s')}s ({disk.get('latest', '')})  "
+                f"rename_stalls>=3s={disk.get('rename_stalls_3s', 0)} (max={disk.get('max_rename_stall_s', 0)}s)  "
+                f"active_parts={disk.get('recent_parts', 0)}"
+            )
+        else:
+            disk = {}
 
-        ver, verr = _http_json(f"http://{ip}:18610/api/version", m_hdrs, timeout=3.0)
+        ver, verr = _http_json(f"http://{ip}:18610/api/version", m_hdrs, timeout=6.0)
         if not ver:
             print(f"  API(:18610): unreachable ({verr})")
             db_row = db_map.get(name, {})

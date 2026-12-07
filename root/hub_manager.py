@@ -1055,3 +1055,228 @@ def export_accounts(
         "\n".join(lines) + "\n",
         headers={"Content-Disposition": "attachment; filename=muse_accounts_hub.txt"}
     )
+
+
+# ============================================================================
+# TỔNG HỢP TỐC ĐỘ & SẢN LƯỢNG TRONG NGÀY (CHO WIDGET IOS / GIÁM SÁT)
+# ============================================================================
+
+_SPEED_CACHE_LOCK = threading.Lock()
+_SPEED_FETCH_LOCK = threading.Lock()
+_SPEED_CACHE: dict = {"ts": 0.0, "data": None, "refreshing": False}
+_SPEED_CACHE_TTL = 20.0
+_DEFAULT_SHOPEE_KEY = "shopee_secret_2026"
+
+
+def _machine_speeds_auth(
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_hub_key: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None),
+    key: str | None = Query(default=None),
+) -> bool:
+    """Xác thực nhẹ cho endpoint chỉ-đọc /api/hub/machine-speeds: chấp nhận Hub Key hoặc Shopee API Key."""
+    direct_ip = request.client.host if request.client else ""
+    if not _is_proxied_request(request) and (
+        direct_ip in ("127.0.0.1", "::1", "localhost") or AccountHubManager.is_tailscale_ip(direct_ip)
+    ):
+        return True
+
+    valid_keys = [
+        (CFG.api_key or "").strip(),
+        (getattr(CFG, "admin_key", "") or "").strip(),
+        (os.environ.get("SHOPEE_API_KEY", "") or "").strip() or _DEFAULT_SHOPEE_KEY,
+    ]
+    valid_keys = [k for k in valid_keys if k]
+    if not valid_keys:
+        return True
+
+    candidate = ""
+    if x_api_key:
+        candidate = x_api_key.strip()
+    elif x_hub_key:
+        candidate = x_hub_key.strip()
+    elif key:
+        candidate = key.strip()
+    elif authorization and authorization.lower().startswith("bearer "):
+        parts = authorization.split(None, 1)
+        if len(parts) > 1:
+            candidate = parts[1].strip()
+
+    for vk in valid_keys:
+        if candidate and secrets.compare_digest(candidate.encode("utf-8"), vk.encode("utf-8")):
+            return True
+
+    raise HTTPException(
+        status_code=401,
+        detail="API Key không hợp lệ (dùng Header 'X-API-Key', 'X-Hub-Key' hoặc 'Authorization: Bearer <key>').",
+    )
+
+
+def _query_machine_speeds_from_pg() -> dict:
+    """Truy vấn tốc độ 3p/5p/10p/60p và tổng số video đã tạo trong ngày (giờ VN) từ PostgreSQL."""
+    import psycopg2
+
+    host = (os.environ.get("SHOPEE_DB_HOST", "") or "").strip() or "127.0.0.1"
+    port = int(os.environ.get("SHOPEE_DB_PORT", "5432") or 5432)
+    dbname = (os.environ.get("SHOPEE_DB_NAME", "") or "").strip() or "shopee_db"
+    user = (os.environ.get("SHOPEE_DB_USER", "") or "").strip() or "postgres"
+    password = os.environ.get("SHOPEE_DB_PASSWORD", "postgres123")
+
+    conn = psycopg2.connect(
+        host=host,
+        port=port,
+        dbname=dbname,
+        user=user,
+        password=password,
+        connect_timeout=3,
+    )
+    try:
+        conn.autocommit = True
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT claimed_by,
+                       COUNT(*) FILTER (WHERE video_updated_at >= NOW() - INTERVAL '3 minutes')  AS c3,
+                       COUNT(*) FILTER (WHERE video_updated_at >= NOW() - INTERVAL '5 minutes')  AS c5,
+                       COUNT(*) FILTER (WHERE video_updated_at >= NOW() - INTERVAL '10 minutes') AS c10,
+                       COUNT(*) FILTER (WHERE video_updated_at >= NOW() - INTERVAL '60 minutes') AS c60,
+                       COUNT(*) FILTER (
+                           WHERE video_updated_at >= (
+                               DATE_TRUNC('day', NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh')
+                               AT TIME ZONE 'Asia/Ho_Chi_Minh'
+                           )
+                       ) AS c_today,
+                       ROUND(EXTRACT(EPOCH FROM (NOW() - MAX(video_updated_at)))::numeric, 0)    AS sec_ago
+                FROM shopee_products
+                WHERE video_status = 'completed'
+                  AND video_updated_at >= LEAST(
+                      DATE_TRUNC('day', NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh') AT TIME ZONE 'Asia/Ho_Chi_Minh',
+                      NOW() - INTERVAL '60 minutes'
+                  )
+                  AND claimed_by IS NOT NULL
+                GROUP BY claimed_by
+                ORDER BY c10 DESC, c_today DESC
+                """
+            )
+            raw_rows = cur.fetchall()
+    finally:
+        conn.close()
+
+    rows = []
+    total_today = 0
+    for name, c3, c5, c10, c60, c_today, sec_ago in raw_rows:
+        today_i = int(c_today or 0)
+        total_today += today_i
+        rows.append({
+            "claimed_by": str(name),
+            "c3": int(c3 or 0),
+            "c5": int(c5 or 0),
+            "c10": int(c10 or 0),
+            "c60": int(c60 or 0),
+            "c_today": today_i,
+            "sec_ago": int(sec_ago) if sec_ago is not None else None,
+        })
+    return {
+        "success": True,
+        "has_today": True,
+        "total_today": total_today,
+        "source": "pg",
+        "cached_at": int(time.time()),
+        "rows": rows,
+    }
+
+
+def _fetch_machine_speeds_payload() -> dict:
+    """Thử PostgreSQL trực tiếp trước (có c_today); fallback sang db.aptm.io.vn nếu không kết nối được PG."""
+    try:
+        return _query_machine_speeds_from_pg()
+    except Exception as pg_err:
+        import urllib.request
+
+        srv = (os.environ.get("SHOPEE_SERVER_URL", "") or "").strip() or "https://db.aptm.io.vn"
+        if not srv.startswith(("http://", "https://")):
+            srv = "https://" + srv
+        api_key = (os.environ.get("SHOPEE_API_KEY", "") or "").strip() or _DEFAULT_SHOPEE_KEY
+        try:
+            req = urllib.request.Request(
+                f"{srv.rstrip('/')}/api/machine-speeds",
+                headers={"X-API-Key": api_key, "User-Agent": "MuseAI-HubSpeed/1.0"},
+                method="GET",
+            )
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            if not data.get("success"):
+                raise RuntimeError(data.get("error") or "API /api/machine-speeds thất bại")
+            rows = []
+            for r in (data.get("rows") or []):
+                rows.append({
+                    "claimed_by": str(r.get("claimed_by") or ""),
+                    "c3": int(r.get("c3") or 0),
+                    "c5": int(r.get("c5") or 0),
+                    "c10": int(r.get("c10") or 0),
+                    "c60": int(r.get("c60") or 0),
+                    "c_today": int(r["c_today"]) if r.get("c_today") is not None else None,
+                    "sec_ago": int(r["sec_ago"]) if r.get("sec_ago") is not None else None,
+                })
+            has_today = any(x["c_today"] is not None for x in rows)
+            total_today = sum(x["c_today"] or 0 for x in rows) if has_today else None
+            return {
+                "success": True,
+                "has_today": has_today,
+                "total_today": total_today,
+                "source": "http_fallback",
+                "cached_at": int(time.time()),
+                "rows": rows,
+            }
+        except Exception as http_err:
+            raise HTTPException(502, f"Không truy vấn được số liệu tốc độ (PG: {pg_err}; HTTP: {http_err})")
+
+
+def _refresh_speed_cache_sync() -> dict:
+    with _SPEED_FETCH_LOCK:
+        # Kiểm tra lại trong lúc đợi khóa tránh query trùng
+        with _SPEED_CACHE_LOCK:
+            cached = _SPEED_CACHE["data"]
+            if cached is not None and (time.time() - _SPEED_CACHE["ts"]) < _SPEED_CACHE_TTL:
+                return cached
+        payload = _fetch_machine_speeds_payload()
+        with _SPEED_CACHE_LOCK:
+            _SPEED_CACHE["data"] = payload
+            _SPEED_CACHE["ts"] = time.time()
+            _SPEED_CACHE["refreshing"] = False
+        return payload
+
+
+def _refresh_speed_cache_bg() -> None:
+    try:
+        _refresh_speed_cache_sync()
+    except Exception as exc:
+        log.debug("[HubSpeed] Làm mới nền thất bại: %s", exc)
+    finally:
+        with _SPEED_CACHE_LOCK:
+            _SPEED_CACHE["refreshing"] = False
+
+
+def warm_speed_cache_async() -> None:
+    """Làm ấm cache tốc độ/sản lượng nền ngay lúc khởi động để iPhone gọi lần đầu không phải chờ DB."""
+    with _SPEED_CACHE_LOCK:
+        if _SPEED_CACHE["data"] is not None or _SPEED_CACHE["refreshing"]:
+            return
+        _SPEED_CACHE["refreshing"] = True
+    threading.Thread(target=_refresh_speed_cache_bg, daemon=True, name="hub_speed_warmup").start()
+
+
+@hub_router.get("/machine-speeds")
+def api_get_machine_speeds(_=Depends(_machine_speeds_auth)):
+    """Trả về tốc độ tạo video theo máy (3p/5p/10p/60p) kèm sản lượng trong ngày hôm nay (cache RAM 20s)."""
+    now = time.time()
+    with _SPEED_CACHE_LOCK:
+        cached = _SPEED_CACHE["data"]
+        age = now - _SPEED_CACHE["ts"]
+        if cached is not None:
+            if age >= _SPEED_CACHE_TTL and not _SPEED_CACHE["refreshing"]:
+                _SPEED_CACHE["refreshing"] = True
+                threading.Thread(target=_refresh_speed_cache_bg, daemon=True, name="hub_speed_refresh").start()
+            return cached
+    return _refresh_speed_cache_sync()

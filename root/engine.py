@@ -2508,9 +2508,11 @@ class MuseEngine:
         forwarder_port = None
         proxy_str = None
         if account_id:
+            proxy_required = False
             try:
                 import proxy_manager
                 if proxy_manager.is_proxy_enabled():
+                    proxy_required = True
                     proxy_str = proxy_manager.ensure_alive_proxy_for_account(account_id)
                     if proxy_str:
                         forwarder_port = proxy_manager.start_local_forwarder(proxy_str)
@@ -2519,6 +2521,11 @@ class MuseEngine:
                     log.info("⚡ [Worker/Direct] Chế độ KHÔNG FAKE IP: Chạy kết nối trực tiếp cho TK %s", account_id)
             except Exception as pe:
                 log.warning("Không thể cấu hình proxy cho TK %s: %s", account_id, pe)
+            if proxy_required and not forwarder_port:
+                # Tuyệt đối không rơi sang Direct IP gốc VN khi chế độ Fake IP/VPN đang bật (tránh 403 Region Blocked hàng loạt)
+                raise MuseVMUnavailableError(
+                    "Proxy/VPN đang bật nhưng tạm không có tunnel sống — chặn chạy Direct IP gốc"
+                )
 
         if not account_id or not cookies.get("hatch_vml") or (now_ts - self._last_http_renew.get(account_id, 0) > 600):
             try:
@@ -3049,7 +3056,9 @@ _QUOTA_EXHAUSTED_RE = re.compile(
     r"(?:记入|加入)排队[^\n]{0,35}(?:额度|恢复后|自动生成)|"
     r"单次自动重试|今晚[^\n]{0,20}自动重试|one-time auto-retry|"
     r"đã\s*hết\s*mức\s*sử\s*dụng|out\s*of\s*usage|"
-    r"hết\s*(?:hạn\s*mức|hạn\s*ngạch|mức\s*sử\s*dụng|quota|lượt\s*(?:tạo|video))|đạt\s*giới\s*hạn\s*(?:tạo\s*video|24\s*giờ|24h|hàng\s*ngày)|"
+    r"hết\s*(?:hạn\s*mức|hạn\s*ngạch|mức\s*sử\s*dụng|quota|lượt\s*(?:tạo|video))|"
+    r"(?:đạt|chạm|vượt|lỗi|báo)\s*giới\s*hạn\s*(?:(?:tạo\s*)?video|24\s*giờ|24h|hàng\s*ngày)|"
+    r"giới\s*hạn\s*(?:tạo\s*)?video\s*(?:trong\s*)?(?:24\s*(?:giờ|h)|hàng\s*ngày|trong\s*ngày)|"
     r"(?:hạn\s*mức|hạn\s*ngạch|giới\s*hạn|quota)[^\n]{0,55}(?:đã\s*hết|vẫn\s*đang\s*hết|đang\s*hết|cạn\s*kiệt|chưa\s*khôi\s*phục|vượt\s*quá)|"
     r"trong\s*24\s*giờ\s*qua[^\n]{0,30}(?:đã\s*hết|đang\s*hết)|"
     r"(?:đã\s*xếp\s*hàng|đưa\s*vào\s*danh\s*sách\s*chờ|thêm\s*vào\s*danh\s*sách\s*chờ|đã\s*vào\s*hàng\s*đợi)[^\n]{0,80}(?:retry|thử\s*lại|hạn\s*mức|quota|đang\s*nợ|video)?|"
@@ -3116,8 +3125,22 @@ _SERVICE_OUTAGE_RE = re.compile(
 )
 
 
+_NOT_TEMP_ERR_RE = re.compile(
+    r"không\s+phải\s+(?:là\s+)?(?:lỗi|sự\s*cố)\s*tạm\s*thời|"
+    r"not\s+(?:a\s+)?temporary\s+(?:error|issue|outage)",
+    re.I,
+)
+
+
+def is_quota_exhausted_text(txt: str) -> bool:
+    return bool(txt and _QUOTA_EXHAUSTED_RE.search(txt))
+
+
 def is_service_outage_text(txt: str) -> bool:
-    return bool(txt and _SERVICE_OUTAGE_RE.search(txt))
+    if not txt or _QUOTA_EXHAUSTED_RE.search(txt):
+        return False
+    cleaned = _NOT_TEMP_ERR_RE.sub("", txt)
+    return bool(_SERVICE_OUTAGE_RE.search(cleaned))
 
 # Nhận diện phản hồi văn bản kiểu "video đã tạo xong / đính kèm bên dưới" để chờ thẻ <video> kịp dựng trên Chrome
 # khi chạy nhiều luồng (tránh cắt nhầm video vừa render xong thành lỗi "chỉ phản hồi văn bản").

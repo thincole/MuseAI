@@ -262,10 +262,54 @@ def sanitize_ovpn_config(raw_text: str, strip_auth_user_pass: bool = False) -> t
             out_lines.append(f"# [museai-isolated] {raw_line}")
             continue
 
+        # ProtonVPN đặt `tun-mtu 1500` + `mssfix 0` (tắt MSS clamping) khiến đường truyền PPPoE VN (MTU 1492)
+        # bị PMTU blackhole (SSL UNEXPECTED_EOF / TLS handshake timeout / tụt còn 0.15 Mbps) -> ép 1360 an toàn.
+        if cmd == "tun-mtu" and len(parts) >= 2:
+            try:
+                if int(parts[1]) > 1360:
+                    stripped.append(s)
+                    out_lines.append(f"# [museai-isolated] {raw_line}")
+                    out_lines.append("tun-mtu 1360")
+                    continue
+            except ValueError:
+                pass
+
+        if cmd == "mssfix" and len(parts) >= 2 and parts[1] == "0":
+            stripped.append(s)
+            out_lines.append(f"# [museai-isolated] {raw_line}")
+            out_lines.append("mssfix 1320")
+            continue
+
         out_lines.append(raw_line)
 
     if not remotes:
         raise ValueError("File .ovpn không hợp lệ (không tìm thấy dòng 'remote <server> <port>')")
+
+    # Tránh cổng UDP 80 (hay bị nhà mạng VN bóp/ngắt luồng WebSocket dài gây kẹt 600s) nếu file còn nhiều cổng khác
+    non80_remotes = [r for r in remotes if not (len(r.split()) >= 2 and r.split()[1] == "80")]
+    if non80_remotes and len(non80_remotes) < len(remotes):
+        filtered_lines: list[str] = []
+        in_blk: str | None = None
+        for ln in out_lines:
+            if in_blk is not None:
+                filtered_lines.append(ln)
+                mc = _OVPN_INLINE_CLOSE_RE.match(ln)
+                if mc and mc.group(1).lower() == in_blk:
+                    in_blk = None
+                continue
+            mo = _OVPN_INLINE_OPEN_RE.match(ln)
+            if mo:
+                in_blk = mo.group(1).lower()
+                filtered_lines.append(ln)
+                continue
+            sp = ln.strip().split()
+            if len(sp) >= 3 and sp[0].lower() == "remote" and sp[2] == "80":
+                stripped.append(ln.strip())
+                filtered_lines.append(f"# [museai-isolated] {ln}")
+                continue
+            filtered_lines.append(ln)
+        out_lines = filtered_lines
+        remotes = non80_remotes
 
     return "\n".join(out_lines) + "\n", {
         "remotes": remotes,
@@ -297,6 +341,9 @@ def build_openvpn_command(
         "--pull-filter", "ignore", "route-ipv6",
         "--pull-filter", "ignore", "route 0.0.0.0",
         "--pull-filter", "ignore", "route 128.0.0.0",
+        "--pull-filter", "ignore", "tun-mtu",
+        "--tun-mtu", "1360",
+        "--mssfix", "1320",
         "--route", "0.0.0.0", "0.0.0.0", "vpn_gateway", "4000",
         "--route-delay", "0",
         "--verb", "3",
@@ -735,6 +782,7 @@ if ($rDef -and $rDef.NextHop) {{
     if ($firstS.NextHop) {{ $gw = [string]$firstS.NextHop }}
 }}
 Set-NetIPInterface -InterfaceIndex $idx -AddressFamily IPv4 -InterfaceMetric 5000 -AutomaticMetric Disabled -ErrorAction Stop
+Set-NetIPInterface -InterfaceIndex $idx -AddressFamily IPv4 -NlMtuBytes 1360 -ErrorAction SilentlyContinue
 if ($rDef) {{
     Set-NetRoute -InterfaceIndex $idx -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -RouteMetric 4000 -ErrorAction SilentlyContinue
 }} else {{

@@ -1018,13 +1018,15 @@ def _active_gen_stats(slow_threshold_s: float = 150.0) -> tuple[int, int, float]
 
 def _is_muse_service_outage(err_str: str) -> bool:
     s = err_str or ""
-    if "Dịch vụ tạo video Muse.ai đang lỗi" in s:
-        return True
     try:
-        from engine import is_service_outage_text
+        from engine import is_quota_exhausted_text, is_service_outage_text
+        if is_quota_exhausted_text(s):
+            return False
+        if "Dịch vụ tạo video Muse.ai đang lỗi" in s:
+            return True
         return is_service_outage_text(s)
     except Exception:
-        return False
+        return "Dịch vụ tạo video Muse.ai đang lỗi" in s
 
 
 def _classify_fail(err_str: str, refusal: bool = False) -> str:
@@ -1773,10 +1775,7 @@ async def create_video(req: VideoRequest, _=Depends(auth)):
 
     prompt = build_video_prompt(req)
     timeout = req.timeout or CFG.video_timeout
-    task = store.create_task("video", req.prompt)
-    store.update_task(task["id"], api_prompt=prompt)
-
-    store.update_task(task["id"], progress=10)
+    task = store.create_task("video", req.prompt, api_prompt=prompt, progress=10)
 
     def worker():
         store.update_task(task["id"], status="processing", progress=15)
@@ -7581,6 +7580,7 @@ async def _startup():
     # Nếu máy này đã chọn chạy OpenVPN riêng + bật tự kết nối khi mở MuseAI -> tự nối nền
     try:
         import proxy_manager as _pm_boot
+        _pm_boot.register_vpn_reconnect_callback(engine.close_all_sessions)
         threading.Thread(
             target=_pm_boot.auto_connect_saved_ovpn_if_enabled,
             daemon=True,
@@ -7596,6 +7596,12 @@ async def _startup():
         _persist_env("MUSE2API_KEY", new_key)
         log.warning("🔑 API key cũ trống hoặc là key mặc định công khai -> đã tạo key ngẫu nhiên mới và ghi vào .env "
                     "(MUSE2API_KEY). Cập nhật key này cho extension / userscript / client bên ngoài.")
+    if not store.is_hub_client() and CFG.api_key != "test-only":
+        try:
+            from hub_manager import warm_speed_cache_async
+            warm_speed_cache_async()
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Không làm ấm speed cache lúc khởi động: %s", exc)
     asyncio.create_task(_keepalive_loop())
     asyncio.create_task(_maintenance_loop())
 

@@ -5895,12 +5895,20 @@
         appendShopeeLog(`✓ [Luồng ${workerId}] Đã báo cáo hoàn tất Job ID: ${prod.item_id} về Database Shopee.`);
       } catch (ce) {
         appendShopeeLog(`⚠️ [Luồng ${workerId}] Video SP ${prod.item_id} đã lưu xong tại ${finalSavedPath} nhưng báo DB chậm (${ce.message || ce}) -> tự gửi lại nền.`);
-        // Gửi lại 1 lần ở nền để không giữ 'đang lưu/ghép' hay chặn luồng kế tiếp khi DB lag
-        shopeeFetch("/api/shopee/complete", {
-          method: "POST",
-          headers: getHeaders(),
-          body: reportBody
-        }, { preferSameOrigin: true, retries: 1, timeoutMs: 15000 }).catch(() => {});
+        // Gửi lại bền bỉ ở nền (3 lần giãn cách) để không mất báo cáo DB nhưng vẫn không giữ 'đang lưu/ghép'
+        (async () => {
+          for (const waitMs of [3000, 8000, 15000]) {
+            await bgSleep(waitMs);
+            try {
+              const rr = await shopeeFetch("/api/shopee/complete", {
+                method: "POST",
+                headers: getHeaders(),
+                body: reportBody
+              }, { preferSameOrigin: true, retries: 1, timeoutMs: 25000 });
+              if (rr && rr.ok) return;
+            } catch (_) {}
+          }
+        })();
       }
     } else {
       appendShopeeLog(`✓ [Luồng ${workerId}] Hoàn tất xuất video cho Link Shopee: ${prod.item_id} (Lưu tại: ${finalSavedPath})`);
