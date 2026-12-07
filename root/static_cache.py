@@ -333,6 +333,7 @@ class ShardStaticCache:
         self._stop = False
         self._reader_thread: threading.Thread | None = None
         self._session_proxy: dict[str, str | None] = {}
+        self._target_to_sid: dict[str, str] = {}
 
     def _ensure_connected(self) -> bool:
         if self._stop:
@@ -387,6 +388,7 @@ class ShardStaticCache:
                 ev.set()
             self._pending.clear()
         self._session_proxy.clear()
+        self._target_to_sid.clear()
 
     def _send_cmd(self, method: str, params: dict | None = None,
                   session_id: str | None = None, wait: bool = False, timeout: float = 4.0) -> dict | None:
@@ -503,9 +505,13 @@ class ShardStaticCache:
                 except Exception:  # noqa: BLE001
                     self._continue(sid, rid)
             elif method == "Target.detachedFromTarget":
-                sid = (msg.get("params") or {}).get("sessionId")
+                params = msg.get("params") or {}
+                sid = params.get("sessionId")
+                tid = params.get("targetId")
                 if sid:
                     self._session_proxy.pop(sid, None)
+                if tid and self._target_to_sid.get(tid) == sid:
+                    self._target_to_sid.pop(tid, None)
 
         with self._connect_lock:
             if self._ws is ws:
@@ -525,6 +531,7 @@ class ShardStaticCache:
         if not sid:
             return False
         self._session_proxy[sid] = proxy_url
+        self._target_to_sid[target_id] = sid
         en = self._send_cmd(
             "Fetch.enable",
             {"patterns": FETCH_PATTERNS},
@@ -534,8 +541,23 @@ class ShardStaticCache:
         )
         if not en or "error" in en:
             self._session_proxy.pop(sid, None)
+            self._target_to_sid.pop(target_id, None)
             return False
         return True
+
+    def detach_target(self, target_id: str) -> None:
+        """Gỡ session Fetch khỏi target trước khi đóng BrowserContext để không giữ renderer."""
+        if not target_id:
+            return
+        sid = self._target_to_sid.pop(target_id, None)
+        if not sid:
+            return
+        self._session_proxy.pop(sid, None)
+        try:
+            self._send_cmd("Fetch.disable", {}, session_id=sid, wait=False)
+            self._send_cmd("Target.detachFromTarget", {"sessionId": sid}, wait=False)
+        except Exception:  # noqa: BLE001
+            pass
 
     def close(self) -> None:
         self._stop = True

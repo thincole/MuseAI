@@ -430,15 +430,16 @@ def _auto_chrome_instances(tabs_per_chrome: int = 25) -> int:
 
 
 def _auto_max_idle_sessions() -> int:
-    """Tự co giãn số tab ấm giữ sẵn trong RAM theo tổng RAM máy (tránh 100-150 luồng phải mở tab lạnh liên tục)."""
+    """Tự co giãn số tab ấm giữ sẵn trong RAM theo tổng RAM máy.
+    Từ khi có StaticCache (mở tab mới ~0.5s), không cần giữ 36-64 tab rảnh ngốn CPU nền."""
     total_gb = _detect_total_ram_gb()
     if total_gb >= 96.0:
-        return 64
-    if total_gb >= 48.0:
-        return 36
-    if total_gb >= 24.0:
         return 24
-    return 16
+    if total_gb >= 48.0:
+        return 16
+    if total_gb >= 24.0:
+        return 12
+    return 8
 
 
 def _find_free_cdp_port(preferred: int) -> int:
@@ -469,6 +470,7 @@ class _ChromeShard:
         self.start_lock = threading.Lock()
         self.active_contexts = 0
         self.last_active_at = time.time()
+        self.started_at = 0.0
         self._log = None
         self._data_dir = ""
         self._static_cache = None
@@ -492,11 +494,24 @@ class _ChromeShard:
             log.debug("StaticCache attach skipped on shard #%d: %s", self.index, exc)
             return False
 
+    def detach_static_cache(self, target_id: str | None) -> None:
+        if not target_id or self._static_cache is None:
+            return
+        try:
+            self._static_cache.detach_target(target_id)
+        except Exception:  # noqa: BLE001
+            pass
+
     def debug_url(self) -> str:
         return f"http://127.0.0.1:{self.cdp_port}/json/version"
 
     def is_running(self) -> bool:
-        return bool(self.browser is not None and (self.proc is None or self.proc.poll() is None))
+        if self.browser is None:
+            return False
+        ws = getattr(self.browser, "ws", None)
+        if ws is not None and not getattr(ws, "connected", True):
+            return False
+        return bool(self.proc is None or self.proc.poll() is None)
 
     def start(self, cfg, allow_orphan_kill: bool = False, kill_fn=None):
         with self.start_lock:
@@ -525,6 +540,12 @@ class _ChromeShard:
                     if v and "webSocketDebuggerUrl" in v:
                         self.browser = CDP(v["webSocketDebuggerUrl"], timeout=180)
                         self.last_active_at = time.time()
+                        self.started_at = self.last_active_at
+                        # Dọn sạch toàn bộ BrowserContext mồ côi còn sót từ tiến trình app trước khi restart
+                        purged = self.purge_orphan_contexts(keep_bc_ids=set(), force_all=True)
+                        if purged:
+                            log.info("🧹 [Multi-Chrome] Đã dọn %d BrowserContext mồ côi khi nối lại Chrome Shard #%d (:%d)",
+                                     purged, self.index, self.cdp_port)
                         return
                 except Exception:
                     pass
@@ -573,7 +594,7 @@ class _ChromeShard:
                 "--disable-blink-features=AutomationControlled",
                 "--webrtc-ip-handling-policy=disable_non_proxied_udp",
                 "--force-webrtc-ip-handling-policy",
-                "--disable-features=IsolateOrigins,site-per-process",
+                "--disable-features=IsolateOrigins,site-per-process,WebUIOmniboxPopup,OmniboxPopupWebUI,WebUIInProcessResourceLoading,TopChromeWebUI,WebUIOmniboxAimPopup,OmniboxAimPopup,WebUIOmniboxFullPopup,AimEnabled,OmniboxPopupAim,ContextualSearchbox,Composebox",
                 "--lang=en-US,en",
                 "--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
                 "about:blank",
@@ -601,6 +622,7 @@ class _ChromeShard:
                     self.browser = CDP(v["webSocketDebuggerUrl"], timeout=180)
                     self.active_contexts = 0
                     self.last_active_at = time.time()
+                    self.started_at = self.last_active_at
                     log.info("🚀 [Multi-Chrome] Đã khởi động Chrome Shard #%d trên CDP :%d (profile: %s)",
                              self.index, self.cdp_port, os.path.basename(self.profile_dir))
                     return
@@ -628,15 +650,61 @@ class _ChromeShard:
             self.last_active_at = time.time()
             return bc_id, target_id
 
-    def dispose_context(self, bc_id: str) -> None:
+    def dispose_context(self, bc_id: str, target_id: str | None = None) -> None:
+        if target_id:
+            self.detach_static_cache(target_id)
         with self.lock:
             self.active_contexts = max(0, self.active_contexts - 1)
             self.last_active_at = time.time()
             if self.browser and bc_id:
                 try:
-                    self.browser.send("Target.disposeBrowserContext", {"browserContextId": bc_id})
-                except Exception:
-                    pass
+                    self.browser.send("Target.disposeBrowserContext", {"browserContextId": bc_id}, timeout=10)
+                except CDPError as exc:
+                    log.debug("disposeBrowserContext #%d (%s): %s", self.index, bc_id[:8], exc)
+                    if "đã ngắt" in str(exc):
+                        self.browser = None
+                        self.active_contexts = 0
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("disposeBrowserContext #%d (%s): %s", self.index, bc_id[:8], exc)
+
+    def purge_orphan_contexts(self, keep_bc_ids: set[str], force_all: bool = False) -> int:
+        """Tự động quét và hủy mọi BrowserContext mồ côi trên Chrome Shard (không nằm trong pool và
+        không có target đang attached) để chống rò rỉ renderer/RAM khi chạy dài ngày hoặc sau restart."""
+        disposed = 0
+        with self.lock:
+            if not self.browser:
+                return 0
+            try:
+                res_bc = self.browser.send("Target.getBrowserContexts", timeout=10)
+                ctxs = list((res_bc.get("result") or {}).get("browserContextIds") or [])
+                attached_bcs: set[str] = set()
+                if not force_all and ctxs:
+                    res_t = self.browser.send("Target.getTargets", timeout=10)
+                    for t in (res_t.get("result") or {}).get("targetInfos") or []:
+                        if t.get("attached") and t.get("browserContextId"):
+                            attached_bcs.add(t["browserContextId"])
+                for bc in ctxs:
+                    if not force_all and (bc in keep_bc_ids or bc in attached_bcs):
+                        continue
+                    try:
+                        self.browser.send("Target.disposeBrowserContext", {"browserContextId": bc}, timeout=10)
+                        disposed += 1
+                    except CDPError as exc:
+                        if "đã ngắt" in str(exc):
+                            self.browser = None
+                            self.active_contexts = 0
+                            return disposed
+                    except Exception:  # noqa: BLE001
+                        pass
+                # Đồng bộ lại bộ đếm active_contexts theo đúng số context thật trên Chrome
+                self.active_contexts = max(0, len(ctxs) - disposed)
+            except CDPError as exc:
+                if "đã ngắt" in str(exc):
+                    self.browser = None
+                    self.active_contexts = 0
+            except Exception:  # noqa: BLE001
+                pass
+        return disposed
 
     def stop(self) -> None:
         import sys
@@ -700,13 +768,60 @@ class MuseEngine:
         self._session_pool: dict[str, "MuseWorkerSession"] = {}
         self.max_jobs_per_account = 1
         self._pool_lock = threading.Lock()
+        self._inflight_bc_ids: set[str] = set()
+        self._last_orphan_sweep_ts = 0.0
+        self._watchdog_started = False
         self.proc_started_at = time.time()
         self.browser_ttl_seconds = int(getattr(cfg, "browser_ttl_seconds", 1800))
         self.browser_max_tasks = int(getattr(cfg, "browser_max_tasks", 5))
         cfg_idle = int(getattr(cfg, "browser_max_idle_sessions", 0) or 0)
         self.browser_max_idle_sessions = cfg_idle if cfg_idle > 0 else _auto_max_idle_sessions()
-        self.browser_idle_timeout_seconds = max(30, int(getattr(cfg, "browser_idle_timeout_seconds", 300)))
+        self.browser_idle_timeout_seconds = max(30, int(getattr(cfg, "browser_idle_timeout_seconds", 120)))
         os.makedirs(cfg.profile_dir, exist_ok=True)
+
+    def _ensure_health_watchdog(self) -> None:
+        """Luồng nền tự động dọn tab rảnh và BrowserContext mồ côi mỗi 120s (chạy kể cả khi UI tắt/nhàn rỗi)."""
+        with self._pool_lock:
+            if self._watchdog_started:
+                return
+            self._watchdog_started = True
+
+        def _loop():
+            while True:
+                time.sleep(120.0)
+                try:
+                    self.evict_idle_sessions()
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    self.purge_orphan_contexts(min_interval_s=90.0)
+                except Exception:  # noqa: BLE001
+                    pass
+
+        threading.Thread(target=_loop, daemon=True, name="chrome-health-watchdog").start()
+
+    def purge_orphan_contexts(self, min_interval_s: float = 120.0) -> int:
+        """Quét toàn bộ Chrome Shard đang chạy để hủy BrowserContext mồ côi (attached=False & ngoài pool)."""
+        now = time.time()
+        if min_interval_s > 0 and (now - getattr(self, "_last_orphan_sweep_ts", 0.0)) < min_interval_s:
+            return 0
+        self._last_orphan_sweep_ts = now
+        with self._pool_lock:
+            keep = {s.bc_id for s in self._session_pool.values() if getattr(s, "bc_id", None)}
+            keep |= set(getattr(self, "_inflight_bc_ids", ()))
+        with self._shards_lock:
+            shards = [s for s in self._shards if s.is_running()]
+        total = 0
+        for sh in shards:
+            try:
+                n = sh.purge_orphan_contexts(keep_bc_ids=keep, force_all=False)
+                if n:
+                    total += n
+                    log.info("🧹 [Auto-GC] Đã hủy %d BrowserContext mồ côi trên Chrome Shard #%d (:%d)",
+                             n, sh.index, sh.cdp_port)
+            except Exception:  # noqa: BLE001
+                pass
+        return total
 
     # ---------------- 浏览器生命周期 (Multi-Chrome Pool) ----------------
     def _debug_url(self):
@@ -719,6 +834,7 @@ class MuseEngine:
         self._log = s0._log
 
     def start(self):
+        self._ensure_health_watchdog()
         s0 = self._shards[0]
         if s0.is_running():
             self._sync_primary_refs()
@@ -2567,7 +2683,11 @@ class MuseEngine:
         log.info("🛡️ [Worker/Session] Đã tạo Browser Context #%s trên Chrome #%d (:%d) cho TK %s (Proxy: %s, Forwarder: %s, TTL: %ds, Max Tasks: %d)",
                  bc_id, shard.index, shard.cdp_port, account_id, proxy_str or "Direct", forwarder_port or "None", ttl_seconds, max_tasks)
 
+        with self._pool_lock:
+            self._inflight_bc_ids.add(bc_id)
+
         ws_url = f"ws://127.0.0.1:{shard.cdp_port}/devtools/page/{target_id}"
+        page: CDP | None = None
         try:
             page = CDP(ws_url, timeout=180)
             # Chỉ bật Page (cần cho script chống phát hiện). KHÔNG bật Network/Runtime: code không dùng sự kiện của chúng,
@@ -2581,17 +2701,24 @@ class MuseEngine:
                 target_id,
                 proxy_url=f"http://127.0.0.1:{forwarder_port}" if forwarder_port else None,
             )
-        except Exception:
-            shard.dispose_context(bc_id)
-            raise
 
-        if BROWSER_MANAGES_VM:
-            browser_cookies = {k: v for k, v in cookies.items() if k not in _BROWSER_SKIP_COOKIES}
-            log.info("🧪 [Worker/VM] TK %s: trình duyệt tự kết nối VM (không bơm hatch_gw, không wake từ Python)", account_id)
-        else:
-            browser_cookies = cookies
-        self._apply_cookies(page, browser_cookies, expires)
-        page.send("Page.navigate", {"url": "https://muse.ai/thread/new"})
+            if BROWSER_MANAGES_VM:
+                browser_cookies = {k: v for k, v in cookies.items() if k not in _BROWSER_SKIP_COOKIES}
+                log.info("🧪 [Worker/VM] TK %s: trình duyệt tự kết nối VM (không bơm hatch_gw, không wake từ Python)", account_id)
+            else:
+                browser_cookies = cookies
+            self._apply_cookies(page, browser_cookies, expires)
+            page.send("Page.navigate", {"url": "https://muse.ai/thread/new"})
+        except Exception:
+            if page is not None:
+                try:
+                    page.close()
+                except Exception:
+                    pass
+            shard.dispose_context(bc_id, target_id=target_id)
+            with self._pool_lock:
+                self._inflight_bc_ids.discard(bc_id)
+            raise
 
         ready = False
         t_start_nav = time.time()
@@ -2599,70 +2726,82 @@ class MuseEngine:
         early_err: Exception | None = None
         wrong_seen_at = 0.0
         hydrating_since = 0.0
-        while time.time() < t_deadline:
-            time.sleep(0.25)
-            try:
-                st = page.js(
-                    "(function(){"
-                    "var ta=document.querySelector('textarea');"
-                    "if(ta){"
-                    "  var inp=document.querySelector('input[type=\"file\"]');"
-                    "  var el=inp||ta;"
-                    "  var ks=Object.keys(el);"
-                    "  for(var i=0;i<ks.length;i++){if(ks[i].indexOf('__react')===0)return 'ready';}"
-                    "  if(document.readyState==='complete')return 'ready';"
-                    "  return 'hydrating';"
-                    "}"
-                    "var t=(document.body&&document.body.innerText)||'';"
-                    "if(/Muse is disconnected|disconnected Muse to protect/i.test(t))return 'disconnected';"
-                    "if(/(^|[.])instagram[.]com$/i.test(location.hostname)||/redirect-cycle/i.test(location.href))return 'login';"
-                    "if(document.readyState==='complete'&&/log in|sign in|create an account|continue with instagram|登录/i.test(t))return 'login';"
-                    "if(/Something went wrong/i.test(t))return 'wrong';"
-                    "return '';})()"
-                ) or ""
-                if st == "ready":
-                    ready = True
-                    break
-                if st == "hydrating":
-                    if hydrating_since == 0.0:
-                        hydrating_since = time.time()
-                    elif (time.time() - hydrating_since) >= 20.0:
-                        # Dự phòng nếu Muse đổi framework không còn khóa __react*
+        try:
+            while time.time() < t_deadline:
+                time.sleep(0.25)
+                try:
+                    st = page.js(
+                        "(function(){"
+                        "var ta=document.querySelector('textarea');"
+                        "if(ta){"
+                        "  var inp=document.querySelector('input[type=\"file\"]');"
+                        "  var el=inp||ta;"
+                        "  var ks=Object.keys(el);"
+                        "  for(var i=0;i<ks.length;i++){if(ks[i].indexOf('__react')===0)return 'ready';}"
+                        "  if(document.readyState==='complete')return 'ready';"
+                        "  return 'hydrating';"
+                        "}"
+                        "var t=(document.body&&document.body.innerText)||'';"
+                        "if(/Muse is disconnected|disconnected Muse to protect/i.test(t))return 'disconnected';"
+                        "if(/(^|[.])instagram[.]com$/i.test(location.hostname)||/redirect-cycle/i.test(location.href))return 'login';"
+                        "if(document.readyState==='complete'&&/log in|sign in|create an account|continue with instagram|登录/i.test(t))return 'login';"
+                        "if(/Something went wrong/i.test(t))return 'wrong';"
+                        "return '';})()"
+                    ) or ""
+                    if st == "ready":
                         ready = True
                         break
-                    continue
-                if st == "disconnected":
-                    err = MuseAccountDisconnectedError(
-                        'Muse đã ngắt kết nối TK này ("Muse is disconnected" — Muse khoá bảo vệ, cần gửi ticket cho Muse để mở lại)')
-                    err.kind = "disconnected"
-                    early_err = err
-                    break
-                if st == "login" and (time.time() - t_start_nav) >= 2.5:
-                    err = MuseAccountDisconnectedError(
-                        'Phiên TK hết hạn: Muse yêu cầu đăng nhập lại (Instagram/Login) — cần lấy cookie mới cho TK này')
-                    err.kind = "login"
-                    early_err = err
-                    break
-                if st == "wrong":
-                    if wrong_seen_at == 0.0:
-                        wrong_seen_at = time.time()
-                    elif (time.time() - wrong_seen_at) >= 3.0:
+                    if st == "hydrating":
+                        if hydrating_since == 0.0:
+                            hydrating_since = time.time()
+                        elif (time.time() - hydrating_since) >= 20.0:
+                            # Dự phòng nếu Muse đổi framework không còn khóa __react*
+                            ready = True
+                            break
+                        continue
+                    if st == "disconnected":
                         err = MuseAccountDisconnectedError(
-                            'Trang Muse của TK này báo "Something went wrong / Try again" (phiên TK hỏng hoặc bị Muse cản)')
-                        err.kind = "wrong"
+                            'Muse đã ngắt kết nối TK này ("Muse is disconnected" — Muse khoá bảo vệ, cần gửi ticket cho Muse để mở lại)')
+                        err.kind = "disconnected"
                         early_err = err
                         break
-                else:
-                    wrong_seen_at = 0.0
+                    if st == "login" and (time.time() - t_start_nav) >= 2.5:
+                        err = MuseAccountDisconnectedError(
+                            'Phiên TK hết hạn: Muse yêu cầu đăng nhập lại (Instagram/Login) — cần lấy cookie mới cho TK này')
+                        err.kind = "login"
+                        early_err = err
+                        break
+                    if st == "wrong":
+                        if wrong_seen_at == 0.0:
+                            wrong_seen_at = time.time()
+                        elif (time.time() - wrong_seen_at) >= 3.0:
+                            err = MuseAccountDisconnectedError(
+                                'Trang Muse của TK này báo "Something went wrong / Try again" (phiên TK hỏng hoặc bị Muse cản)')
+                            err.kind = "wrong"
+                            early_err = err
+                            break
+                    else:
+                        wrong_seen_at = 0.0
+                except Exception:
+                    pass
+        except Exception:
+            try:
+                page.close()
             except Exception:
                 pass
+            shard.dispose_context(bc_id, target_id=target_id)
+            with self._pool_lock:
+                self._inflight_bc_ids.discard(bc_id)
+            raise
 
         if not ready:
             try:
                 page.close()
             except Exception:
                 pass
-            shard.dispose_context(bc_id)
+            shard.dispose_context(bc_id, target_id=target_id)
+            with self._pool_lock:
+                self._inflight_bc_ids.discard(bc_id)
             if early_err is not None:
                 raise early_err
             raise MuseVMUnavailableError("Khởi tạo trang muse.ai cho worker thất bại hoặc timeout")
@@ -2671,6 +2810,8 @@ class MuseEngine:
                                  proxy_str=proxy_str, forwarder_port=forwarder_port,
                                  ttl_seconds=ttl_seconds, max_tasks=max_tasks, shard=shard)
         sess.open_seconds = round(max(0.0, time.time() - t_start_nav), 2)
+        with self._pool_lock:
+            self._inflight_bc_ids.discard(bc_id)
         return sess
 
     def _pool_condition(self) -> threading.Condition:
@@ -2920,17 +3061,28 @@ class MuseEngine:
             else:
                 _close_batch(evicted)
 
-        # Tự tắt các Chrome Shard phụ (#1, #2...) nếu rảnh trắng quá 10 phút để trả lại RAM nền cho hệ thống
+        # Định kỳ (mỗi 120s) tự quét và hủy BrowserContext mồ côi trên các Chrome Shard
+        try:
+            self.purge_orphan_contexts(min_interval_s=120.0)
+        except Exception:  # noqa: BLE001
+            pass
+
+        # Tự tắt các Chrome Shard phụ (#1, #2...) nếu rảnh trắng quá 5 phút (hoặc chạy >6h khi rảnh trắng) để trả RAM
         idle_shards: list[_ChromeShard] = []
         with self._pool_lock:
             referenced_shards = {getattr(s, "shard", None) for s in self._session_pool.values()}
+            has_inflight = bool(getattr(self, "_inflight_bc_ids", None))
         with self._shards_lock:
             for sh in self._shards[1:]:
-                if sh.is_running() and sh.active_contexts <= 0 and sh not in referenced_shards and (now - sh.last_active_at) >= 600.0:
+                if not sh.is_running() or sh.active_contexts > 0 or sh in referenced_shards or has_inflight:
+                    continue
+                idle_for = now - sh.last_active_at
+                uptime = (now - sh.started_at) if sh.started_at > 0 else 0.0
+                if idle_for >= 300.0 or (uptime >= 21600.0 and idle_for >= 60.0):
                     idle_shards.append(sh)
         for sh in idle_shards:
             try:
-                log.info("🧹 [Multi-Chrome] Tắt Chrome Shard #%d (rảnh quá 10 phút) để giải phóng RAM", sh.index)
+                log.info("🧹 [Multi-Chrome] Tắt Chrome Shard #%d (rảnh / quá 6h) để giải phóng RAM", sh.index)
                 sh.stop()
             except Exception:  # noqa: BLE001
                 pass
@@ -3291,7 +3443,7 @@ class MuseWorkerSession:
         shard = getattr(self, "shard", None)
         try:
             if shard is not None:
-                shard.dispose_context(self.bc_id)
+                shard.dispose_context(self.bc_id, target_id=self.target_id)
             else:
                 with self.engine._browser_lock:
                     self.engine.browser.send('Target.disposeBrowserContext', {'browserContextId': self.bc_id})

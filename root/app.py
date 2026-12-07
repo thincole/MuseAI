@@ -4610,10 +4610,10 @@ class SmartThreadController:
         shopee_engine.apply_dynamic_ffmpeg_throttle(cpu_pct)
         ff_st = shopee_engine.get_ffmpeg_status()
 
-        # Tự dọn tab Chrome rảnh khi RAM cao (>=80% hoặc trống <6GB) hoặc vượt hạn rảnh để chống phình 200+ tab
+        # Tự dọn tab Chrome rảnh khi RAM/CPU cao (>=80% RAM, trống <6GB hoặc >=88% CPU) hoặc vượt hạn rảnh để chống phình tab
         if hasattr(engine, "evict_idle_sessions"):
             try:
-                if ram_used_pct >= 80.0 or ram_avail_gb < 6.0:
+                if ram_used_pct >= 80.0 or ram_avail_gb < 6.0 or cpu_pct >= 88.0:
                     engine.evict_idle_sessions(max_idle=0)
                 else:
                     engine.evict_idle_sessions()

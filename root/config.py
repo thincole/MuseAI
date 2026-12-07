@@ -137,7 +137,7 @@ class Config:
     browser_ttl_seconds: int = field(default_factory=lambda: int(_env("MUSE2API_BROWSER_TTL", "1800")))
     browser_max_tasks: int = field(default_factory=lambda: int(_env("MUSE2API_BROWSER_MAX_TASKS", "6")))
     browser_max_idle_sessions: int = field(default_factory=lambda: int(_env("MUSE2API_MAX_IDLE_SESSIONS", "0")))
-    browser_idle_timeout_seconds: int = field(default_factory=lambda: int(_env("MUSE2API_IDLE_SESSION_TTL", "300")))
+    browser_idle_timeout_seconds: int = field(default_factory=lambda: int(_env("MUSE2API_IDLE_SESSION_TTL", "120")))
     browser_process_ttl_seconds: int = field(default_factory=lambda: int(_env("MUSE2API_PROCESS_TTL", "7200")))
     # Multi-Chrome Pool: 0 = tự động chọn số tiến trình Chrome theo RAM/CPU (tối đa 8 Chrome trên máy >=96GB, mỗi Chrome ~25 tab)
     chrome_instances: int = field(default_factory=lambda: int(_env("MUSE2API_CHROME_INSTANCES", "0")))
