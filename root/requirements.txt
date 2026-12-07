@@ -14,8 +14,11 @@ pythonnet>=3.0.0
 DrissionPage>=4.0.0
 PyQt6>=6.6.0
 
-# Shopee Scraper
-curl_cffi>=0.7.0
+# Shopee Scraper & Zero-Chrome Noise Gateway
+curl_cffi>=0.17.0
+noiseprotocol>=0.3.1
+protobuf>=7.36.2
+muse-cli @ https://github.com/nikships/muse-cli/archive/65a8e24.zip
 
 # Database (kiểm tra SP trùng / trạng thái trên PostgreSQL)
 psycopg2-binary>=2.9.9

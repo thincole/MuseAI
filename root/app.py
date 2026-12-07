@@ -88,7 +88,266 @@ app.include_router(hub_router, prefix="/api/hub", tags=["Account Hub"])
 # nên bắt buộc Bearer key giống /admin/*. Đặt ở middleware để endpoint mới thêm sau cũng được bảo vệ.
 # QUAN TRỌNG: Đăng ký _require_key_for_internal_api TRƯỚC CORSMiddleware để CORSMiddleware bọc ngoài cùng
 # (mọi phản hồi 401/403/500 vẫn có đủ Access-Control-Allow-Origin, tránh cross-origin 127.0.0.x bị biến thành 'Failed to fetch').
-_PROTECTED_PREFIXES = ("/api/shopee/", "/api/proxy/", "/api/browser/")
+_PROTECTED_PREFIXES = ("/api/shopee/", "/api/proxy/", "/api/browser/", "/api/engine/")
+
+
+# ------------------------- Noise Engine Mode (Zero-Chrome) -------------------------
+VALID_ENGINE_MODES = ("noise", "noise_roi_chrome", "chrome")
+_ENGINE_MODE_FILE = os.path.join(CFG.data_dir, "engine_mode.json")
+_ENGINE_MODE_LOCK = threading.Lock()
+_ENGINE_MODE_CACHE: str | None = None
+
+try:
+    import noise_backend as _noise_mod
+    _NOISE_AVAILABLE = True
+    _NOISE_IMPORT_ERR = ""
+except Exception as _n_exc:
+    _noise_mod = None
+    _NOISE_AVAILABLE = False
+    _NOISE_IMPORT_ERR = f"{type(_n_exc).__name__}: {_n_exc}"
+
+
+class _NoiseFallbackableError(MuseGenerationError):
+    """Lỗi tạm thời / hết giờ ở đường Noise — ở chế độ `noise_roi_chrome` sẽ tự lùi sang Chrome."""
+
+
+def _normalize_engine_mode(val: str | None) -> str:
+    s = str(val or "").strip().lower()
+    if s in VALID_ENGINE_MODES:
+        return s
+    return "noise" if _NOISE_AVAILABLE else "chrome"
+
+
+def get_engine_mode() -> str:
+    global _ENGINE_MODE_CACHE
+    with _ENGINE_MODE_LOCK:
+        if _ENGINE_MODE_CACHE is not None:
+            return _ENGINE_MODE_CACHE
+        mode = None
+        if os.path.isfile(_ENGINE_MODE_FILE):
+            try:
+                with open(_ENGINE_MODE_FILE, encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    mode = data.get("mode")
+            except Exception:
+                mode = None
+        if not mode:
+            mode = CFG.engine_mode
+        _ENGINE_MODE_CACHE = _normalize_engine_mode(mode)
+        if _ENGINE_MODE_CACHE in ("noise", "noise_roi_chrome") and not _NOISE_AVAILABLE:
+            _ENGINE_MODE_CACHE = "chrome"
+        return _ENGINE_MODE_CACHE
+
+
+def set_engine_mode(mode: str) -> str:
+    global _ENGINE_MODE_CACHE
+    m = str(mode or "").strip().lower()
+    if m not in VALID_ENGINE_MODES:
+        raise ValueError(f"Chế độ engine không hợp lệ: {mode!r} (chỉ hỗ trợ {VALID_ENGINE_MODES})")
+    if m in ("noise", "noise_roi_chrome") and not _NOISE_AVAILABLE:
+        raise RuntimeError(f"Chưa cài gói Noise (muse-cli/noiseprotocol/protobuf): {_NOISE_IMPORT_ERR}")
+    with _ENGINE_MODE_LOCK:
+        _ENGINE_MODE_CACHE = m
+        os.makedirs(CFG.data_dir, exist_ok=True)
+        tmp = _ENGINE_MODE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"mode": m, "updated_at": int(time.time())}, f, indent=2)
+        os.replace(tmp, _ENGINE_MODE_FILE)
+    log.info("⚡ [Engine Mode] Đã chuyển sang chế độ: %s", m)
+    return m
+
+
+def _format_proxy_url(p_str: str | None) -> str | None:
+    if not p_str:
+        return None
+    try:
+        import proxy_manager
+        parsed = proxy_manager.parse_proxy_str(p_str)
+        if not parsed:
+            return p_str if "://" in p_str else f"http://{p_str}"
+        host, port = parsed["host"], int(parsed["port"])
+        user, pwd = parsed.get("user") or "", parsed.get("pass") or ""
+        if host in ("127.0.0.1", "localhost") and not user:
+            return f"http://{host}:{port}"
+        if user:
+            from urllib.parse import quote
+            return f"http://{quote(user, safe='')}:{quote(pwd, safe='')}@{host}:{port}"
+        return f"http://{host}:{port}"
+    except Exception:
+        return p_str if "://" in p_str else f"http://{p_str}"
+
+
+def _resolve_noise_proxy(cur_acc: dict, rotate: bool = False) -> str | None:
+    """Trả về URL proxy HTTP/SOCKS cho Noise (hoặc None khi tắt Proxy / dùng HMA toàn máy).
+    Khi `rotate=True` (nối lại sau khi proxy cũ rớt tunnel/407/56), xoay sang proxy khác trong pool."""
+    try:
+        import proxy_manager
+        import random
+        if not proxy_manager.is_proxy_enabled():
+            return None
+        acc_id = cur_acc.get("id") or ""
+        pool = proxy_manager.get_cached_proxy_pool() or proxy_manager.get_manual_proxies() or []
+        if rotate and len(pool) > 1:
+            return _format_proxy_url(random.choice(pool))
+        p_str = None
+        if cur_acc.get("_from_hub"):
+            if pool:
+                idx = int(hashlib.md5(acc_id.encode("utf-8")).hexdigest()[:8], 16) % len(pool)
+                p_str = pool[idx]
+            elif cur_acc.get("proxy"):
+                p_str = cur_acc.get("proxy")
+        else:
+            if acc_id:
+                p_str = proxy_manager.ensure_alive_proxy_for_account(acc_id)
+            if not p_str and pool:
+                idx = int(hashlib.md5(acc_id.encode("utf-8")).hexdigest()[:8], 16) % len(pool)
+                p_str = pool[idx]
+        return _format_proxy_url(p_str)
+    except Exception as exc:
+        log.warning("⚠️ [Noise Proxy] Không xác định được proxy cho TK %s: %s", cur_acc.get("id"), exc)
+        return None
+
+
+def _map_noise_error(exc: Exception) -> Exception:
+    if _noise_mod is None or not isinstance(exc, _noise_mod.MuseLoi):
+        return _NoiseFallbackableError(f"Noise lỗi không xác định: {exc}")
+    loai = exc.loai
+    msg = str(exc)
+    if loai == "phien":
+        return MuseAuthError(f"HTTP {exc.ma_http or 401} Noise ({msg})")
+    if loai == "het_han_muc":
+        return MuseGenerationError(f"Tài khoản đã hết hạn ngạch video 24h ({msg})")
+    if loai == "vung":
+        return MuseGenerationError(f"403 Region Blocked ({msg})")
+    if loai == "qua_tai":
+        return MuseGenerationError(f"Dịch vụ tạo video Muse.ai đang lỗi/quá tải tạm thời: {msg}")
+    if loai == "tu_choi":
+        return MuseGenerationError(f"Muse chỉ phản hồi văn bản: {msg}")
+    if loai == "het_gio":
+        return _NoiseFallbackableError(f"Hết thời gian chờ tạo (Noise): {msg}")
+    return _NoiseFallbackableError(f"Noise tạm lỗi ({loai}): {msg}")
+
+
+def _run_noise_generation(
+    cur_acc: dict,
+    prompt: str,
+    kind: str,
+    timeout: int,
+    on_progress=None,
+    reference_image: str | None = None,
+) -> dict:
+    if not _NOISE_AVAILABLE or _noise_mod is None:
+        raise _NoiseFallbackableError(f"Noise backend chưa sẵn sàng: {_NOISE_IMPORT_ERR}")
+    cookie = _noise_mod.cookie_tu_tai_khoan(cur_acc)
+    if not cookie:
+        raise MuseAuthError("Thiếu cookie hatch_sess — cần lấy lại cookie mới")
+    proxy = _resolve_noise_proxy(cur_acc, rotate=False)
+    proxy_getter = lambda retry=False: _resolve_noise_proxy(cur_acc, rotate=bool(retry))
+    ref_pair = _noise_mod.parse_reference_image(reference_image, proxy=proxy) if reference_image else None
+    t_noise0 = time.monotonic()
+    _prog_val = [25]
+
+    def _noise_prog(_msg=None):
+        if not on_progress:
+            return
+        try:
+            if isinstance(_msg, (int, float)):
+                pct = int(_msg)
+            else:
+                pct = min(92, max(_prog_val[0] + 8, int(25 + (time.monotonic() - t_noise0) * 0.9)))
+            _prog_val[0] = max(_prog_val[0], min(95, pct))
+            on_progress(_prog_val[0])
+        except Exception:
+            pass
+
+    try:
+        if kind == "video":
+            name = f"{uuid.uuid4().hex}.mp4"
+            dst = os.path.join(CFG.media_dir, name)
+            # Trần chờ 210s cho Noise video (video khỏe 45–110s; không để luồng treo 600s khi VM đứng)
+            noise_timeout = min(210.0, max(30.0, float(timeout)))
+            kq = _noise_mod.tao_video(
+                cookie,
+                prompt,
+                dst,
+                anh_tham_chieu=ref_pair,
+                timeout=noise_timeout,
+                proxy=proxy,
+                proxy_getter=proxy_getter,
+                on_progress=_noise_prog if on_progress else None,
+            )
+            return {
+                "path": str(kq.duong),
+                "filename": name,
+                "size": kq.kich_thuoc,
+                "ext": ".mp4",
+                "mime": "video/mp4",
+                "kind": "video",
+                "via": "noise",
+                "cpu_s": kq.cpu_s,
+                "wall_s": kq.giay,
+                "vm_id": kq.vm_id,
+            }
+        kq = _noise_mod.tao_anh(
+            cookie,
+            prompt,
+            anh_tham_chieu=ref_pair,
+            timeout=min(150.0, max(30.0, float(timeout))),
+            proxy=proxy,
+            proxy_getter=proxy_getter,
+            on_progress=_noise_prog if on_progress else None,
+        )
+        ext_map = {"webp": ".webp", "png": ".png", "jpg": ".jpg", "jpeg": ".jpg"}
+        ext = ext_map.get((kq.dinh_dang or "").lower(), ".webp")
+        mime_map = {".webp": "image/webp", ".png": "image/png", ".jpg": "image/jpeg"}
+        name = f"{uuid.uuid4().hex}{ext}"
+        dst = os.path.join(CFG.media_dir, name)
+        with open(dst, "wb") as f:
+            f.write(kq.data)
+        return {
+            "path": dst,
+            "filename": name,
+            "size": len(kq.data),
+            "ext": ext,
+            "mime": mime_map.get(ext, "image/webp"),
+            "kind": "image",
+            "via": "noise",
+            "w": kq.rong,
+            "h": kq.cao,
+            "cpu_s": kq.cpu_s,
+            "wall_s": kq.giay,
+        }
+    except Exception as exc:
+        raise _map_noise_error(exc) from None
+
+
+@app.get("/api/engine/mode")
+def api_get_engine_mode():
+    return {
+        "mode": get_engine_mode(),
+        "valid_modes": list(VALID_ENGINE_MODES),
+        "noise_available": _NOISE_AVAILABLE,
+        "noise_error": _NOISE_IMPORT_ERR,
+        "noise_stats": _noise_mod.get_noise_stats() if (_NOISE_AVAILABLE and _noise_mod) else None,
+    }
+
+
+@app.post("/api/engine/mode")
+def api_set_engine_mode(req: dict = Body(...)):
+    mode = (req or {}).get("mode", "")
+    try:
+        saved = set_engine_mode(mode)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(503, str(exc))
+    return {
+        "ok": True,
+        "mode": saved,
+        "noise_available": _NOISE_AVAILABLE,
+        "noise_stats": _noise_mod.get_noise_stats() if (_NOISE_AVAILABLE and _noise_mod) else None,
+    }
 
 
 @app.middleware("http")
@@ -339,26 +598,52 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                     log.info("[Trò chuyện tự đổi TK] Chuyển sang tài khoản dự phòng %s (%s) để thử lại...", alt.get("label"), cur_id)
                 yielded = False
                 try:
-                    if cur_id:
-                        refreshed = _renew_and_persist(cur_id, wake_vm=True, force=(attempt > 0))
-                        if refreshed:
-                            cur_cookies = refreshed["cookies"]
-                            cur_exp = refreshed.get("cookies_exp")
-                    with GEN_LOCK:
-                        if stop_event.is_set():
-                            return
-                        engine.start()
-                        for chunk in engine.chat_stream(
-                            cur_cookies, prompt, cur_exp, timeout,
-                            account_id=cur_id, stop_event=stop_event
-                        ):
-                            yielded = True
-                            q.put(("data", chunk))
+                    eng_mode = get_engine_mode()
+                    used_noise_chat = False
+                    if eng_mode in ("noise", "noise_roi_chrome") and _NOISE_AVAILABLE and _noise_mod is not None:
+                        acc_obj = {"id": cur_id or "", "cookies": cur_cookies}
+                        ck_str = _noise_mod.cookie_tu_tai_khoan(acc_obj)
+                        if ck_str:
+                            try:
+                                px = _resolve_noise_proxy(acc_obj)
+                                reply_txt = _noise_mod.hoi_chu(
+                                    ck_str,
+                                    prompt,
+                                    timeout=float(timeout or 100),
+                                    proxy=px,
+                                    cancel_event=stop_event,
+                                )
+                                yielded = True
+                                used_noise_chat = True
+                                q.put(("data", reply_txt))
+                            except Exception as n_exc:
+                                mapped = _map_noise_error(n_exc)
+                                if eng_mode == "noise_roi_chrome" and isinstance(mapped, _NoiseFallbackableError):
+                                    log.warning("🔄 [Chat Noise->Chrome] Lỗi tạm (%s), lùi về Chrome...", mapped)
+                                else:
+                                    raise mapped from None
+                    if not used_noise_chat:
+                        if cur_id:
+                            refreshed = _renew_and_persist(cur_id, wake_vm=True, force=(attempt > 0))
+                            if refreshed:
+                                cur_cookies = refreshed["cookies"]
+                                cur_exp = refreshed.get("cookies_exp")
+                        with GEN_LOCK:
                             if stop_event.is_set():
                                 return
+                            engine.start()
+                            for chunk in engine.chat_stream(
+                                cur_cookies, prompt, cur_exp, timeout,
+                                account_id=cur_id, stop_event=stop_event
+                            ):
+                                yielded = True
+                                q.put(("data", chunk))
+                                if stop_event.is_set():
+                                    return
                     if cur_id:
                         store.mark(cur_id, True, "")
-                        _sync_cookies(cur_id)
+                        if not used_noise_chat:
+                            _sync_cookies(cur_id)
                     return
                 except MuseAuthError as exc:
                     last_exc = exc
@@ -1279,33 +1564,55 @@ def _run_generation(prompt: str, kind: str, timeout: int,
 
                 t_gen_start = time.monotonic()
                 active_tok = _register_active_gen(t_gen_start)
-                session = engine.acquire_session(
-                    account_id=cur_acc["id"],
-                    cookies=cur_acc["cookies"],
-                    expires=cur_acc.get("cookies_exp"),
-                    timeout=75
-                )
-                # Chỉ chấm tốc độ mở trang 1 lần duy nhất cho phiên vừa tạo mới (tránh cộng dồn khi tái sử dụng)
-                fresh_open_s = float(getattr(session, "open_seconds", 0.0) or 0.0)
-                if fresh_open_s > 0:
-                    session.open_seconds = 0.0
-                    creating_now = engine.creating_session_count() if hasattr(engine, "creating_session_count") else 0
-                    _track_proxy_open_speed(cur_acc["id"], fresh_open_s, creating_cnt=creating_now)
-                res = session.generate(
-                    prompt=prompt,
-                    expect=kind,
-                    timeout=remaining,
-                    on_progress=on_progress,
-                    reference_image=reference_image
-                )
+                eng_mode = get_engine_mode()
+                res = None
+                if eng_mode in ("noise", "noise_roi_chrome") and _NOISE_AVAILABLE:
+                    try:
+                        res = _run_noise_generation(
+                            cur_acc=cur_acc,
+                            prompt=prompt,
+                            kind=kind,
+                            timeout=remaining,
+                            on_progress=on_progress,
+                            reference_image=reference_image,
+                        )
+                    except _NoiseFallbackableError as n_exc:
+                        if eng_mode == "noise_roi_chrome":
+                            log.warning("🔄 [Noise->Chrome] TK %s lỗi tạm (%s) -> lùi về Chrome",
+                                        cur_acc["id"], str(n_exc)[:140])
+                            res = None
+                        else:
+                            raise
+                if res is None:
+                    session = engine.acquire_session(
+                        account_id=cur_acc["id"],
+                        cookies=cur_acc["cookies"],
+                        expires=cur_acc.get("cookies_exp"),
+                        timeout=75
+                    )
+                    # Chỉ chấm tốc độ mở trang 1 lần duy nhất cho phiên vừa tạo mới (tránh cộng dồn khi tái sử dụng)
+                    fresh_open_s = float(getattr(session, "open_seconds", 0.0) or 0.0)
+                    if fresh_open_s > 0:
+                        session.open_seconds = 0.0
+                        creating_now = engine.creating_session_count() if hasattr(engine, "creating_session_count") else 0
+                        _track_proxy_open_speed(cur_acc["id"], fresh_open_s, creating_cnt=creating_now)
+                    res = session.generate(
+                        prompt=prompt,
+                        expect=kind,
+                        timeout=remaining,
+                        on_progress=on_progress,
+                        reference_image=reference_image
+                    )
                 gen_duration_s = max(1.0, time.monotonic() - t_gen_start)
-                store.touch_keepalive(cur_acc["id"], True, "Phiên hợp lệ · Sẵn sàng")
+                store.touch_keepalive(cur_acc["id"], True,
+                                      "Noise OK · 0 Chrome" if (res or {}).get("via") == "noise" else "Phiên hợp lệ · Sẵn sàng")
                 store.record_vm_ok(cur_acc["id"], duration_s=gen_duration_s)
                 _TEXT_ONLY_STREAK.pop(cur_acc["id"], None)
                 _TEXT_ONLY_LEVEL.pop(cur_acc["id"], None)
                 _record_gen_event(True, duration_s=gen_duration_s)
-                engine.release_session(session, error=False)
-                session = None
+                if session is not None:
+                    engine.release_session(session, error=False)
+                    session = None
                 return res, cur_acc["id"]
             except MuseAuthError as exc:
                 last_exc = exc
@@ -1815,7 +2122,11 @@ def _format_video_task(t: dict) -> dict:
     elif out.get("status") == "processing":
         elapsed = time.time() - out.get("created_at", time.time())
         calc_prog = min(92, int(20 + elapsed * 1.1))
-        out["progress"] = max(out.get("progress", 0) or 0, calc_prog)
+        try:
+            cur_prog = int(out.get("progress") or 0)
+        except (TypeError, ValueError):
+            cur_prog = 0
+        out["progress"] = max(cur_prog, calc_prog)
     vurl = out.get("url")
     if not vurl and isinstance(out.get("result"), dict):
         vurl = out["result"].get("url")
@@ -4605,6 +4916,11 @@ class SmartThreadController:
         ram_avail_gb = float(sys_cap.get("ram_available_gb") or 0)
         machine_max = max(1, int(sys_cap.get("max_threads") or 8))
         chrome_cap = max(8, int(sys_cap.get("chrome_max_threads") or CHROME_MAX_THREADS))
+        eng_mode = get_engine_mode()
+        if eng_mode == "noise" and _NOISE_AVAILABLE:
+            # Chế độ Không Chrome (Noise): không bị bó bởi RAM/shard Chrome (~2 MB/luồng, ~0.2s CPU/video)
+            machine_max = max(machine_max, 300)
+            chrome_cap = max(chrome_cap, 300)
 
         # Điều tiết FFmpeg tự động theo tải CPU để không làm nghẽn Chrome WebSocket
         shopee_engine.apply_dynamic_ffmpeg_throttle(cpu_pct)
@@ -4844,6 +5160,9 @@ class SmartThreadController:
             "in_flight": in_flight,
             "slow_in_flight": slow_in_flight,
             "avg_in_flight_s": avg_in_flight_s,
+            "engine_mode": eng_mode,
+            "noise_available": _NOISE_AVAILABLE,
+            "noise_stats": _noise_mod.get_noise_stats() if (_NOISE_AVAILABLE and _noise_mod) else None,
         })
         return snap
 
@@ -7161,14 +7480,17 @@ async def _keepalive_loop():
     """后台常驻守护任务：每 15 分钟轮询一次账号健康状态并保持 VM 热备。"""
     log.info("[Tự động duy trì] Tiến trình nền đã khởi động, chu kỳ kiểm tra: 15 phút")
     await asyncio.sleep(1)
-    try:
-        await asyncio.to_thread(_warmup_browser_sync)
-    except Exception as e:  # noqa: BLE001
-        log.warning("[Làm nóng trình duyệt] Lỗi: %s", e)
+    if get_engine_mode() != "noise":
+        try:
+            await asyncio.to_thread(_warmup_browser_sync)
+        except Exception as e:  # noqa: BLE001
+            log.warning("[Làm nóng trình duyệt] Lỗi: %s", e)
+    else:
+        log.info("⚡ [Engine Mode = noise] Bỏ qua làm nóng Chrome (0 tiến trình Chrome)")
     while True:
         try:
             await run_keepalive_all(force=False)
-            if not getattr(engine, "current_acc_id", None) or engine.page is None:
+            if get_engine_mode() != "noise" and (not getattr(engine, "current_acc_id", None) or engine.page is None):
                 await asyncio.to_thread(_warmup_browser_sync)
         except Exception as e:  # noqa: BLE001
             log.error("[Tự động duy trì] Lỗi khi quét định kỳ: %s", e)
@@ -7555,6 +7877,10 @@ async def _startup():
             300, anyio.to_thread.current_default_thread_limiter().total_tokens)
     except Exception as exc:
         log.warning("Không nới được threadpool anyio: %s", exc)
+    log.info("⚡ Engine Mode: %s (Noise=%s%s)",
+             get_engine_mode(),
+             "OK" if _NOISE_AVAILABLE else "OFF",
+             f" · {_NOISE_IMPORT_ERR}" if _NOISE_IMPORT_ERR else "")
     log.info("🌐 Multi-Chrome Pool: tối đa %d tiến trình Chrome × ~%d tab/Chrome (trần %d tab, tự mở thêm khi tải tăng)",
              engine.max_chrome_instances, engine.tabs_per_chrome, engine.max_chrome_instances * engine.tabs_per_chrome)
     sp_init = _get_shopee_settings()

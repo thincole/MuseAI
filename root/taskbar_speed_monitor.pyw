@@ -39,7 +39,7 @@ CONFIG_PATH = os.path.join(DATA_DIR, "taskbar_speed_monitor.json")
 PID_PATH = os.path.join(DATA_DIR, "taskbar_speed_monitor.pid")
 SHOPEE_SETTINGS_PATH = os.path.join(DATA_DIR, "shopee_settings.json")
 
-DEFAULT_MACHINES = ["XEON-CT2A", "XEON-may2"]
+DEFAULT_MACHINES = ["XEON-CT2A", "XEON-APTM"]
 DEFAULT_WINDOW_MIN = 3
 DEFAULT_POLL_MIN = 1
 VALID_POLL_MINS = (1, 5, 10, 30, 60)
@@ -138,6 +138,7 @@ def _load_widget_config() -> dict:
     cfg = {
         "machines": list(DEFAULT_MACHINES),
         "auto_all_machines": False,
+        "show_today_count": True,
         "window_minutes": DEFAULT_WINDOW_MIN,
         "poll_minutes": DEFAULT_POLL_MIN,
         "custom_offset_x": None,
@@ -155,6 +156,7 @@ def _load_widget_config() -> dict:
     machines = _normalize_machines(cfg.get("machines"))
     cfg["machines"] = machines if machines else list(DEFAULT_MACHINES)
     cfg["auto_all_machines"] = bool(cfg.get("auto_all_machines", False))
+    cfg["show_today_count"] = bool(cfg.get("show_today_count", True))
     wmin = int(cfg.get("window_minutes") or DEFAULT_WINDOW_MIN)
     cfg["window_minutes"] = wmin if wmin in (3, 5, 10) else DEFAULT_WINDOW_MIN
     pmin = int(cfg.get("poll_minutes") or DEFAULT_POLL_MIN)
@@ -226,6 +228,10 @@ if sys.platform == "win32":
     _ENUM_PROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     _user32.EnumChildWindows.argtypes = [wintypes.HWND, _ENUM_PROC, wintypes.LPARAM]
     _user32.EnumChildWindows.restype = wintypes.BOOL
+    _user32.EnumWindows.argtypes = [_ENUM_PROC, wintypes.LPARAM]
+    _user32.EnumWindows.restype = wintypes.BOOL
+    _user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    _user32.GetWindowThreadProcessId.restype = wintypes.DWORD
 
     _kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
     _kernel32.CreateMutexW.restype = wintypes.HANDLE
@@ -266,9 +272,29 @@ def _acquire_single_instance_mutex():
     return handle
 
 
-def _get_taskbar_anchor() -> dict | None:
+_SIBLING_TASKBAR_EXES = {"displaytogglewidget.exe"}
+
+
+def _get_process_basename_lower(pid: int) -> str:
+    if not _kernel32 or not pid:
+        return ""
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    h = _kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not h:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(512)
+        sz = wintypes.DWORD(len(buf))
+        if _kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(sz)):
+            return os.path.basename(buf.value).lower()
+    finally:
+        _kernel32.CloseHandle(h)
+    return ""
+
+
+def _get_taskbar_anchor(own_hwnd: int | None = None) -> dict | None:
     """Tìm hình chữ nhật Taskbar chính (Shell_TrayWnd) và mép trái của cụm widget bên phải
-    (Weather / News & Interests / TrayNotifyWnd) bằng pixel vật lý."""
+    (Weather / News & Interests / TrayNotifyWnd / DisplayToggleWidget) bằng pixel vật lý."""
     if not _user32:
         return None
     tray = _user32.FindWindowW("Shell_TrayWnd", None)
@@ -319,6 +345,42 @@ def _get_taskbar_anchor() -> dict | None:
     _user32.EnumChildWindows(tray, _ENUM_PROC(_cb), 0)
     if rebar_right is not None and rebar_right >= mid_x:
         right_edges.append(rebar_right)
+
+    # Tránh đè lên các widget nổi cùng ghim bên phải thanh Taskbar (vd: DisplayToggleWidget)
+    own_pid = os.getpid()
+    pid_cache: dict[int, str] = {}
+
+    def _cb_top(hwnd, _lp):
+        if own_hwnd and int(hwnd) == int(own_hwnd):
+            return True
+        if not _user32.IsWindowVisible(hwnd):
+            return True
+        rc = _RECT()
+        if not _user32.GetWindowRect(hwnd, ctypes.byref(rc)):
+            return True
+        w = rc.right - rc.left
+        h = rc.bottom - rc.top
+        if w <= 8 or w > 240 or h <= 8 or h > tray_h + 12:
+            return True
+        if rc.bottom <= rc_tray.top or rc.top >= rc_tray.bottom:
+            return True
+        if rc.left < mid_x or rc.right > rc_tray.right + 4:
+            return True
+        pid = wintypes.DWORD(0)
+        _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        pid_val = int(pid.value)
+        if not pid_val or pid_val == own_pid:
+            return True
+        exe_name = pid_cache.get(pid_val)
+        if exe_name is None:
+            exe_name = _get_process_basename_lower(pid_val)
+            pid_cache[pid_val] = exe_name
+        if exe_name in _SIBLING_TASKBAR_EXES:
+            right_edges.append(rc.left)
+        return True
+
+    _user32.EnumWindows(_ENUM_PROC(_cb_top), 0)
+
     right_anchor = min(right_edges) if right_edges else (rc_tray.right - 220)
     return {
         "tray_hwnd": tray,
@@ -412,19 +474,23 @@ def _fetch_rows_via_http() -> list[tuple]:
         raise RuntimeError(data.get("error") or "API /api/machine-speeds thất bại")
     out = []
     for r in (data.get("rows") or []):
+        c_today = r.get("c_today")
+        if c_today is None:
+            c_today = r.get("today")
         out.append((
             r.get("claimed_by"),
             r.get("c3"),
             r.get("c5"),
             r.get("c10"),
             r.get("c60"),
+            c_today,
             r.get("sec_ago"),
         ))
     return out
 
 
 def fetch_machine_speeds(machines: list[str], conn=None, auto_all: bool = False) -> tuple[dict, object]:
-    """Truy vấn tốc độ 3p / 5p / 10p / 60p từ PostgreSQL cục bộ hoặc fallback qua HTTPS Cloudflare (https://db.aptm.io.vn)."""
+    """Truy vấn tốc độ 3p / 5p / 10p / 60p và tổng video hôm nay từ PostgreSQL hoặc fallback qua HTTPS Cloudflare."""
     rows = None
     pg_err = None
     try:
@@ -448,11 +514,12 @@ def fetch_machine_speeds(machines: list[str], conn=None, auto_all: bool = False)
                        COUNT(*) FILTER (WHERE video_updated_at >= NOW() - INTERVAL '3 minutes')  AS c3,
                        COUNT(*) FILTER (WHERE video_updated_at >= NOW() - INTERVAL '5 minutes')  AS c5,
                        COUNT(*) FILTER (WHERE video_updated_at >= NOW() - INTERVAL '10 minutes') AS c10,
-                       COUNT(*)                                                                  AS c60,
+                       COUNT(*) FILTER (WHERE video_updated_at >= NOW() - INTERVAL '60 minutes') AS c60,
+                       COUNT(*) FILTER (WHERE video_updated_at >= DATE_TRUNC('day', NOW()))      AS c_today,
                        ROUND(EXTRACT(EPOCH FROM (NOW() - MAX(video_updated_at)))::numeric, 0)    AS sec_ago
                 FROM shopee_products
                 WHERE video_status = 'completed'
-                  AND video_updated_at >= NOW() - INTERVAL '60 minutes'
+                  AND video_updated_at >= LEAST(NOW() - INTERVAL '60 minutes', DATE_TRUNC('day', NOW()))
                   AND claimed_by IS NOT NULL
                 GROUP BY claimed_by
                 """
@@ -474,7 +541,12 @@ def fetch_machine_speeds(machines: list[str], conn=None, auto_all: bool = False)
             raise RuntimeError(f"HTTP API lỗi: {http_exc} (PG: {pg_err})") from http_exc
 
     by_name: dict[str, dict] = {}
-    for name, c3, c5, c10, c60, sec_ago in rows:
+    for row in rows:
+        if len(row) >= 7:
+            name, c3, c5, c10, c60, c_today, sec_ago = row[:7]
+        else:
+            name, c3, c5, c10, c60, sec_ago = row[:6]
+            c_today = None
         key = str(name)
         by_name[key] = {
             "name": key,
@@ -482,6 +554,7 @@ def fetch_machine_speeds(machines: list[str], conn=None, auto_all: bool = False)
             "c5": int(c5 or 0),
             "c10": int(c10 or 0),
             "c60": int(c60 or 0),
+            "c_today": int(c_today) if c_today is not None else None,
             "r3": round(int(c3 or 0) / 3.0, 1),
             "r5": round(int(c5 or 0) / 5.0, 1),
             "r10": round(int(c10 or 0) / 10.0, 1),
@@ -489,6 +562,7 @@ def fetch_machine_speeds(machines: list[str], conn=None, auto_all: bool = False)
         }
 
     # Đảm bảo toàn bộ các máy đã chọn luôn có mặt (0.0 nếu nghỉ > 60p)
+    has_today_any = any(v.get("c_today") is not None for v in by_name.values())
     primary = []
     seen_low: set[str] = set()
     for m in machines:
@@ -500,12 +574,16 @@ def fetch_machine_speeds(machines: list[str], conn=None, auto_all: bool = False)
         if info is None:
             info = next((v for k, v in by_name.items() if k.lower() == low), None)
         if info is None:
-            info = {"name": m, "c3": 0, "c5": 0, "c10": 0, "c60": 0, "r3": 0.0, "r5": 0.0, "r10": 0.0, "sec_ago": None}
+            info = {
+                "name": m, "c3": 0, "c5": 0, "c10": 0, "c60": 0,
+                "c_today": 0 if has_today_any else None,
+                "r3": 0.0, "r5": 0.0, "r10": 0.0, "sec_ago": None,
+            }
         primary.append(info)
 
     others = [
-        v for k, v in sorted(by_name.items(), key=lambda kv: kv[1]["c10"], reverse=True)
-        if k.lower() not in seen_low and v["c10"] > 0
+        v for k, v in sorted(by_name.items(), key=lambda kv: (kv[1]["c10"], kv[1]["c_today"] or 0), reverse=True)
+        if k.lower() not in seen_low and (v["c10"] > 0 or (v["c_today"] or 0) > 0)
     ]
     if auto_all and others:
         primary.extend(others)
@@ -715,12 +793,15 @@ class TaskbarSpeedWidget(QWidget):
 
         wmin = int(self.cfg.get("window_minutes") or 3)
         pmin = int(self.cfg.get("poll_minutes") or DEFAULT_POLL_MIN)
+        show_today = bool(self.cfg.get("show_today_count", True))
         ts_str = time.strftime("%H:%M:%S", time.localtime(data.get("ts") or time.time()))
         rate_key = {3: "r3", 5: "r5", 10: "r10"}.get(wmin, "r3")
         primary = data.get("primary") or []
         self._ensure_pill_count(max(1, len(primary)))
         tip_lines = [f"⚡ MuseAI — Tốc độ Video (cửa sổ {wmin}p · cập nhật mỗi {pmin} phút · lúc {ts_str})"]
         total_rate = 0.0
+        total_today = 0
+        has_any_today = False
 
         for idx, pill in enumerate(self._pills):
             if idx >= len(primary):
@@ -729,7 +810,11 @@ class TaskbarSpeedWidget(QWidget):
             item = primary[idx]
             short = _short_machine_name(item["name"])
             rate = float(item.get(rate_key, 0.0))
+            c_today = item.get("c_today")
             total_rate += rate
+            if c_today is not None:
+                has_any_today = True
+                total_today += int(c_today)
             pill.show()
             is_dead = rate <= 0.0
             if drag_on:
@@ -739,25 +824,35 @@ class TaskbarSpeedWidget(QWidget):
             else:
                 pill.setStyleSheet(_PILL_STYLE_GOLD)
             num_col = "#f87171" if is_dead else "#fbbf24"
+            today_html = ""
+            if show_today and c_today is not None:
+                today_html = (
+                    f"<span style='color:#6b7280;'> · </span>"
+                    f"<span style='color:#34d399;font-weight:700;'>{int(c_today):,}</span>"
+                )
             pill.setText(
                 f"<span style='color:#f97316;'>⚡</span> "
                 f"<span style='color:#d1d5db;font-weight:600;'>{short}</span> "
                 f"<span style='color:{num_col};font-weight:700;'>{rate:.1f} vid/p</span>"
+                f"{today_html}"
             )
+            today_tip = f"Hôm nay: {int(c_today):,} · " if c_today is not None else ""
             tip_lines.append(
                 f"• {item['name']}: {rate:.1f} video/phút  "
-                f"(3p: {item['r3']:.1f} · 5p: {item['r5']:.1f} · 1h: {item['c60']} · {_fmt_ago(item['sec_ago'])})"
+                f"({today_tip}3p: {item['r3']:.1f} · 5p: {item['r5']:.1f} · 1h: {item['c60']:,} · {_fmt_ago(item['sec_ago'])})"
             )
 
-        tip_lines.append(f"Tổng {len(primary)} máy: {total_rate:.1f} video/phút")
+        tot_today_tip = f" · Hôm nay: {total_today:,} video" if has_any_today else ""
+        tip_lines.append(f"Tổng {len(primary)} máy: {total_rate:.1f} video/phút{tot_today_tip}")
         others = data.get("others") or []
         if others:
             tip_lines.append("──────────────────────────")
-            tip_lines.append("Các máy khác đang chạy:")
+            tip_lines.append("Các máy khác (hôm nay / đang chạy):")
             for o in others[:12]:
-                tip_lines.append(f"  {o['name']}: {float(o.get(rate_key, 0.0)):.1f} video/phút (1h: {o['c60']})")
+                ot = f"Hôm nay: {int(o['c_today']):,} · " if o.get("c_today") is not None else ""
+                tip_lines.append(f"  {o['name']}: {float(o.get(rate_key, 0.0)):.1f} video/phút ({ot}1h: {o['c60']:,})")
         tip_lines.append("──────────────────────────")
-        tip_lines.append("Chuột phải: đổi chu kỳ / đổi máy / tự hiện thêm máy / kéo vị trí")
+        tip_lines.append("Chuột phải: đổi chu kỳ / đổi máy / hiện số hôm nay / kéo vị trí")
         self.setToolTip("\n".join(tip_lines))
         self._layout.activate()
         self.adjustSize()
@@ -766,10 +861,10 @@ class TaskbarSpeedWidget(QWidget):
         if self._dragging or not _user32:
             return
         self._apply_win32_exstyle()
-        anchor = _get_taskbar_anchor()
+        hwnd = int(self.winId())
+        anchor = _get_taskbar_anchor(own_hwnd=hwnd)
         if not anchor:
             return
-        hwnd = int(self.winId())
         if _is_fullscreen_covering_taskbar(anchor["tray_hwnd"], hwnd):
             if self.isVisible():
                 self.hide()
@@ -869,6 +964,11 @@ class TaskbarSpeedWidget(QWidget):
         act_auto_all.triggered.connect(self._toggle_auto_all)
         menu.addAction(act_auto_all)
 
+        act_today = QAction("📊 Hiện số video hôm nay", menu, checkable=True)
+        act_today.setChecked(bool(self.cfg.get("show_today_count", True)))
+        act_today.triggered.connect(self._toggle_show_today)
+        menu.addAction(act_today)
+
         menu.addSeparator()
 
         act_drag = QAction("🔓 Mở khoá kéo chỉnh vị trí", menu, checkable=True)
@@ -922,6 +1022,12 @@ class TaskbarSpeedWidget(QWidget):
         self.cfg["auto_all_machines"] = bool(checked)
         _save_widget_config(self.cfg)
         self._poller.trigger_now()
+
+    def _toggle_show_today(self, checked: bool) -> None:
+        self.cfg["show_today_count"] = bool(checked)
+        _save_widget_config(self.cfg)
+        self._render_label()
+        self._sync_taskbar_position()
 
     def _toggle_drag(self, checked: bool) -> None:
         self.cfg["drag_unlocked"] = bool(checked)

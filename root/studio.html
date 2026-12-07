@@ -1581,13 +1581,14 @@
                 </div>
                 <div id="sp_ovpn_multi_wrap" style="display:none; margin-top:6px; padding:6px 8px; border-radius:7px; background:rgba(15,23,42,0.55); border:1px dashed rgba(249,115,22,0.35);">
                   <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
-                    <span style="font-size:11px; font-weight:700; color:#fdba74; white-space:nowrap;" title="Mở song song 2–4 tunnel OpenVPN khác nước để tự chia đều tài khoản ra nhiều IP (chống bóp luồng trên máy 100–150 luồng)">⚡ Đa luồng IP (Multi-Tunnel, tối đa 4 nước):</span>
+                    <span style="font-size:11px; font-weight:700; color:#fdba74; white-space:nowrap;" title="Mở song song nhiều tunnel OpenVPN khác nước để tự chia đều tài khoản ra nhiều IP (chống bóp luồng trên máy 100–250 luồng)">⚡ Đa luồng IP (Multi-Tunnel, tối đa 10 nước):</span>
                     <div id="sp_ovpn_multi_pills" style="display:inline-flex; gap:6px; flex-wrap:wrap; align-items:center;"></div>
+                    <button type="button" class="shopee-btn" onclick="toggleAllMultiOvpn()" style="background:#334155; color:#fde68a; font-size:10.5px; padding:2px 7px; font-weight:600;" title="Chọn hoặc bỏ chọn tất cả các nước">✓ Tất cả</button>
                     <span id="sp_ovpn_multi_hint" style="font-size:10.5px; color:#94a3b8;">(Bỏ tích = dùng 1 nước ở ô chọn trên)</span>
                   </div>
                 </div>
                 <div id="sp_hma_status_text" style="font-size:11.5px; color:var(--text-dim); margin-top:6px; line-height:1.45;">
-                  Chọn 1 nước (hoặc tích 2–4 nước Multi-Tunnel cho máy 100–150 luồng) trong thư mục <code>OpenVPN</code> — MuseAI tự chạy <code>openvpn.exe</code> ở chế độ cô lập và chia đều tài khoản qua các cầu nối <code>127.0.0.1:18888+</code>. Toàn bộ máy tính, Tailscale và DB giữ nguyên mạng gốc VN.
+                  Chọn 1 nước (hoặc tích nhiều nước Multi-Tunnel tối đa 10 nước) trong thư mục <code>OpenVPN</code> — MuseAI tự chạy <code>openvpn.exe</code> ở chế độ cô lập và chia đều tài khoản qua các cầu nối <code>127.0.0.1:18888+</code>. Toàn bộ máy tính, Tailscale và DB giữ nguyên mạng gốc VN.
                 </div>
               </div>
               <div id="sp_manual_proxy_wrap" style="display:none; flex-basis:100%; margin-top:2px;">
@@ -1849,6 +1850,17 @@
             </div>
 
             <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+              <!-- Engine Mode selector: Noise (0 Chrome) / Auto fallback / Chrome -->
+              <div style="display:flex;align-items:center;gap:6px;background:rgba(34,211,238,0.12);padding:5px 10px;border-radius:8px;border:1px solid rgba(34,211,238,0.45);" title="Chọn công nghệ chạy Muse.ai: Không Chrome (Noise) tốn ~0.2s CPU & 0 MB Chrome; Tự động sẽ ưu tiên Noise và tự lùi về Chrome nếu gặp lỗi tạm; Chrome truyền thống mở trình duyệt như cũ. Đổi có tác dụng ngay cho video kế tiếp.">
+                <span style="font-size:12px;font-weight:700;color:#22d3ee;">🚀 Chế độ chạy:</span>
+                <select class="shopee-select" id="sp_engine_mode" onchange="onEngineModeChange()" style="font-weight:bold;color:#22d3ee;padding:4px 8px;background:#0d1117;border-color:#06b6d4;">
+                  <option value="noise">⚡ Không Chrome (Noise)</option>
+                  <option value="noise_roi_chrome">🔄 Tự động (Noise → Chrome)</option>
+                  <option value="chrome">🌐 Chrome truyền thống</option>
+                </select>
+                <span id="sp_engine_mode_badge" style="font-size:11px;font-weight:600;color:#34d399;"></span>
+              </div>
+
               <!-- Concurrency thread selector control -->
               <div style="display:flex;align-items:center;gap:6px;background:rgba(56,189,248,0.12);padding:5px 10px;border-radius:8px;border:1px solid rgba(56,189,248,0.35);" title="Chọn số luồng chạy song song để máy tính không bị quá tải. Hệ thống sẽ tự động ép số luồng không bao giờ vượt quá số tài khoản còn sống.">
                 <span style="font-size:12px;font-weight:700;color:#38bdf8;">⚡ Luồng chạy song song:</span>
@@ -2244,6 +2256,8 @@
     await loadAccounts();
     await loadGallery();
     await loadShopeeSettings();
+    loadEngineMode();
+    setInterval(loadEngineMode, 20000);
     initBrowserProtectionCollapse();
     fetchBrowserTtlStatus(); // gồm cả trạng thái Proxy thật -> nút Proxy không hiện sai lúc mới mở
     syncResetMuseStatusOnLoad(); // khôi phục tiến độ Reset Muse nếu đang chạy nền
@@ -4507,6 +4521,58 @@
     if (el) el.value = String(v);
     await saveShopeeSettings();
     showToast(`🎞️ Đã lưu số luồng ghép FFmpeg đồng thời: ${v} luồng`, "success");
+  }
+
+  async function loadEngineMode() {
+    try {
+      const r = await fetch("/api/engine/mode", { headers: getHeaders() });
+      if (!r.ok) return;
+      const d = await r.json();
+      const sel = document.getElementById("sp_engine_mode");
+      const badge = document.getElementById("sp_engine_mode_badge");
+      if (sel && d.mode) sel.value = d.mode;
+      if (badge) {
+        if (!d.noise_available) {
+          badge.style.color = "#f59e0b";
+          badge.textContent = "Chưa cài gói Noise";
+        } else if (d.mode === "chrome") {
+          badge.style.color = "#94a3b8";
+          badge.textContent = "Chrome";
+        } else {
+          const st = d.noise_stats || {};
+          const cpuTxt = st.ok > 0 ? ` · ${st.ok} OK · ${st.avg_cpu_s}s CPU` : " · 0 Chrome";
+          badge.style.color = "#34d399";
+          badge.textContent = (d.mode === "noise" ? "0 Chrome" : "Auto") + cpuTxt;
+        }
+      }
+    } catch (_) {}
+  }
+
+  async function onEngineModeChange() {
+    const sel = document.getElementById("sp_engine_mode");
+    const mode = sel ? sel.value : "noise";
+    try {
+      const r = await fetch("/api/engine/mode", {
+        method: "POST",
+        headers: { ...getHeaders(), "Content-Type": "application/json" },
+        body: JSON.stringify({ mode }),
+      });
+      const d = await r.json();
+      if (!r.ok) {
+        showToast("❌ " + (d.detail || "Không đổi được chế độ chạy"), "error");
+        await loadEngineMode();
+        return;
+      }
+      const label = mode === "noise"
+        ? "⚡ Đã chuyển sang KHÔNG CHROME (Noise) — áp dụng ngay cho video tiếp theo"
+        : (mode === "noise_roi_chrome"
+            ? "🔄 Đã chuyển sang Tự động (Noise ưu tiên, lỗi tạm lùi Chrome)"
+            : "🌐 Đã chuyển sang Chrome truyền thống");
+      showToast(label, "success");
+      await loadEngineMode();
+    } catch (e) {
+      showToast("❌ Lỗi đổi chế độ chạy: " + e.message, "error");
+    }
   }
 
   async function onJobsPerAccountChange() {
@@ -7104,9 +7170,9 @@
       chk.checked = initSet.has(pname);
       chk.onchange = () => {
         const cur = _getSelectedMultiOvpnProfiles();
-        if (chk.checked && box.querySelectorAll("input[type='checkbox']:checked").length > 4) {
+        if (chk.checked && box.querySelectorAll("input[type='checkbox']:checked").length > 10) {
           chk.checked = false;
-          showToast("Tối đa 4 tunnel OpenVPN song song trên 1 máy!", "warning");
+          showToast("Tối đa 10 tunnel OpenVPN song song trên 1 máy!", "warning");
           return;
         }
         if (cur.length > 0) {
@@ -7120,6 +7186,19 @@
       lbl.appendChild(chk);
       lbl.appendChild(sp);
       box.appendChild(lbl);
+    }
+    _updateMultiOvpnHint();
+  }
+
+  function toggleAllMultiOvpn() {
+    const box = document.getElementById("sp_ovpn_multi_pills");
+    if (!box) return;
+    const chks = Array.from(box.querySelectorAll("input[type='checkbox']"));
+    const allChecked = chks.length > 0 && chks.every(c => c.checked);
+    chks.forEach((c, idx) => { c.checked = !allChecked && idx < 10; });
+    if (!allChecked) {
+      pendingOvpnContent = "";
+      pendingOvpnName = "";
     }
     _updateMultiOvpnHint();
   }
@@ -7139,7 +7218,7 @@
     const auto_connect = autoEl ? !!autoEl.checked : true;
     const hasSaved = !!(lastHmaStatusData && lastHmaStatusData.ovpn_saved_name);
     if (!pendingOvpnContent && multiProfiles.length === 0 && !profile_name && !hasSaved) {
-      showToast("Hãy chọn 1 nước (hoặc tích 2–4 nước Multi-Tunnel) trước khi kết nối", "warning");
+      showToast("Hãy chọn 1 nước (hoặc tích nhiều nước Multi-Tunnel) trước khi kết nối", "warning");
       return;
     }
     const isMulti = multiProfiles.length >= 2 && !pendingOvpnContent;

@@ -144,6 +144,13 @@ class Config:
     tabs_per_chrome: int = field(default_factory=lambda: int(_env("MUSE2API_TABS_PER_CHROME", "25")))
     anti_detect: bool = field(default_factory=lambda: _env("MUSE2API_ANTI_DETECT", "1").strip() != "0")
 
+    # Chế độ engine tạo video/ảnh/chat:
+    # - "noise"            : 100% không dùng Chrome (giao thức Noise trực tiếp, ~0.2s CPU/video)
+    # - "noise_roi_chrome" : ưu tiên Noise, lỗi tạm/hết giờ tự lùi sang Chrome
+    # - "chrome"           : dùng trình duyệt Chrome truyền thống
+    engine_mode: str = field(default_factory=lambda: _env("MUSE2API_ENGINE_MODE", "noise").strip().lower())
+    noise_ws_open_conc: int = field(default_factory=lambda: int(_env("MUSE_WS_OPEN_CONC", "48")))
+
     @property
     def data_dir(self) -> str:
         return os.path.join(self.base_dir, "data")

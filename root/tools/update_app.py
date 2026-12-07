@@ -319,7 +319,7 @@ def main():
         print("[*] Đang kiểm tra các thư viện phụ thuộc (pip install -r requirements.txt)...")
         try:
             subprocess.run(
-                [sys.executable, "-m", "pip", "install", "-r", "requirements.txt", "--quiet", "--no-warn-script-location"],
+                [sys.executable, "-m", "pip", "install", "-r", REQUIREMENTS_FILE, "--quiet", "--no-warn-script-location"],
                 cwd=BASE_DIR,
                 check=False
             )

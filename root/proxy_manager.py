@@ -61,7 +61,7 @@ _ovpn_proc: subprocess.Popen | None = None
 _wg_service_installed: bool = False
 _vpn_tunnels: list[dict] = []  # Multi-Tunnel OpenVPN: mỗi phần tử gồm {profile, code, ovpn_proc, bridge_proc, port, proxy, if_index, local_ip, adapter, isolated, started_at}
 _ovpn_starting: bool = False
-MAX_VPN_TUNNELS = 4
+MAX_VPN_TUNNELS = 10
 
 
 def _read_settings() -> dict:
@@ -664,7 +664,6 @@ def _kill_orphan_managed_openvpn(exclude_pids: set[int] | None = None) -> int:
         return 0
     excl = set(exclude_pids or ())
     vpn_dir_norm = os.path.normcase(os.path.abspath(VPN_DATA_DIR))
-    vpn_marker = os.path.normcase(os.path.join("data", "vpn", "run"))
     orphan_pids: list[int] = []
 
     used_psutil = False
@@ -680,7 +679,7 @@ def _kill_orphan_managed_openvpn(exclude_pids: set[int] | None = None) -> int:
                 if not pid or pid in excl:
                     continue
                 cmd_str = os.path.normcase(" ".join(p.info.get("cmdline") or []))
-                if vpn_dir_norm in cmd_str or vpn_marker in cmd_str:
+                if vpn_dir_norm in cmd_str:
                     orphan_pids.append(pid)
             except (psutil.NoSuchProcess, psutil.AccessDenied, ValueError, TypeError):
                 continue
@@ -706,7 +705,7 @@ def _kill_orphan_managed_openvpn(exclude_pids: set[int] | None = None) -> int:
                 for row in rows:
                     pid = int(row.get("ProcessId") or 0)
                     cmd_str = os.path.normcase(str(row.get("CommandLine") or ""))
-                    if pid and pid not in excl and (vpn_dir_norm in cmd_str or vpn_marker in cmd_str):
+                    if pid and pid not in excl and vpn_dir_norm in cmd_str:
                         orphan_pids.append(pid)
         except Exception:
             pass
@@ -1082,7 +1081,7 @@ def start_managed_openvpn(
                 specs.append((saved_name_in or meta.get("ovpn_filename") or "active.ovpn", f.read()))
 
     if not specs:
-        raise RuntimeError("Chưa chọn file .ovpn (chọn 1–4 nước trong danh sách hoặc bấm Chọn file .ovpn)")
+        raise RuntimeError(f"Chưa chọn file .ovpn (chọn 1–{MAX_VPN_TUNNELS} nước trong danh sách hoặc bấm Chọn file .ovpn)")
 
     # Lưu cấu hình nước đã chọn cho lần mở app sau
     with open(OVPN_RAW_FILE, "w", encoding="utf-8", newline="\n") as f:
@@ -1116,25 +1115,32 @@ def start_managed_openvpn(
             )
         prepared.append((pname, clean_ovpn, ovpn_info))
 
-    # Đảm bảo đủ số card ảo OpenVPN DCO (tự gọi tapctl.exe create --hwid ovpn-dco nếu Windows mới có 1 card mặc định)
-    dco_nodes = hma_proxy.ensure_ovpn_dco_adapters(len(prepared), openvpn_exe=ovpn_exe)
-    if len(prepared) > 1:
-        log.info("🛡️ [OpenVPN Multi-Tunnel] Đã chuẩn bị %d/%d card ovpn-dco: %s",
-                 len(dco_nodes), len(prepared), ", ".join(dco_nodes) or "(trống)")
-
     # Khóa _ovpn_starting để các luồng nền (health sweep / load_proxies) không chen vào gọi start_hma_bridge giữa chừng
     with _hma_lock:
         _ovpn_starting = True
     try:
-        # Dừng cầu nối / VPN cũ nếu có
+        # Dừng cầu nối / VPN cũ của RIÊNG bản này trước, rồi mới quét card ovpn-dco còn trống
+        # (tuyệt đối không tranh card đang được bản MuseAI khác sử dụng!)
         stop_hma_bridge(restore_routes=False, stop_managed=True)
         time.sleep(0.45)
+
+        busy_ads = [
+            a for a in hma_proxy.list_ipv4_adapters()
+            if a.get("ip") and "openvpn" in f"{a.get('name', '')} {a.get('description', '')}".lower()
+        ]
+        busy_dco = {str(a.get("name") or "").strip().lower() for a in busy_ads}
+        busy_if_indices = {int(a["if_index"]) for a in busy_ads if a.get("if_index")}
+        all_dco = hma_proxy.ensure_ovpn_dco_adapters(len(busy_dco) + len(prepared), openvpn_exe=ovpn_exe)
+        dco_nodes = [n for n in all_dco if n.strip().lower() not in busy_dco][:len(prepared)]
+        if len(prepared) > 1 or busy_dco:
+            log.info("🛡️ [OpenVPN Multi-Tunnel] Đã chọn %d/%d card ovpn-dco trống (bỏ qua %d card bận): %s",
+                     len(dco_nodes), len(prepared), len(busy_dco), ", ".join(dco_nodes) or "(trống)")
 
         base_port = int(port or get_hma_port_pref() or DEFAULT_HMA_PORT)
         flags = 0x08000000 if os.name == "nt" else 0
         started_tunnels: list[dict] = []
         failed_tunnels: list[dict] = []
-        used_if_indices: set[int] = set()
+        used_if_indices: set[int] = set(busy_if_indices)
         used_ports: set[int] = set()
 
         for idx, (pname, clean_ovpn, ovpn_info) in enumerate(prepared):
@@ -1242,10 +1248,14 @@ def start_managed_openvpn(
                         break
                 if chosen_ad is not None:
                     break
-                # Fallback cho tunnel đầu tiên nếu card đã có sẵn IP trước đó
-                if idx == 0 and not used_if_indices:
+                # Fallback cho tunnel đầu tiên nếu card đã có sẵn IP trước đó (nhưng không thuộc bản MuseAI khác)
+                if idx == 0 and not (used_if_indices - busy_if_indices):
                     det_std = hma_proxy.detect_hma_adapter(dev_node)
-                    if det_std.get("found") and det_std.get("match_kind") in ("preferred", "standard_vpn"):
+                    if (
+                        det_std.get("found")
+                        and det_std.get("match_kind") in ("preferred", "standard_vpn")
+                        and int((det_std.get("adapter") or {}).get("if_index") or 0) not in used_if_indices
+                    ):
                         chosen_ad = det_std["adapter"]
                         break
                 time.sleep(0.4)
