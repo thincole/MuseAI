@@ -113,6 +113,235 @@ def format_cookie_header(cookies: dict[str, str]) -> str:
 
 
 # ============================================================================
+# KÍCH HOẠT SESSION HẬU-OTP BẰNG HTTP THUẦN (curl_cffi · 0 CHROME)
+# Vừa nhận được `hatch_sess` sau OTP -> đóng/nhả Chrome ngay cho TK kế tiếp,
+# dùng `curl_cffi` (impersonate="chrome") gọi /api/session -> /api/auth/check
+# -> /api/hatch/token -> /api/hatch/vm/wake để lấy đủ `hatch_vml` + `hatch_gw`.
+# ============================================================================
+_LEAN_BLOCKED_URLS = [
+    "*.mp4*", "*.webm*", "*.mov*", "*.m4v*", "*.m3u8*",
+    "*.mp3*", "*.wav*", "*.ogg*",
+    "*.woff*", "*.ttf*", "*.otf*",
+    "*://muse.ai/_next/image*",
+    "*://*.muse.ai/_next/image*",
+    "*://muse.ai/media/*",
+    "*://*.metaaivm.com/media/*",
+    "*google-analytics.com/*",
+    "*googletagmanager.com/*",
+    "*doubleclick.net/*",
+    "*sentry.io/*",
+]
+
+
+def _format_proxy_for_curl(proxy_str: str | None) -> str | None:
+    """Chuyển chuỗi proxy (`host:port:user:pass` / `host:port` / URL) sang URL dùng trực tiếp cho curl_cffi."""
+    s = (proxy_str or "").strip()
+    if not s:
+        return None
+    if "://" in s:
+        return s
+    import urllib.parse
+    parts = s.split(":")
+    if len(parts) == 4:
+        host, port, user, pwd = parts[0].strip(), parts[1].strip(), parts[2].strip(), parts[3].strip()
+        return f"http://{urllib.parse.quote(user, safe='')}:{urllib.parse.quote(pwd, safe='')}@{host}:{port}"
+    if len(parts) == 2:
+        return f"http://{parts[0].strip()}:{parts[1].strip()}"
+    try:
+        import proxy_manager as pm
+        parsed = pm.parse_proxy_str(s)
+        if parsed:
+            host, port = parsed["host"], int(parsed["port"])
+            user, pwd = parsed.get("user") or "", parsed.get("pass") or ""
+            if user:
+                return f"http://{urllib.parse.quote(user, safe='')}:{urllib.parse.quote(pwd, safe='')}@{host}:{port}"
+            return f"http://{host}:{port}"
+    except Exception:
+        pass
+    return f"http://{s}"
+
+
+def _hatch_http_headers(cookie_header: str, access_token: str | None = None) -> dict[str, str]:
+    h = {
+        "Origin": "https://muse.ai",
+        "Referer": "https://muse.ai/",
+        "Accept": "application/json, text/plain, */*",
+        "Sec-Fetch-Site": "same-origin",
+        "Sec-Fetch-Mode": "cors",
+        "Sec-Fetch-Dest": "empty",
+        "Cookie": cookie_header,
+    }
+    if access_token:
+        h["Authorization"] = f"Bearer {access_token}"
+    return h
+
+
+def _merge_set_cookie_headers(resp, cookies_out: dict[str, str], exp_out: dict[str, int]) -> None:
+    """Gộp toàn bộ Set-Cookie (kể cả Max-Age / Expires) từ phản hồi HTTP vào dict cookie."""
+    from email.utils import parsedate_to_datetime
+    raw_list: list[str] = []
+    try:
+        if hasattr(resp.headers, "get_list"):
+            raw_list = list(resp.headers.get_list("set-cookie") or [])
+        elif hasattr(resp.headers, "getlist"):
+            raw_list = list(resp.headers.getlist("set-cookie") or [])
+    except Exception:
+        raw_list = []
+    if not raw_list:
+        val = resp.headers.get("set-cookie")
+        if val:
+            raw_list = [val]
+    now_ts = int(time.time())
+    for line in raw_list:
+        parts = [p.strip() for p in str(line).split(";") if p.strip()]
+        if not parts or "=" not in parts[0]:
+            continue
+        name, val = parts[0].split("=", 1)
+        name, val = name.strip(), val.strip()
+        if not name or not val:
+            continue
+        cookies_out[name] = val
+        for attr in parts[1:]:
+            al = attr.lower()
+            if al.startswith("max-age="):
+                try:
+                    ma = int(attr.split("=", 1)[1].strip())
+                    if ma > 0:
+                        exp_out[name] = now_ts + ma
+                except Exception:
+                    pass
+            elif al.startswith("expires=") and name not in exp_out:
+                try:
+                    dt = parsedate_to_datetime(attr.split("=", 1)[1].strip())
+                    if dt:
+                        exp_out[name] = int(dt.timestamp())
+                except Exception:
+                    pass
+    try:
+        for k, v in resp.cookies.items():
+            if k and v:
+                cookies_out[str(k)] = str(v)
+    except Exception:
+        pass
+
+
+def _activate_session_curl_cffi(
+    cookies: dict[str, str],
+    cookies_exp: dict[str, int] | None = None,
+    proxy_str: str | None = None,
+    wake_vm: bool = True,
+) -> tuple[str, dict[str, str], dict[str, int], str]:
+    """Lấy đủ `hatch_vml` + `hatch_gw` và đánh thức VM bằng HTTP thuần (curl_cffi impersonate Chrome, 0 Chrome).
+    Trả về `(state, cookies, cookies_exp, detail)` với state ∈ {'ok', 'dead', 'retry'}."""
+    cur_ck = {str(k): str(v) for k, v in (cookies or {}).items() if k and v}
+    cur_exp = {str(k): int(v) for k, v in (cookies_exp or {}).items() if k and v and int(v) > 0}
+    if not cur_ck.get("hatch_sess"):
+        return "retry", cur_ck, cur_exp, "thiếu hatch_sess"
+
+    px = _format_proxy_for_curl(proxy_str)
+    try:
+        from curl_cffi import requests as rq
+        use_curl = True
+    except Exception:
+        import requests as rq  # type: ignore[no-redef]
+        use_curl = False
+
+    def _call(method: str, url: str, access_token: str | None = None, json_body: dict | None = None, timeout: float = 15.0):
+        hdr = _hatch_http_headers(format_cookie_header(cur_ck), access_token=access_token)
+        kw: dict = {"headers": hdr, "timeout": timeout}
+        if use_curl:
+            kw["impersonate"] = "chrome"
+            if px:
+                kw["proxy"] = px
+        else:
+            hdr["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            if px:
+                kw["proxies"] = {"http": px, "https": px}
+        if method == "GET":
+            return rq.get(url, **kw)
+        if json_body is not None:
+            return rq.post(url, json=json_body, **kw)
+        return rq.post(url, data=b"", **kw)
+
+    last_err = ""
+    vm_id = ""
+    vm_state = ""
+    for attempt in range(3):
+        try:
+            r1 = _call("GET", "https://muse.ai/api/session", timeout=15.0)
+            _merge_set_cookie_headers(r1, cur_ck, cur_exp)
+            if r1.status_code == 401:
+                last_err = "/api/session HTTP 401"
+                return "retry", cur_ck, cur_exp, last_err
+            if r1.status_code != 200:
+                last_err = f"/api/session HTTP {r1.status_code}"
+                time.sleep(1.0 + attempt)
+                continue
+            txt_l = (r1.text or "").lower()
+            try:
+                sj = r1.json()
+            except Exception:
+                sj = {}
+            status_val = str((sj or {}).get("status") or "").lower()
+            vm_state = str((sj or {}).get("vm_state") or "")
+            vm_id = str((sj or {}).get("vm_id") or "")
+            if (
+                vm_state.upper() == "DISABLED"
+                or status_val in ("disabled", "disconnected", "suspended", "banned")
+                or "muse is disconnected" in txt_l
+            ):
+                return "dead", cur_ck, cur_exp, f"Muse is disconnected (status={status_val or vm_state})"
+            if cur_ck.get("hatch_vml"):
+                break
+            last_err = f"chưa có hatch_vml (status={status_val or '?'})"
+        except Exception as exc:
+            last_err = f"{type(exc).__name__}: {str(exc)[:100]}"
+        if attempt < 2:
+            time.sleep(1.2 + attempt * 0.8)
+
+    if not cur_ck.get("hatch_vml"):
+        return "retry", cur_ck, cur_exp, last_err or "không lấy được hatch_vml"
+
+    # Lấy thêm access_token + hatch_gw (Gateway cookie) và đánh thức VM — lỗi bước phụ không huỷ hatch_vml đã có
+    access_token = None
+    try:
+        r2 = _call("POST", "https://muse.ai/api/auth/check", timeout=12.0)
+        _merge_set_cookie_headers(r2, cur_ck, cur_exp)
+        if r2.status_code == 200:
+            access_token = (r2.json() or {}).get("access_token")
+    except Exception:
+        pass
+
+    if vm_id and access_token:
+        if not cur_ck.get("hatch_gw"):
+            try:
+                r3 = _call(
+                    "POST",
+                    "https://muse.ai/api/hatch/token",
+                    access_token=access_token,
+                    json_body={"vmAddress": f"wss://{vm_id}.metaaivm.com/", "vmName": vm_id},
+                    timeout=12.0,
+                )
+                _merge_set_cookie_headers(r3, cur_ck, cur_exp)
+            except Exception:
+                pass
+        if wake_vm and vm_state.upper() != "DISABLED":
+            try:
+                _call(
+                    "POST",
+                    "https://muse.ai/api/hatch/vm/wake",
+                    access_token=access_token,
+                    json_body={"vm_id": vm_id, "retry_count": 0, "connect_attempt_id": str(uuid.uuid4())},
+                    timeout=10.0,
+                )
+            except Exception:
+                pass
+
+    gw_tag = "+gw" if cur_ck.get("hatch_gw") else ""
+    return "ok", cur_ck, cur_exp, f"vml{gw_tag} · VM={vm_state or 'OK'}"
+
+
+# ============================================================================
 # PROXY CỐ ĐỊNH CHO TỪNG LUỒNG: Import từ file TXT hoặc theo MuseAI Studio
 # ============================================================================
 PROXY_SRC_FILE = "file"          # Import danh sách từ file TXT
@@ -572,8 +801,19 @@ class LoginWorker(threading.Thread):
         co.set_argument("--disable-component-extensions-with-background-pages")
         co.set_argument("--disable-default-apps")
         co.set_argument("--disable-sync")
-        co.set_argument("--disk-cache-size=33554432")
-        co.set_argument("--media-cache-size=33554432")
+        co.set_argument("--mute-audio")
+        co.set_argument("--disable-background-networking")
+        co.set_argument("--disable-background-timer-throttling")
+        co.set_argument("--disable-renderer-backgrounding")
+        co.set_argument("--disable-client-side-phishing-detection")
+        co.set_argument("--disable-component-update")
+        co.set_argument("--disable-domain-reliability")
+        co.set_argument("--metrics-recording-only")
+        co.set_argument("--no-pings")
+        co.set_argument("--disable-features=Translate,MediaRouter,OptimizationHints,InterestFeedContentSuggestions,AutofillServerCommunication")
+        co.set_argument("--js-flags=--max-old-space-size=256")
+        co.set_argument("--disk-cache-size=16777216")
+        co.set_argument("--media-cache-size=16777216")
         co.set_argument("--disable-gpu-shader-disk-cache")
         co.set_argument("--disable-blink-features=AutomationControlled")
         if self.proxy_str:
@@ -639,8 +879,14 @@ class LoginWorker(threading.Thread):
                     f"[Luồng {self.worker_id}] Hồ sơ trình duyệt mới: màn hình {prof['screen'][0]}x{prof['screen'][1]}, "
                     f"cửa sổ {prof['window'][0]}x{prof['window'][1]}, DPR {prof['dpr']}, {prof['cores']} nhân/{prof['memory']}GB, "
                     f"GPU {prof['gpu_renderer'][7:45]}, ngôn ngữ {prof['lang']}")
+            # Chặn video/ảnh nền/font/analytics nặng trên muse.ai (giữ nguyên toàn bộ auth.meta.com & ảnh Captcha)
+            try:
+                page.run_cdp("Network.enable")
+                page.run_cdp("Network.setBlockedURLs", urls=_LEAN_BLOCKED_URLS)
+            except Exception:
+                pass
             page.get("https://muse.ai")
-            time.sleep(2)
+            time.sleep(0.6)
         except Exception:
             try:
                 page.quit(timeout=2, force=True, del_data=True)
@@ -651,13 +897,25 @@ class LoginWorker(threading.Thread):
         return page, dongvan_tab
 
     def _close_browser(self, page):
-        """Tắt hẳn Chrome của luồng rồi xoá sạch hồ sơ tạm (không để phình %TEMP%)."""
+        """Tắt hẳn Chrome của luồng rồi xoá sạch hồ sơ tạm ngoài nền để nhận TK mới ngay."""
+        old_dir = self.profile_dir
         try:
             page.quit(timeout=2, force=True, del_data=True)
         except Exception:  # noqa: BLE001
             pass
-        time.sleep(0.6)
-        self._wipe_profile()
+        time.sleep(0.25)
+
+        def _bg_wipe(d=old_dir):
+            for _ in range(5):
+                try:
+                    shutil.rmtree(d, ignore_errors=True)
+                    if not os.path.exists(d):
+                        return
+                except Exception:
+                    pass
+                time.sleep(0.5)
+
+        threading.Thread(target=_bg_wipe, daemon=True).start()
 
     def run(self):
         proxy_note = " qua proxy cố định" if self.proxy_str else " (IP thật)"
@@ -995,9 +1253,9 @@ class LoginWorker(threading.Thread):
         if "muse.ai" not in cur_url and "meta.com" not in cur_url:
             self.controller.log(f"[Luồng {self.worker_id}] [{email}] Mở trang Muse.ai...")
             page.get("https://muse.ai")
-            time.sleep(2)
+            time.sleep(0.6)
         else:
-            time.sleep(1)
+            time.sleep(0.2)
 
         if self._meta_checkpoint(page):
             self._fail_checkpoint(row_idx, email)
@@ -1232,15 +1490,18 @@ class LoginWorker(threading.Thread):
                 }
             """, otp_code)
 
-            time.sleep(2)
-            next_btn = page.ele("text:Next", timeout=0.5) or page.ele("tag:button@text():Tiếp tục", timeout=0.5) or page.ele("tag:button@text():Continue", timeout=0.5)
-            if next_btn and "disabled" not in str(next_btn.attr("class")).lower() and next_btn.attr("disabled") is None:
-                try:
-                    next_btn.click(by_js=True)
-                except Exception:
-                    pass
+            # Chờ ngắn (tối đa 2s, kiểm tra mỗi 0.3s) cho nút Next/Continue mở khoá thay vì ngủ cứng 2s
+            for _ in range(6):
+                time.sleep(0.35)
+                next_btn = page.ele("text:Next", timeout=0.25) or page.ele("tag:button@text():Tiếp tục", timeout=0.2) or page.ele("tag:button@text():Continue", timeout=0.2)
+                if next_btn and "disabled" not in str(next_btn.attr("class")).lower() and next_btn.attr("disabled") is None:
+                    try:
+                        next_btn.click(by_js=True)
+                    except Exception:
+                        pass
+                    break
 
-            # 4. Chờ đăng nhập và lấy cookie (nếu bị yêu cầu nhập Captcha tay sau OTP thì dừng 10 phút chờ người dùng)
+            # 4. Chờ đăng nhập và lấy cookie (quét mỗi 0.6s để bắt ngay hatch_sess và nhả Chrome sớm nhất)
             self.controller.update_status(row_idx, "Chờ xác nhận Muse...", "#a78bfa")
             need_manual_captcha = False
 
@@ -1248,7 +1509,7 @@ class LoginWorker(threading.Thread):
             while time.time() < cookie_deadline:
                 if not self.controller.is_running:
                     return
-                time.sleep(2)
+                time.sleep(0.65)
                 if self._meta_checkpoint(page):
                     self._fail_checkpoint(row_idx, email)
                     return
@@ -1290,13 +1551,54 @@ class LoginWorker(threading.Thread):
                         self.controller.record_result(False)
                     return
 
-        # 5. Chuyển vào trang làm việc để Muse kích hoạt hatch_gw (Gateway Token) và hatch_vml
+        # 5. Đã có `hatch_sess`: KÍCH HOẠT `hatch_vml` + `hatch_gw` + `vm/wake` BẰNG HTTP THUẦN (`curl_cffi`, 0 CHROME)!
+        # Không bắt Chrome tải nặng `https://muse.ai/thread/new` nữa.
+        if self._meta_checkpoint(page):
+            self._fail_checkpoint(row_idx, email)
+            return
+        if self._muse_disconnected(page, wait_sec=0.15):
+            self.controller.log(f"[Luồng {self.worker_id}] [{email}] ☠ Muse báo 'Muse is disconnected' -> TK CHẾT, BỎ QUA LUÔN.")
+            self.controller.update_status(row_idx, DEAD_STATUS, "#ef4444")
+            self.controller.mark_dead(email)
+            self.controller.record_result(False)
+            return
+
+        if not self.manual_captcha:
+            # Chế độ tự động: bàn giao toàn bộ bước kích hatch_vml + hatch_gw + lưu sang luồng nền `curl_cffi`,
+            # đóng/nhả Chrome NGAY LẬP TỨC để nhận tài khoản tiếp theo (tiết kiệm 15-25s Chrome/TK).
+            self.controller.log(
+                f"[Luồng {self.worker_id}] [{email}] ⚡ Đã có hatch_sess -> nhả Chrome ngay, đẩy kích hatch_vml/hatch_gw sang HTTP nền (0 Chrome)."
+            )
+            self.controller.submit_fast_activate(
+                self.worker_id, row_idx, email, dict(all_cookies), dict(cookies_exp), self.proxy_str
+            )
+            return
+
+        # Chế độ chờ Captcha tay: ưu tiên kích nhanh bằng `curl_cffi` trước (~3-5s);
+        # CHỈ khi `curl_cffi` chưa lấy được `hatch_vml` (có thể còn checkpoint sau OTP) mới mở `/thread/new` trong Chrome.
+        self.controller.update_status(row_idx, "⚡ Kích hatch_vml (HTTP)...", "#a78bfa")
+        state, ck_fast, exp_fast, detail = _activate_session_curl_cffi(
+            all_cookies, cookies_exp, proxy_str=self.proxy_str, wake_vm=True
+        )
+        all_cookies.update(ck_fast)
+        cookies_exp.update(exp_fast)
+        if state == "dead":
+            self.controller.log(f"[Luồng {self.worker_id}] [{email}] ☠ {detail} -> TK CHẾT, loại ra.")
+            self.controller.update_status(row_idx, DEAD_STATUS, "#ef4444")
+            self.controller.mark_dead(email)
+            self.controller.record_result(False)
+            return
+        if state == "ok" and "hatch_vml" in all_cookies:
+            self.controller.log(f"[Luồng {self.worker_id}] [{email}] ⚡ Kích hoạt HTTP thành công (0 load /thread/new): {detail}.")
+            self.controller.save_account_success(row_idx, email, all_cookies, cookies_exp)
+            return
+
+        # Fallback Chrome `/thread/new` khi bật Captcha tay và HTTP chưa nhận đủ `hatch_vml`
         self.controller.update_status(row_idx, "Đang nạp hatch_gw...", "#a78bfa")
         try:
             page.get("https://muse.ai/thread/new")
             for _ in range(10):
                 time.sleep(1)
-                # PHÁT HIỆN SỚM: Muse báo disconnected thì dừng ngay lập tức trong 1s đầu!
                 if self._muse_disconnected(page, wait_sec=0.2):
                     self.controller.log(f"[Luồng {self.worker_id}] [{email}] ☠ Muse báo 'Muse is disconnected' -> TK CHẾT, BỎ QUA LUÔN.")
                     self.controller.update_status(row_idx, DEAD_STATUS, "#ef4444")
@@ -1304,13 +1606,9 @@ class LoginWorker(threading.Thread):
                     self.controller.record_result(False)
                     return
                 if self._meta_manual_checkpoint(page):
-                    if not self.manual_captcha:
-                        self._fail_verify(row_idx, email)
-                        return
                     break
                 cdp = page.run_cdp("Storage.getCookies")
-                clist = cdp.get("cookies", [])
-                for c in clist:
+                for c in cdp.get("cookies", []):
                     if "muse.ai" in c.get("domain", ""):
                         all_cookies[c["name"]] = c["value"]
                         if c.get("expires", 0) > 0:
@@ -1330,20 +1628,16 @@ class LoginWorker(threading.Thread):
                     return
                 all_cookies.update(m_cookies)
                 cookies_exp.update(c_exp)
-                try:
-                    page.get("https://muse.ai/thread/new")
-                    for _ in range(8):
-                        time.sleep(1)
-                        cdp = page.run_cdp("Storage.getCookies")
-                        for c in cdp.get("cookies", []):
-                            if "muse.ai" in c.get("domain", ""):
-                                all_cookies[c["name"]] = c["value"]
-                                if c.get("expires", 0) > 0:
-                                    cookies_exp[c["name"]] = int(float(c["expires"]))
-                        if "hatch_gw" in all_cookies:
-                            break
-                except Exception:
-                    pass
+                state2, ck_fast2, exp_fast2, _ = _activate_session_curl_cffi(
+                    all_cookies, cookies_exp, proxy_str=self.proxy_str, wake_vm=True
+                )
+                all_cookies.update(ck_fast2)
+                cookies_exp.update(exp_fast2)
+                if state2 == "dead":
+                    self.controller.update_status(row_idx, DEAD_STATUS, "#ef4444")
+                    self.controller.mark_dead(email)
+                    self.controller.record_result(False)
+                    return
             else:
                 self._fail_verify(row_idx, email)
                 return
@@ -1360,26 +1654,17 @@ class LoginWorker(threading.Thread):
             self.controller.record_result(False)
             return
 
-        # 5. Tự động kích hoạt session để lấy hatch_vml và đánh thức VM
-        try:
-            from engine import MuseEngine
-            if CFG:
-                eng = MuseEngine(CFG)
-                for _attempt_vml in range(3):
-                    try:
-                        ren = eng.renew_session_http(all_cookies, cookies_exp, wake_vm=True)
-                        if ren and ren.get("cookies"):
-                            all_cookies = ren["cookies"]
-                            cookies_exp = ren.get("cookies_exp", cookies_exp)
-                            if "hatch_vml" in all_cookies:
-                                self.controller.log(f"[Luồng {self.worker_id}] [{email}] Kích hoạt session cốt lõi hatch_vml thành công (VM: {ren.get('vm_state')}).")
-                                break
-                    except Exception as e_inner:
-                        if _attempt_vml == 2:
-                            raise e_inner
-                        time.sleep(2)
-        except Exception as e_ren:
-            self.controller.log(f"[Luồng {self.worker_id}] [{email}] Ghi chú kích hoạt: {e_ren}")
+        # 5c. Nếu fallback Chrome vẫn chưa đủ `hatch_vml`, kích nốt bằng `curl_cffi` qua đúng proxy của luồng
+        if "hatch_vml" not in all_cookies:
+            state3, ck_fast3, exp_fast3, detail3 = _activate_session_curl_cffi(
+                all_cookies, cookies_exp, proxy_str=self.proxy_str, wake_vm=True
+            )
+            all_cookies.update(ck_fast3)
+            cookies_exp.update(exp_fast3)
+            if state3 == "ok" and "hatch_vml" in all_cookies:
+                self.controller.log(f"[Luồng {self.worker_id}] [{email}] Kích hoạt session cốt lõi hatch_vml thành công ({detail3}).")
+            elif detail3:
+                self.controller.log(f"[Luồng {self.worker_id}] [{email}] Ghi chú kích hoạt: {detail3}")
 
         if "hatch_vml" not in all_cookies:
             self.controller.log(f"[Luồng {self.worker_id}] [{email}] ✗ Chưa lấy được cookie máy ảo (hatch_vml) -> đánh dấu lỗi để chạy lại (Retry Lỗi).")
@@ -1442,6 +1727,8 @@ class WorkerController(QThread):
         self.out_dir = os.path.join(BASE_DIR, "data")
         os.makedirs(self.out_dir, exist_ok=True)
         self.export_txt_path = os.path.join(self.out_dir, "auto_login_success_cookies.txt")
+        self._fast_pool = None
+        self._fast_futures: list = []
         self._dead_emails: set[str] = set()
         dead_path = os.path.join(self.out_dir, "auto_login_dead.txt")
         if os.path.isfile(dead_path):
@@ -1465,6 +1752,12 @@ class WorkerController(QThread):
         else:
             self.log("Không dùng proxy: các luồng chạy bằng IP thật của máy.")
             worker_proxies = [None] * actual_threads
+        from concurrent.futures import ThreadPoolExecutor
+        self._fast_futures = []
+        self._fast_pool = ThreadPoolExecutor(
+            max_workers=max(8, actual_threads * 2),
+            thread_name_prefix="fast-vml",
+        )
         for i in range(actual_threads):
             w = LoginWorker(
                 worker_id=i + 1,
@@ -1480,9 +1773,25 @@ class WorkerController(QThread):
             workers.append(w)
             w.start()
 
-        # Đợi các luồng hoàn thành
+        # Đợi các luồng Chrome hoàn thành
         for w in workers:
             w.join()
+
+        # Đợi nốt các tác vụ kích hatch_vml/hatch_gw nền (curl_cffi) hoàn tất trước khi kết thúc
+        with self.lock:
+            pending_futs = list(self._fast_futures)
+        if pending_futs:
+            self.log(f"Đang chờ hoàn tất {len(pending_futs)} tác vụ kích hatch_vml nền (0 Chrome)...")
+            for fut in pending_futs:
+                try:
+                    fut.result(timeout=60)
+                except Exception:
+                    pass
+        try:
+            self._fast_pool.shutdown(wait=True)
+        except Exception:
+            pass
+        self._fast_pool = None
 
         if self.use_proxy:
             try:
@@ -1492,6 +1801,51 @@ class WorkerController(QThread):
                 pass
         self.log("Hoàn thành toàn bộ danh sách tài khoản!")
         self.finished_signal.emit()
+
+    def submit_fast_activate(
+        self,
+        worker_id: int,
+        row_idx: int,
+        email: str,
+        cookies: dict,
+        cookies_exp: dict,
+        proxy_str: str | None = None,
+    ):
+        """Đẩy bước kích `hatch_vml` + `hatch_gw` + `vm/wake` + lưu vào luồng nền `curl_cffi` để giải phóng Chrome ngay."""
+        self.update_status(row_idx, "⚡ Kích hatch_vml (0 Chrome)...", "#a78bfa")
+
+        def _job():
+            try:
+                t0 = time.monotonic()
+                state, ck_out, exp_out, detail = _activate_session_curl_cffi(
+                    cookies, cookies_exp, proxy_str=proxy_str, wake_vm=True
+                )
+                dt = time.monotonic() - t0
+                if state == "dead":
+                    self.log(f"[Luồng {worker_id}] [{email}] ☠ {detail} -> TK CHẾT, loại ra (không lưu cookie).")
+                    self.update_status(row_idx, DEAD_STATUS, "#ef4444")
+                    self.mark_dead(email)
+                    self.record_result(False)
+                    return
+                if state == "ok" and "hatch_vml" in ck_out:
+                    self.log(f"[Luồng {worker_id}] [{email}] ⚡ Kích HTTP xong trong {dt:.1f}s (0 Chrome · {detail}).")
+                    self.save_account_success(row_idx, email, ck_out, exp_out)
+                    return
+                self.log(f"[Luồng {worker_id}] [{email}] ✗ Kích HTTP chưa lấy được hatch_vml ({detail}) -> Retry Lỗi.")
+                self.update_status(row_idx, "Thiếu hatch_vml (Retry)", "#ef4444")
+                self.record_result(False)
+            except Exception as exc:
+                self.log(f"[Luồng {worker_id}] [{email}] ✗ Lỗi kích HTTP nền: {exc}")
+                self.update_status(row_idx, f"Lỗi kích HTTP: {str(exc)[:40]}", "#ef4444")
+                self.record_result(False)
+
+        pool = self._fast_pool
+        if pool is not None:
+            fut = pool.submit(_job)
+            with self.lock:
+                self._fast_futures.append(fut)
+        else:
+            _job()
 
     def stop(self):
         self.is_running = False
@@ -1913,9 +2267,9 @@ class MainWindow(QMainWindow):
         row2.addSpacing(20)
         row2.addWidget(QLabel("Số luồng:"))
         self.spin_threads = QSpinBox()
-        self.spin_threads.setRange(1, 10)
+        self.spin_threads.setRange(1, 20)
         self.spin_threads.setValue(3)
-        self.spin_threads.setToolTip("Số trình duyệt chạy cùng lúc để tăng tốc độ lấy cookie")
+        self.spin_threads.setToolTip("Số trình duyệt chạy song song (tối đa 20 luồng · Chrome rút gọn + kích hatch_vml 0 Chrome)")
         row2.addWidget(self.spin_threads)
 
         row2.addSpacing(15)
