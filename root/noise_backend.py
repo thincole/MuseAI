@@ -117,7 +117,7 @@ _RE_VUNG = re.compile(
     r"区域暂不支持|地区.{0,6}不支持|区域不可用|地区不可用|国家或地区不可用|"
     r"(?:isn't|is\s+not|not)\s+available(?:\s+for\s+this\s+account)?\s+in\s+(?:your|its|this)\s+(?:country|region)|"
     r"region\s*blocked|region(?:al)?\s*(?:restriction|block)|video_not_available|"
-    r"không\s*(?:khả\s*dụng|được\s*hỗ\s*trợ|hỗ\s*trợ)\s*(?:tại|ở)\s*(?:quốc\s*gia|khu\s*vực|vùng)|"
+    r"không\s*(?:khả\s*dụng|được\s*hỗ\s*trợ|hỗ\s*trợ)[^\n]{0,30}(?:tại|ở)\s*(?:quốc\s*gia|khu\s*vực|vùng)|"
     r"(?:giới\s*hạn|hạn\s*chế|chặn)\s*(?:khu\s*vực|vùng\s*địa\s*lý|quốc\s*gia)",
     re.I,
 )
@@ -261,7 +261,15 @@ def _lay_token_moi(cookie: str, han: float, proxy: str | None = None) -> dict:
             lan_401 = lan_401 + 1 if e.loai == "phien" else 0
             if lan_401 >= 2:
                 raise
-            if lan >= 4 or time.time() + 1 >= han:
+            is_429 = (e.ma_http == 429)
+            max_tries = 6 if is_429 else 4
+            if is_429:
+                cool = _ws_record_429(proxy)
+                if lan >= max_tries or time.time() + 1.5 >= han:
+                    raise
+                time.sleep(min(cool, max(0.0, han - time.time() - 0.5)))
+                continue
+            if lan >= max_tries or time.time() + 1 >= han:
                 if e.loai == "phien":
                     raise MuseLoi("tam", f"{e} (401/403 mot lan)", e.ma_http) from None
                 raise
@@ -290,8 +298,66 @@ def xoa_cache_token(cookie: str | None = None):
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 4) WebSocket Noise hỗ trợ Proxy (HTTP CONNECT / SOCKS5 hoặc direct)
+#    + Bộ điều tốc mở WS theo từng IP/proxy & tự giãn nhịp chung khi dính HTTP 429
 # ─────────────────────────────────────────────────────────────────────────────
 _ws_sem = threading.BoundedSemaphore(int(os.environ.get("MUSE_WS_OPEN_CONC", "80")))
+_WS_PACE_LOCK = threading.Lock()
+_WS_IP_NEXT_OPEN: dict[str, float] = {}   # proxy_key -> mốc monotonic sớm nhất cho lượt mở WS kế tiếp trên IP đó
+_WS_IP_429_STREAK: dict[str, int] = {}    # proxy_key -> chuỗi dính HTTP 429 liên tiếp (tự hạ khi mở OK)
+# Khoảng cách tối thiểu giữa 2 lần mở WS trên CÙNG 1 IP: mặc định 0.25s (~4 WS/s/IP = ~240 video/phút/IP).
+# Máy chạy 5 OVPN (CT2A) có 5 khoá độc lập -> ~20 WS/s; máy chạy 1 HMA (APTM) giãn đều ~4 WS/s, không dồn bão 429.
+_WS_OPEN_INTERVAL_S = float(os.environ.get("MUSE_WS_OPEN_INTERVAL_S", "0.25") or 0.25)
+
+
+def _ws_ip_key(proxy: str | None) -> str:
+    return _norm_proxy(proxy) or "DIRECT"
+
+
+def _ws_pace_wait(proxy: str | None, han: float) -> None:
+    """Điều tốc mở WebSocket theo từng IP/proxy để không dồn hàng chục handshake trong 1 giây gây HTTP 429."""
+    key = _ws_ip_key(proxy)
+    while True:
+        rem = han - time.time() - 4.0
+        if rem <= 0:
+            return
+        now = time.monotonic()
+        with _WS_PACE_LOCK:
+            next_ts = _WS_IP_NEXT_OPEN.get(key, 0.0)
+            streak = _WS_IP_429_STREAK.get(key, 0)
+            gap = max(0.05, _WS_OPEN_INTERVAL_S * (1.0 + min(streak, 6) * 0.45))
+            if next_ts <= now:
+                _WS_IP_NEXT_OPEN[key] = now + gap
+                return
+            wait = next_ts - now
+            if wait <= 15.0:
+                _WS_IP_NEXT_OPEN[key] = next_ts + gap
+                break
+        # Hàng đợi IP này đang dài (ví dụ 200-300 luồng cùng khởi động qua 1 IP) -> ngủ ngắn rồi kiểm tra lại
+        time.sleep(min(rem, 0.4 + 0.5 * random.random()))
+    if wait > 0:
+        time.sleep(min(wait, max(0.0, han - time.time() - 3.0)))
+
+
+def _ws_record_429(proxy: str | None) -> float:
+    """Ghi nhận HTTP 429 cho IP/proxy và giãn nhịp chung để các luồng khác trên cùng IP không đâm tiếp vào 429."""
+    key = _ws_ip_key(proxy)
+    now = time.monotonic()
+    with _WS_PACE_LOCK:
+        streak = min(_WS_IP_429_STREAK.get(key, 0) + 1, 8)
+        _WS_IP_429_STREAK[key] = streak
+        cool = min(10.0, (2.2 + 1.1 * min(streak, 5)) * (0.85 + 0.3 * random.random()))
+        _WS_IP_NEXT_OPEN[key] = max(_WS_IP_NEXT_OPEN.get(key, 0.0), now + cool)
+        return cool
+
+
+def _ws_record_ok(proxy: str | None) -> None:
+    key = _ws_ip_key(proxy)
+    with _WS_PACE_LOCK:
+        st = _WS_IP_429_STREAK.get(key, 0)
+        if st <= 1:
+            _WS_IP_429_STREAK.pop(key, None)
+        else:
+            _WS_IP_429_STREAK[key] = st - 1
 
 
 def _open_websocket_proxied(url: str, proxy: str | None = None, on_retry=None, connect_timeout: float = 25.0) -> WebSocket:
@@ -402,16 +468,33 @@ def mo_gateway(
     cur_proxy = proxy_getter(False) if proxy_getter else proxy
     while True:
         tok = lay_token(cookie, han, lam_moi, proxy=cur_proxy)
+        _ws_pace_wait(cur_proxy, han)
         if not _ws_sem.acquire(timeout=max(0.5, han - time.time() - 2)):
             raise MuseLoi("het_gio", "cho mo websocket qua lau")
         try:
-            return ProxiedGateway(cookie, proxy=cur_proxy, **tok)
+            gw = ProxiedGateway(cookie, proxy=cur_proxy, **tok)
+            _ws_record_ok(cur_proxy)
+            return gw
         except GatewayError as e:
             st = e.status
             if st in (401, 403) and not lam_moi:
                 lam_moi = True
                 continue
-            if (st in (400, 407, 429, -1) or st in RETRYABLE_UPGRADE_STATUS) and lan_loi < 2 and time.time() + 4 < han:
+            if st == 429:
+                cool = _ws_record_429(cur_proxy)
+                if lan_loi < 6 and time.time() + 5 < han:
+                    lan_loi += 1
+                    old_proxy = cur_proxy
+                    if proxy_getter:
+                        cur_proxy = proxy_getter(True)
+                    # Nếu xoay được sang proxy/IP khác (Multi-Tunnel OVPN) -> chỉ nghỉ ngắn 0.3s rồi thử IP mới ngay;
+                    # nếu vẫn cùng 1 IP (HMA) -> chờ hết nhịp giãn chung của IP này.
+                    if cur_proxy != old_proxy:
+                        time.sleep(0.25 + 0.35 * random.random())
+                    else:
+                        time.sleep(min(cool, max(0.2, han - time.time() - 3.0)))
+                    continue
+            if (st in (400, 407, -1) or st in RETRYABLE_UPGRADE_STATUS) and lan_loi < 2 and time.time() + 4 < han:
                 lan_loi += 1
                 if proxy_getter:
                     cur_proxy = proxy_getter(True)
@@ -766,7 +849,7 @@ def tao_video(
     wall_s = 0.0
     cpu_s = 0.0
     try:
-        gw = mo_gateway(cookie, min(han, t0 + 45), proxy=proxy, proxy_getter=proxy_getter)
+        gw = mo_gateway(cookie, min(han, t0 + 75), proxy=proxy, proxy_getter=proxy_getter)
         sid = _mo_phien(gw)
         _gui(gw, sid, ([muc_anh(*anh_tham_chieu)] if anh_tham_chieu else []) + [muc_chu(prompt)])
         muc, gw = _cho_tep(

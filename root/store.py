@@ -322,7 +322,7 @@ def load_accounts_with_recovery(accounts_path: str) -> list:
 
 
 _STORE_INSTANCES: dict[str, "Store"] = {}
-ACCOUNTS_PERSIST_INTERVAL = 3.0
+ACCOUNTS_PERSIST_INTERVAL = 5.0
 
 
 class Store:
@@ -481,8 +481,19 @@ class Store:
                 try:
                     with _LOCK:
                         active_ids = [lid for lids in self._HUB_LEASES.values() for lid in lids]
-                    for lid in active_ids:
-                        self._send_hub_req("POST", "/api/hub/heartbeat", {"lease_id": lid, "extend_sec": 180}, timeout=5.0)
+                    if not active_ids:
+                        continue
+                    # Gửi gộp 1 request duy nhất cho toàn bộ 300 lease (0.3s thay vì 300 request tuần tự mất 105s);
+                    # nếu Hub Server bản cũ chưa có /heartbeat-batch (404/405) thì lùi về từng lease.
+                    code, _ = self._send_hub_req(
+                        "POST",
+                        "/api/hub/heartbeat-batch",
+                        {"lease_ids": active_ids, "extend_sec": 90},
+                        timeout=8.0,
+                    )
+                    if code in (404, 405):
+                        for lid in active_ids:
+                            self._send_hub_req("POST", "/api/hub/heartbeat", {"lease_id": lid, "extend_sec": 90}, timeout=5.0)
                 except Exception:
                     pass
 
@@ -992,7 +1003,7 @@ class Store:
         payload = {
             "client_id": client_id,
             "task_type": "video",
-            "timeout_sec": 300,
+            "timeout_sec": 150,
             "preferred_id": preferred_id,
             "exclude_ids": [exclude_id] if exclude_id else [],
             "skip_exhausted": Store.SKIP_EXHAUSTED,
@@ -1100,14 +1111,6 @@ class Store:
                     fb["note"] = note[:300]
             return
         with _LOCK:
-            if aid in self._HUB_ACCOUNTS:
-                acc_h = self._HUB_ACCOUNTS[aid]
-                for k, v in kw.items():
-                    if v is not None:
-                        acc_h[k] = v
-                if "quota" in kw and kw["quota"] is not None:
-                    self._HUB_PENDING_FB.setdefault(aid, {})["quota"] = kw["quota"]
-                return acc_h
             if self.is_hub_client():
                 return None
             self._sync_from_disk()
@@ -1234,10 +1237,20 @@ class Store:
                 "from_sdk": False,
                 **fb,
             }
-            threading.Thread(
-                target=lambda: self._send_hub_req("POST", "/api/hub/release", payload, timeout=8.0),
-                daemon=True
-            ).start()
+            def _do_release(pl=payload):
+                for wait_s in (0.0, 0.5, 1.5, 3.0):
+                    if wait_s > 0:
+                        time.sleep(wait_s)
+                    code, _ = self._send_hub_req("POST", "/api/hub/release", pl, timeout=10.0)
+                    if code == 200:
+                        return
+
+            rel_pool = getattr(self, "_hub_release_pool", None)
+            if rel_pool is None:
+                from concurrent.futures import ThreadPoolExecutor
+                rel_pool = ThreadPoolExecutor(max_workers=24, thread_name_prefix="hub-rel")
+                self._hub_release_pool = rel_pool
+            rel_pool.submit(_do_release)
 
     def touch_keepalive(self, aid: str, ok: bool | None = True, note: str = ""):
         """ok=None 仅记录未确认的检测；保留上次账号状态、成功保活时间和有效期。"""
@@ -1270,7 +1283,7 @@ class Store:
                         else:
                             a["note"] = note[:300]
                     a["checked_at"] = now_ts
-            self._save_accounts()
+            self._save_accounts(force=False)
 
     def mark(self, aid: str, ok: bool, note: str = ""):
         if self.is_hub_client():
@@ -1287,7 +1300,7 @@ class Store:
                     a["ok"] = ok
                     a["note"] = note[:300]
                     a["checked_at"] = int(time.time())
-            self._save_accounts()
+            self._save_accounts(force=False)
 
     def get_account(self, aid: str) -> dict | None:
         with _LOCK:

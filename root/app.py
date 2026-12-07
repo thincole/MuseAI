@@ -226,6 +226,8 @@ def _map_noise_error(exc: Exception) -> Exception:
         return MuseGenerationError(f"Muse chỉ phản hồi văn bản: {msg}")
     if loai == "het_gio":
         return _NoiseFallbackableError(f"Hết thời gian chờ tạo (Noise): {msg}")
+    if exc.ma_http == 429 or "-> 429" in msg or "HTTP 429" in msg:
+        return _NoiseFallbackableError(f"Giới hạn tần suất IP (HTTP 429): {msg}")
     return _NoiseFallbackableError(f"Noise tạm lỗi ({loai}): {msg}")
 
 
@@ -1269,7 +1271,7 @@ _TEXT_ONLY_LEVEL: dict[str, int] = {}   # cấp cooldown tăng dần cho TK hay 
 _GEN_EVENTS: "collections.deque" = collections.deque(maxlen=20000)   # (ts, ok, category, duration_s)
 _GEN_EVENTS_LOCK = threading.Lock()
 _LAST_ALERT_TS = 0.0
-_CONGESTION_FAIL_CATS = frozenset({"Hết giờ chờ", "TK chỉ trả lời bằng chữ", "Proxy/khởi tạo trang", "Đính kèm ảnh lỗi", "Khác"})
+_CONGESTION_FAIL_CATS = frozenset({"Hết giờ chờ", "TK chỉ trả lời bằng chữ", "Proxy/khởi tạo trang", "Đính kèm ảnh lỗi", "Giới hạn tần suất IP (429)", "Khác"})
 _ACTIVE_GENS_LOCK = threading.Lock()
 _ACTIVE_GENS: dict[int, float] = {}   # token -> monotonic start ts
 
@@ -1337,6 +1339,8 @@ def _classify_fail(err_str: str, refusal: bool = False) -> str:
         return "Proxy/khởi tạo trang"
     if "ngắt kết nối" in s or "disconnected" in s or "Something went wrong" in s or "xác thực" in s:
         return "Phiên/TK hỏng"
+    if "Giới hạn tần suất IP" in s or "HTTP 429" in s or "-> 429" in s:
+        return "Giới hạn tần suất IP (429)"
     if "thời gian" in s or "超时" in s:
         return "Hết giờ chờ"
     return "Khác"
@@ -1544,10 +1548,14 @@ def _run_generation(prompt: str, kind: str, timeout: int,
             if deadline is not None and time.monotonic() >= deadline:
                 raise MuseGenerationError("Đã hết thời gian chờ tác vụ")
             if not first:
-                alt = store.acquire_account(exclude_id=cur_acc["id"], timeout=25)
+                # Trả TK cũ TRƯỚC khi thuê TK mới: tránh 1 luồng ôm 2 TK cùng lúc gây khóa chéo (deadlock) khi chạy 300–500 luồng
+                prev_id = cur_acc["id"] if cur_acc else None
+                if prev_id:
+                    store.release_account(prev_id)
+                    cur_acc = None
+                alt = store.acquire_account(exclude_id=prev_id, timeout=25)
                 if not alt:
                     break
-                store.release_account(cur_acc["id"])
                 cur_acc = alt
                 log.info("Chuyển sang tài khoản dự phòng: %s (%s)", cur_acc.get("label"), cur_acc["id"])
             first = False
@@ -1652,6 +1660,7 @@ def _run_generation(prompt: str, kind: str, timeout: int,
                 is_init_fail = "Khởi tạo trang muse.ai" in err_str or "no-file-input" in err_str
                 is_text_only = "chỉ phản hồi văn bản" in err_str
                 is_service_outage = _is_muse_service_outage(err_str)
+                is_ip_ratelimit = ("Giới hạn tần suất IP" in err_str or "HTTP 429" in err_str or "-> 429" in err_str)
                 if is_service_outage and "Dịch vụ tạo video Muse.ai đang lỗi" not in err_str:
                     err_str = f"Dịch vụ tạo video Muse.ai đang lỗi/quá tải tạm thời: {err_str[:140]}"
                     last_exc = MuseGenerationError(err_str)
@@ -1660,10 +1669,13 @@ def _run_generation(prompt: str, kind: str, timeout: int,
                 if is_service_outage:
                     log.warning("⚠️ [Muse 5xx/Quá tải] Dịch vụ tạo video Muse.ai đang lỗi tạm thời (không do TK %s): %s",
                                 cur_acc["id"], err_str[:160])
+                elif is_ip_ratelimit:
+                    log.warning("⏳ [Muse 429] Giới hạn mở WebSocket theo IP (không phải lỗi TK %s): %s",
+                                cur_acc["id"], err_str[:140])
                 else:
                     log.warning("✗ [Video Gen] Lỗi tạo video với TK %s: %s", cur_acc["id"], exc)
                 _record_gen_event(False, _classify_fail(err_str, refusal_stop))
-                if not fast_skip and not refusal_stop and not is_service_outage:
+                if not fast_skip and not refusal_stop and not is_service_outage and not is_ip_ratelimit:
                     store.record_outcome(cur_acc["id"], False)
                 if is_text_only and not refusal_stop and not is_service_outage:
                     # TK trả lời bằng chữ (không rõ lý do) 3 lần liên tiếp: thường là TK đang bị Muse hạn chế ngầm -> nghỉ 30 phút
@@ -1710,7 +1722,8 @@ def _run_generation(prompt: str, kind: str, timeout: int,
                                 cur_acc["id"], cur_acc.get("label"),
                                 "báo Something went wrong" if wrong else ("hết hạn cookie" if relogin else "bị Muse khoá bảo vệ"),
                                 1 if wrong else 6)
-                else:
+                elif not is_ip_ratelimit:
+                    # Lỗi 429 là giới hạn tốc độ mở WebSocket theo IP (không phải lỗi TK) -> không ghi đè cảnh báo vàng lên TK khoẻ
                     store.mark(cur_acc["id"], True, f"Tác vụ gián đoạn: {err_str[:75]}")
                 if is_token_out:
                     from datetime import date, timedelta
@@ -1810,11 +1823,11 @@ def _run_generation(prompt: str, kind: str, timeout: int,
                     except Exception:
                         pass
                     session = None
-                if is_service_outage and attempt == 0:
-                    # Nghỉ nhẹ 4s trước khi thử lại để không dồn request quá dày lúc Muse đang 502
+                if (is_service_outage or is_ip_ratelimit) and attempt == 0:
+                    # Nghỉ nhẹ 3–4s trước khi thử lại để không dồn request quá dày lúc Muse đang 502 / 429
                     rem_s = (deadline - time.monotonic()) if deadline is not None else 10.0
                     if rem_s > 6.0:
-                        time.sleep(4.0)
+                        time.sleep(3.5 if is_ip_ratelimit else 4.0)
             except Exception as exc:
                 log.exception("✗ [Video Gen] Ngoại lệ không xác định khi tạo video với TK %s: %s", cur_acc["id"], exc)
                 last_exc = MuseGenerationError(f"Tạo video thất bại: {exc}")

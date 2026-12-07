@@ -625,8 +625,9 @@ class AccountHubManager:
             if not lease:
                 return False, "Phiên thuê không tồn tại hoặc đã hết hạn", 0
 
-            max_expiry = lease.leased_at + 1800
-            new_exp = min(max_expiry, max(lease.expires_at, now) + extend_sec)
+            max_expiry = lease.leased_at + 600
+            # Không cộng dồn vào lease.expires_at (tránh tích luỹ lên 30 phút làm kẹt slot khi client rớt release)
+            new_exp = min(max_expiry, now + extend_sec)
 
             lease.expires_at = new_exp
             lease.last_heartbeat = now
@@ -951,6 +952,31 @@ def heartbeat_lease(req: dict, _=Depends(hub_auth)):
         "success": True,
         "message": msg,
         "remaining_sec": remaining,
+    }
+
+
+@hub_router.post("/heartbeat-batch")
+def heartbeat_lease_batch(req: dict, _=Depends(hub_auth)):
+    """Gia hạn hàng loạt toàn bộ lease_id đang chạy của 1 máy trạm trong 1 lượt HTTP duy nhất (tránh nghẽn 300 request/vòng)."""
+    raw_ids = req.get("lease_ids") or []
+    if not isinstance(raw_ids, list):
+        raise HTTPException(400, "Thiếu danh sách 'lease_ids'")
+    extend_sec = int(req.get("extend_sec") or 90)
+    ok_cnt = 0
+    miss_cnt = 0
+    for lid in raw_ids:
+        s = str(lid or "").strip()
+        if not s:
+            continue
+        ok, _msg, _rem = HUB.heartbeat(s, extend_sec=extend_sec)
+        if ok:
+            ok_cnt += 1
+        else:
+            miss_cnt += 1
+    return {
+        "success": True,
+        "extended": ok_cnt,
+        "missing": miss_cnt,
     }
 
 
