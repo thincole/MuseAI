@@ -646,6 +646,9 @@ class AccountHubManager:
         prefix = f"[{client_id}] " if client_id else ""
         status = str(feedback.get("status") or "").strip().lower()
         err_msg = str(feedback.get("error_message") or feedback.get("note") or "").strip()
+        # Lỗi HTTP 429 là giới hạn mở WebSocket theo IP của máy trạm (không phải lỗi TK):
+        # tuyệt đối không trừ điểm chất lượng TK (tránh effective_limit rớt 0) và không ghi đè cảnh báo vàng lên TK khoẻ.
+        is_ip_429 = ("HTTP 429" in err_msg or "-> 429" in err_msg or "Giới hạn tần suất IP" in err_msg)
 
         if feedback.get("quota") and isinstance(feedback["quota"], dict):
             self.store.update_account(aid, quota=feedback["quota"])
@@ -675,9 +678,10 @@ class AccountHubManager:
             )
 
         if feedback.get("vm_ok"):
-            self.store.touch_keepalive(aid, True, "Phiên hợp lệ · Sẵn sàng")
+            ok_note = f"{prefix}{err_msg}" if ("Noise OK" in err_msg) else "Phiên hợp lệ · Sẵn sàng"
+            self.store.touch_keepalive(aid, True, ok_note)
             self.store.record_vm_ok(aid)
-        elif "outcome_ok" in feedback and feedback["outcome_ok"] is not None:
+        elif not is_ip_429 and "outcome_ok" in feedback and feedback["outcome_ok"] is not None:
             self.store.record_outcome(aid, bool(feedback["outcome_ok"]))
 
         if feedback.get("vm_stuck"):
@@ -698,7 +702,7 @@ class AccountHubManager:
         if feedback.get("muse_locked") is not None:
             self.store.set_locked(aid, bool(feedback["muse_locked"]), f"{prefix}{err_msg}" if err_msg else "")
 
-        if "ok" in feedback and feedback["ok"] is not None:
+        if not is_ip_429 and "ok" in feedback and feedback["ok"] is not None:
             self.store.mark(aid, bool(feedback["ok"]), f"{prefix}{err_msg}" if err_msg else "")
         elif status == "quota_exhausted":
             self.store.block_until(aid, 3600)
@@ -706,7 +710,7 @@ class AccountHubManager:
         elif status == "cookie_expired":
             self.store.mark(aid, False, f"{prefix}Hết hạn cookie: {err_msg[:120]}")
             self.store.set_locked(aid, True, f"{prefix}Hết hạn cookie: {err_msg[:120]}")
-        elif status == "error" and err_msg:
+        elif not is_ip_429 and status == "error" and err_msg:
             self.store.mark(aid, True, f"{prefix}{err_msg[:150]}")
 
         if feedback.get("video_success"):

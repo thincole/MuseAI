@@ -1984,21 +1984,25 @@ class WorkerController(QThread):
                 }
                 if fallback_pool:
                     payload["proxy_pool"] = fallback_pool
-                r = requests.post(url, json=payload, headers=headers, timeout=5)
-                if r.status_code == 200:
-                    synced_studio = True
-                    assigned_px = None
+                for _sync_try in range(3):
                     try:
-                        added_list = r.json().get("added") or []
-                        for item in added_list:
-                            if item.get("proxy") and not assigned_px:
-                                assigned_px = item.get("proxy")
-                            if item.get("id"):
-                                requests.patch(f"{url}/{item['id']}", json={"enabled": False}, headers=headers, timeout=5)
+                        r = requests.post(url, json=payload, headers=headers, timeout=15)
+                        if r.status_code == 200:
+                            synced_studio = True
+                            assigned_px = None
+                            try:
+                                added_list = r.json().get("added") or []
+                                for item in added_list:
+                                    if item.get("proxy") and not assigned_px:
+                                        assigned_px = item.get("proxy")
+                            except Exception:
+                                pass
+                            px_note = f", Proxy: {assigned_px}" if assigned_px else ""
+                            self.log(f"[✓] [{email}] Đã đồng bộ vào MuseAI Studio (trạng thái TẮT{px_note})!")
+                            break
                     except Exception:
-                        pass
-                    px_note = f", Proxy: {assigned_px}" if assigned_px else ""
-                    self.log(f"[✓] [{email}] Đã đồng bộ vào MuseAI Studio (trạng thái TẮT{px_note})!")
+                        if _sync_try < 2:
+                            time.sleep(1.0 + _sync_try * 1.5)
             except Exception:
                 pass
 

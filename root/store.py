@@ -12,11 +12,13 @@ from collections import deque
 from datetime import date, datetime, timedelta
 
 _LOCK = threading.RLock()
-# Khóa riêng cho tasks.json: ghi task không được chặn việc thuê/trả tài khoản (_LOCK).
+# Khóa riêng cho tasks.json và ghi đĩa accounts.json: ghi đĩa không bao giờ giữ _LOCK chặn thuê/trả tài khoản.
 _TASK_LOCK = threading.Lock()
+_ACCOUNTS_DISK_LOCK = threading.Lock()
 
 # Tiến độ (progress) đổi mỗi ~0.6s cho từng luồng render: chỉ cập nhật RAM, ghi đĩa tối đa mỗi N giây.
 TASK_PERSIST_INTERVAL = 5.0
+ACCOUNTS_PERSIST_INTERVAL = 15.0
 # Chỉ giữ N task đã kết thúc mới nhất trong tasks.json (task đang chạy luôn được giữ).
 TASKS_KEEP = max(50, int(os.environ.get("MUSE2API_TASKS_KEEP", "500") or 500))
 _TERMINAL_STATUSES = ("completed", "succeeded", "success", "done", "failed")
@@ -322,7 +324,7 @@ def load_accounts_with_recovery(accounts_path: str) -> list:
 
 
 _STORE_INSTANCES: dict[str, "Store"] = {}
-ACCOUNTS_PERSIST_INTERVAL = 5.0
+# Chu kỳ ghi đĩa accounts.json dùng chung hằng số ACCOUNTS_PERSIST_INTERVAL (15.0s) ở đầu file.
 
 
 class Store:
@@ -342,6 +344,9 @@ class Store:
         self.cfg = cfg
         self._accounts_mtime = 0
         self._accounts_written_at = 0.0
+        self._accounts_dirty = False
+        self._accounts_flush_ev = threading.Event()
+        self._accounts_flusher_started = False
         self.accounts: list[dict] = []
         # Mỗi lần mở phần mềm: nếu accounts.json lành thì sao lưu 1 bản; nếu hỏng thì tự khôi phục từ bản sao lưu.
         load_accounts_with_recovery(cfg.accounts_file)
@@ -362,6 +367,9 @@ class Store:
 
     def _sync_from_disk(self):
         try:
+            # Nếu RAM đang có thay đổi chờ ghi nền hoặc luồng ghi đĩa đang ghi accounts.json -> không đọc đè bản cũ từ đĩa
+            if getattr(self, "_accounts_dirty", False) or _ACCOUNTS_DISK_LOCK.locked():
+                return
             if not os.path.isfile(self.cfg.accounts_file):
                 return
             mtime = os.path.getmtime(self.cfg.accounts_file)
@@ -401,16 +409,45 @@ class Store:
         except Exception:
             pass
 
+    def _ensure_accounts_flusher(self):
+        if getattr(self, "_accounts_flusher_started", False):
+            return
+        self._accounts_flusher_started = True
+
+        def _loop():
+            while True:
+                self._accounts_flush_ev.wait(timeout=ACCOUNTS_PERSIST_INTERVAL)
+                self._accounts_flush_ev.clear()
+                # Gom đợt thay đổi liên tiếp (vd Lay Cookie POST + gán proxy + PATCH) vào 1 lần ghi đĩa duy nhất
+                time.sleep(0.15)
+                if not getattr(self, "_accounts_dirty", False):
+                    continue
+                self._flush_accounts_now()
+
+        threading.Thread(target=_loop, daemon=True, name="accounts-disk-flusher").start()
+
+    def _flush_accounts_now(self):
+        """Chụp snapshot nhẹ dưới _LOCK (< 2ms) rồi ghi JSON gọn + fsync NGOÀI _LOCK để không bao giờ nghẽn Hub."""
+        with _LOCK:
+            if not getattr(self, "_accounts_dirty", False):
+                return
+            snap = [dict(a) for a in self.accounts]
+            self._accounts_dirty = False
+            self._accounts_written_at = time.time()
+        with _ACCOUNTS_DISK_LOCK:
+            try:
+                _write(self.cfg.accounts_file, snap, compact=True)
+                self._accounts_mtime = os.path.getmtime(self.cfg.accounts_file)
+            except Exception:
+                with _LOCK:
+                    self._accounts_dirty = True
+
     def _save_accounts(self, force: bool = True):
         now = time.time()
-        if not force and (now - getattr(self, "_accounts_written_at", 0.0)) < ACCOUNTS_PERSIST_INTERVAL:
-            return
-        _write(self.cfg.accounts_file, self.accounts)
-        self._accounts_written_at = now
-        try:
-            self._accounts_mtime = os.path.getmtime(self.cfg.accounts_file)
-        except Exception:
-            pass
+        self._accounts_dirty = True
+        self._ensure_accounts_flusher()
+        if force or (now - getattr(self, "_accounts_written_at", 0.0)) >= ACCOUNTS_PERSIST_INTERVAL:
+            self._accounts_flush_ev.set()
 
     # ---------- Chế độ Máy Trạm (Cloudflare Hub Client) ----------
     def _hub_cfg(self) -> dict:
@@ -1202,7 +1239,8 @@ class Store:
         """Ghi ép toàn bộ dữ liệu tài khoản và tasks xuống đĩa ngay (dùng khi tắt app)."""
         if not self.is_hub_client():
             with _LOCK:
-                self._save_accounts(force=True)
+                self._accounts_dirty = True
+            self._flush_accounts_now()
         try:
             self._flush_tasks_now()
         except Exception:  # noqa: BLE001
