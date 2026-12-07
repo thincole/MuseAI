@@ -7124,7 +7124,7 @@
     const checked = Array.from(box.querySelectorAll("input[type='checkbox']:checked"))
       .map(el => (el.value || "").trim())
       .filter(Boolean);
-    return checked.slice(0, 4);
+    return checked.slice(0, 10);
   }
 
   function _updateMultiOvpnHint() {
@@ -7159,6 +7159,7 @@
     box.innerHTML = "";
     for (const p of profiles) {
       const pname = p.name || "";
+      if (/^(?:active|run(?:_\d+)?)\.ovpn$/i.test(pname)) continue;
       const code = p.code || pname.split(/[._-]/)[0].toUpperCase();
       const flag = (p.label || "").split(" ")[0] || "🌐";
       const lbl = document.createElement("label");

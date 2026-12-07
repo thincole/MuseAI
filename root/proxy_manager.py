@@ -982,7 +982,7 @@ def list_ovpn_profiles() -> list[dict]:
             continue
         for fname in names:
             low = fname.lower()
-            if not low.endswith(".ovpn") or low in skip_names or low in seen:
+            if not low.endswith(".ovpn") or low in skip_names or re.match(r"^run_\d+\.ovpn$", low) or low in seen:
                 continue
             full = os.path.join(folder, fname)
             if not os.path.isfile(full):
@@ -1143,6 +1143,20 @@ def start_managed_openvpn(
         used_if_indices: set[int] = set(busy_if_indices)
         used_ports: set[int] = set()
 
+        before_if_indices = {
+            int(a["if_index"])
+            for a in hma_proxy.list_ipv4_adapters()
+            if a.get("ip") and a.get("if_index")
+        }
+        before_pairs = {
+            (int(a["if_index"]), str(a.get("ip") or ""))
+            for a in hma_proxy.list_ipv4_adapters()
+            if a.get("ip") and a.get("if_index")
+        }
+
+        # Pha 1: Khởi chạy SONG SONG toàn bộ tiến trình openvpn.exe (mỗi nước gắn 1 card ovpn-dco riêng qua --dev-node)
+        # -> mở 8 tunnel chỉ mất ~18-25s thay vì nối tuần tự 8 × 20s = ~160s!
+        launched: list[dict] = []
         for idx, (pname, clean_ovpn, ovpn_info) in enumerate(prepared):
             run_file = OVPN_RUN_FILE if idx == 0 else os.path.join(VPN_DATA_DIR, f"run_{idx}.ovpn")
             log_file = OVPN_LOG_FILE if idx == 0 else os.path.join(VPN_DATA_DIR, f"openvpn_{idx}.log")
@@ -1152,19 +1166,7 @@ def start_managed_openvpn(
                 with open(log_file, "w", encoding="utf-8") as f:
                     f.write("")
             except OSError:
-                # Nếu file log cũ vẫn bị khóa -> dùng file log mới tinh, tuyệt đối không đọc nhầm dòng cũ
                 log_file = os.path.join(VPN_DATA_DIR, f"openvpn_{idx}_{int(time.time())}.log")
-
-            before_if_indices = {
-                int(a["if_index"])
-                for a in hma_proxy.list_ipv4_adapters()
-                if a.get("ip") and a.get("if_index")
-            }
-            before_pairs = {
-                (int(a["if_index"]), str(a.get("ip") or ""))
-                for a in hma_proxy.list_ipv4_adapters()
-                if a.get("ip") and a.get("if_index")
-            }
 
             dev_node = dco_nodes[idx] if idx < len(dco_nodes) else ""
             cmd = hma_proxy.build_openvpn_command(ovpn_exe, run_file, log_file, auth_path, dev_node=dev_node)
@@ -1176,28 +1178,55 @@ def start_managed_openvpn(
                 stderr=subprocess.DEVNULL,
                 creationflags=flags,
             )
+            launched.append({
+                "idx": idx,
+                "pname": pname,
+                "ovpn_info": ovpn_info,
+                "dev_node": dev_node,
+                "log_file": log_file,
+                "proc": proc,
+                "connected": False,
+                "err": "",
+            })
+            if idx + 1 < len(prepared):
+                time.sleep(0.25)
 
-            tunnel_err = ""
-            connected = False
-            deadline = time.time() + max(10.0, float(timeout))
-            while time.time() < deadline:
-                log_txt = _tail_text_file(log_file, max_lines=60)
-                if proc.poll() is not None:
-                    tunnel_err = f"OpenVPN dừng sớm (mã {proc.returncode}): {_summarize_ovpn_error(log_txt)}"
-                    break
+        # Pha 2: Chờ song song toàn bộ tunnel hoàn tất bắt tay TLS/DCO
+        deadline = time.time() + max(12.0, float(timeout))
+        while time.time() < deadline:
+            pending = 0
+            for item in launched:
+                if item["connected"] or item["err"]:
+                    continue
+                log_txt = _tail_text_file(item["log_file"], max_lines=60)
+                if item["proc"].poll() is not None:
+                    item["err"] = f"OpenVPN dừng sớm (mã {item['proc'].returncode}): {_summarize_ovpn_error(log_txt)}"
+                    continue
                 if "Initialization Sequence Completed" in log_txt:
-                    connected = True
-                    break
-                time.sleep(0.45)
+                    item["connected"] = True
+                    continue
+                pending += 1
+            if pending == 0:
+                break
+            time.sleep(0.4)
 
-            if not connected and not tunnel_err:
-                log_txt = _tail_text_file(log_file, max_lines=60)
-                tunnel_err = f"Quá thời gian kết nối OpenVPN ({int(timeout)}s): {_summarize_ovpn_error(log_txt)}"
+        for item in launched:
+            if not item["connected"] and not item["err"]:
+                log_txt = _tail_text_file(item["log_file"], max_lines=60)
+                item["err"] = f"Quá thời gian kết nối OpenVPN ({int(timeout)}s): {_summarize_ovpn_error(log_txt)}"
 
-            if tunnel_err:
+        # Pha 3: Ghép card IPv4, cô lập route & mở cầu nối hma_proxy.py cho các tunnel đã kết nối thành công
+        for item in launched:
+            idx = item["idx"]
+            pname = item["pname"]
+            ovpn_info = item["ovpn_info"]
+            dev_node = item["dev_node"]
+            proc = item["proc"]
+
+            if item["err"]:
                 _terminate_proc_safe(proc)
-                failed_tunnels.append({"profile": pname, "error": tunnel_err})
-                log.warning("🛡️ [OpenVPN Tunnel #%d] %s thất bại: %s", idx + 1, pname, tunnel_err)
+                failed_tunnels.append({"profile": pname, "error": item["err"]})
+                log.warning("🛡️ [OpenVPN Tunnel #%d] %s thất bại: %s", idx + 1, pname, item["err"])
                 continue
 
             # Chờ Windows cấp IPv4 cho đúng card dev_node (hoặc card OpenVPN mới mở, tuyệt đối không đụng used_if_indices)
@@ -2436,6 +2465,7 @@ def sync_all_accounts_with_homeproxy(rebalance: bool = False) -> dict:
     # Số TK đang vượt mức chia đều (chỉ báo, không tự chuyển nếu người dùng chưa xác nhận)
     overloaded = sum(max(0, n - cap) for n in loads.values()) if not rebalance else 0
     rebalanced = 0
+    bulk_updates: dict[str, dict] = {}
     for a in to_assign:
         if not loads:
             break
@@ -2443,8 +2473,19 @@ def sync_all_accounts_with_homeproxy(rebalance: bool = False) -> dict:
         loads[chosen] += 1
         if a.get("proxy"):
             rebalanced += 1
-        assign_sticky_proxy(a["id"], chosen, alive_ip.get(chosen, ""))
+        bulk_updates[a["id"]] = {
+            "proxy": chosen,
+            "proxy_ip": alive_ip.get(chosen, ""),
+            "proxy_status": "alive",
+            "proxy_error": "",
+        }
         assigned_count += 1
+    if bulk_updates:
+        if hasattr(store, "bulk_update_accounts"):
+            store.bulk_update_accounts(bulk_updates)
+        else:
+            for aid, kw in bulk_updates.items():
+                assign_sticky_proxy(aid, kw["proxy"], kw["proxy_ip"])
     if alive_ip:
         log.info("📌 [Proxy Manager] %d TK / %d proxy sống (của %d HomeProxy): gán mới %d, đổi proxy %d TK "
                  "(proxy chết/không còn trong danh sách%s), mức chia đều %d TK/proxy, đang vượt mức %d TK",

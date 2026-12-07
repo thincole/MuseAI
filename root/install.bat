@@ -5,6 +5,7 @@ cd /d "%~dp0"
 
 echo ====================================================================
 echo         MuseAI Video Studio Pro - Cai Dat Moi Truong Tu Dong
+echo            (Ho tro che do Khong Chrome - Noise Gateway)
 echo ====================================================================
 echo.
 
@@ -64,23 +65,37 @@ echo [*] Su dung trinh thuc thi Python: %PY_CMD%
 echo.
 
 if /i "%~1"=="--check" exit /b 0
+if /i "%~1"=="--verify-only" goto :verify_env
 
-echo [*] Dang kiem tra va nang cap Pip...
-"%PY_CMD%" -m pip install --upgrade pip
+echo [*] [1/5] Dang nang cap Pip, Setuptools va Wheel...
+"%PY_CMD%" -m pip install --upgrade pip setuptools wheel --no-warn-script-location
 if errorlevel 1 goto :pip_fail
 echo.
 
-echo [*] Dang cai dat cac thu vien phu thuoc (FastAPI, Uvicorn, PyWebView, PyQt6, DrissionPage...)...
-"%PY_CMD%" -m pip install -r requirements.txt
+echo [*] [2/5] Dang cai dat thu vien nen + Zero-Chrome Noise (FastAPI, Uvicorn, PyWebView, PyQt6, DrissionPage, curl_cffi, noiseprotocol, protobuf, muse-cli)...
+"%PY_CMD%" -m pip install --upgrade -r requirements.txt --no-warn-script-location
 if errorlevel 1 (
     echo.
     echo [!] Cai thu vien that bai lan 1, thu lai lan 2 ...
-    "%PY_CMD%" -m pip install -r requirements.txt
+    "%PY_CMD%" -m pip install --upgrade -r requirements.txt --no-warn-script-location
+    if errorlevel 1 goto :pip_fail
+)
+echo.
+
+echo [*] [3/5] Dang kiem tra goi Zero-Chrome Noise Gateway...
+"%PY_CMD%" -c "import curl_cffi, noise, google.protobuf, muse_cli.gateway" >nul 2>nul
+if errorlevel 1 (
+    echo [!] Chua nap du goi Noise -> dang cai bo sung rieng...
+    "%PY_CMD%" -m pip install --upgrade "curl_cffi>=0.17.0" "cryptography>=42.0.0" "noiseprotocol>=0.3.1" "protobuf>=7.36.2" "muse-cli @ https://github.com/nikships/muse-cli/archive/65a8e24.zip" --no-warn-script-location
     if errorlevel 1 goto :pip_fail
 )
 
 echo.
-echo [*] Dang kiem tra OpenVPN...
+echo [*] [4/5] Dang kiem tra FFmpeg / FFprobe (de ghep Outro 12s / noi clip 16s)...
+call :ensure_ffmpeg
+
+echo.
+echo [*] [5/5] Dang kiem tra OpenVPN (Multi-Tunnel co lap)...
 call :ensure_openvpn
 
 echo.
@@ -88,6 +103,8 @@ echo [*] Dang khoi tao cac thu muc du lieu...
 if not exist "data" mkdir "data"
 if not exist "data\media" mkdir "data\media"
 if not exist "data\downloads" mkdir "data\downloads"
+if not exist "data\vpn" mkdir "data\vpn"
+if not exist "..\OpenVPN" mkdir "..\OpenVPN"
 
 if not exist ".env" (
     if exist ".env.example" (
@@ -96,14 +113,44 @@ if not exist ".env" (
     )
 )
 
+:verify_env
+echo.
+echo [*] Dang kiem tra tong the moi truong MuseAI...
+"%PY_CMD%" -c "import fastapi, uvicorn, psutil, PIL, psycopg2, curl_cffi, noise, google.protobuf, muse_cli.gateway, noise_backend; print(f'  [OK] Python libs + Noise Gateway san sang (curl_cffi={curl_cffi.__version__}, protobuf={google.protobuf.__version__}, routes={len(muse_cli.gateway.ROUTES)})')"
+if errorlevel 1 goto :pip_fail
+
+where ffmpeg >nul 2>nul
+if not errorlevel 1 (
+    echo   [OK] FFmpeg / FFprobe da san sang
+) else if exist "C:\ffmpeg\bin\ffmpeg.exe" (
+    echo   [OK] FFmpeg / FFprobe da san sang ^(C:\ffmpeg\bin^)
+) else (
+    echo   [!] Chua thay FFmpeg trong PATH ^(co the mo lai CMD/app hoac cai thu cong^)
+)
+
+if exist "C:\Program Files\OpenVPN\bin\openvpn.exe" (
+    echo   [OK] OpenVPN da san sang ^(Program Files^)
+) else if exist "C:\Program Files (x86)\OpenVPN\bin\openvpn.exe" (
+    echo   [OK] OpenVPN da san sang ^(Program Files x86^)
+) else (
+    where openvpn >nul 2>nul
+    if not errorlevel 1 (
+        echo   [OK] OpenVPN da san sang ^(PATH^)
+    ) else (
+        echo   [!] Chua thay OpenVPN ^(neu dung Proxy tay hoac HMA toan may thi khong can^)
+    )
+)
+
+if /i "%~1"=="--verify-only" exit /b 0
+
 echo.
 echo ====================================================================
 echo  [V] CAI DAT MOI TRUONG THANH CONG!
 echo.
 echo  Ban co the bat dau su dung:
 echo    - Chay ung dung Desktop : Chay file "Chay_MESUAI.bat"
-echo    - Thu hoach Cookie      : Chay file "Chay_Lay Cookie1.bat"
-echo    - Day code len GitHub   : Chay file "upload-github.bat"
+echo    - Chay May Chu Hub      : Chay file "Chay_Server_May_Chu.bat"
+echo    - Thu hoach Cookie      : Chay file "Lay Cookie1.bat"
 echo    - Cap nhat phien ban    : Chay file "update.bat"
 echo ====================================================================
 echo.
@@ -115,6 +162,7 @@ echo.
 echo ====================================================================
 echo [LOI] Cai dat thu vien KHONG thanh cong (xem thong bao do o tren).
 echo   - Kiem tra ket noi Internet roi chay lai install.bat
+echo   - Neu MuseAI dang mo, hay TAT han MuseAI roi chay lai install.bat
 echo   - Neu van loi, chup man hinh nay gui cho nguoi ho tro
 echo ====================================================================
 echo.
@@ -139,6 +187,21 @@ exit /b 0
 if not "%PY_CMD%"=="" exit /b 0
 "%~1" --version >nul 2>nul
 if not errorlevel 1 set "PY_CMD=%~1"
+exit /b 0
+
+:ensure_ffmpeg
+where ffmpeg >nul 2>nul
+if not errorlevel 1 exit /b 0
+if exist "C:\ffmpeg\bin\ffmpeg.exe" exit /b 0
+where winget >nul 2>nul
+if not errorlevel 1 (
+    echo [*] Chua thay FFmpeg - dang cai qua winget ^(Gyan.FFmpeg^)...
+    winget install --id Gyan.FFmpeg -e --silent --accept-package-agreements --accept-source-agreements
+)
+where ffmpeg >nul 2>nul
+if not errorlevel 1 exit /b 0
+echo [*] Dang tai FFmpeg essentials zip tu gyan.dev vao C:\ffmpeg ...
+powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; try { $z=Join-Path $env:TEMP 'ffmpeg.zip'; Invoke-WebRequest -UseBasicParsing -Uri 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip' -OutFile $z; $tmp=Join-Path $env:TEMP 'ffmpeg_ext'; Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue; Expand-Archive -Path $z -DestinationPath $tmp -Force; $bin=Get-ChildItem -Path $tmp -Recurse -Filter 'ffmpeg.exe' | Select-Object -First 1 -ExpandProperty DirectoryName; if ($bin) { New-Item -ItemType Directory -Force -Path 'C:\ffmpeg\bin' | Out-Null; Copy-Item (Join-Path $bin '*.exe') 'C:\ffmpeg\bin\' -Force; $up=[Environment]::GetEnvironmentVariable('Path','User'); if ($up -notlike '*C:\ffmpeg\bin*') { [Environment]::SetEnvironmentVariable('Path', ($up.TrimEnd(';') + ';C:\ffmpeg\bin'), 'User') } }; Remove-Item -Force $z -ErrorAction SilentlyContinue; Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue } catch { Write-Host $_.Exception.Message }"
 exit /b 0
 
 :ensure_openvpn

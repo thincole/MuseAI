@@ -1333,6 +1333,26 @@ class Store:
                     return a
         return None
 
+    def bulk_update_accounts(self, updates: dict[str, dict]) -> int:
+        """Cập nhật hàng loạt nhiều tài khoản trong 1 lần ghi accounts.json duy nhất (nhanh gấp ~500x khi gán proxy cho 900+ TK)."""
+        if not updates:
+            return 0
+        changed = 0
+        with self._COND:
+            self._sync_from_disk()
+            for a in self.accounts:
+                kw = updates.get(a["id"])
+                if not kw:
+                    continue
+                for k, v in kw.items():
+                    if v is not None:
+                        a[k] = v
+                changed += 1
+            if changed:
+                self._save_accounts(force=True)
+                self._COND.notify_all()
+        return changed
+
     def set_all_enabled(self, enabled: bool) -> int:
         """Bật hoặc Tắt giao việc cho toàn bộ tài khoản trong hệ thống."""
         flag = bool(enabled)
