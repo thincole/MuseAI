@@ -65,6 +65,7 @@ pause > nul
 exit /b 1
 
 :py_found
+call :ensure_webview2
 call :ensure_openvpn
 
 echo [*] Trinh thuc thi Python: %PY_EXE% %PY_ARGS%
@@ -89,6 +90,34 @@ if %errorlevel% neq 0 (
     pause
 )
 exit /b %errorlevel%
+
+:has_webview2
+reg query "HKLM\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" /v pv 2>nul | findstr /R /C:"REG_SZ.*[1-9][0-9]*\." >nul 2>&1
+if not errorlevel 1 exit /b 0
+reg query "HKLM\SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" /v pv 2>nul | findstr /R /C:"REG_SZ.*[1-9][0-9]*\." >nul 2>&1
+if not errorlevel 1 exit /b 0
+reg query "HKCU\SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" /v pv 2>nul | findstr /R /C:"REG_SZ.*[1-9][0-9]*\." >nul 2>&1
+if not errorlevel 1 exit /b 0
+exit /b 1
+
+:ensure_webview2
+call :has_webview2
+if not errorlevel 1 exit /b 0
+echo [!] Chua co Microsoft Edge WebView2 Runtime - dang tu dong tai va cai dat...
+set "WV2_SETUP=%TEMP%\MicrosoftEdgeWebview2Setup.exe"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; try { Invoke-WebRequest -UseBasicParsing -Uri 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile '%WV2_SETUP%' } catch { Write-Host $_.Exception.Message; exit 1 }"
+if exist "%WV2_SETUP%" (
+    echo [*] Dang cai dat Microsoft Edge WebView2 Runtime ^(vui long cho 20-60 giay^)...
+    start "" /wait "%WV2_SETUP%" /silent /install
+    del /q "%WV2_SETUP%" >nul 2>nul
+)
+call :has_webview2
+if not errorlevel 1 exit /b 0
+where winget >nul 2>nul
+if not errorlevel 1 (
+    winget install --id Microsoft.EdgeWebView2Runtime -e --silent --accept-package-agreements --accept-source-agreements
+)
+exit /b 0
 
 :ensure_openvpn
 if exist "C:\Program Files\OpenVPN\bin\openvpn.exe" exit /b 0

@@ -67,12 +67,12 @@ echo.
 if /i "%~1"=="--check" exit /b 0
 if /i "%~1"=="--verify-only" goto :verify_env
 
-echo [*] [1/5] Dang nang cap Pip, Setuptools va Wheel...
+echo [*] [1/6] Dang nang cap Pip, Setuptools va Wheel...
 "%PY_CMD%" -m pip install --upgrade pip setuptools wheel --no-warn-script-location
 if errorlevel 1 goto :pip_fail
 echo.
 
-echo [*] [2/5] Dang cai dat thu vien nen + Zero-Chrome Noise (FastAPI, Uvicorn, PyWebView, PyQt6, DrissionPage, curl_cffi, noiseprotocol, protobuf, muse-cli)...
+echo [*] [2/6] Dang cai dat thu vien nen + Zero-Chrome Noise (FastAPI, Uvicorn, PyWebView, PyQt6, DrissionPage, curl_cffi, noiseprotocol, protobuf, muse-cli)...
 "%PY_CMD%" -m pip install --upgrade -r requirements.txt --no-warn-script-location
 if errorlevel 1 (
     echo.
@@ -82,7 +82,7 @@ if errorlevel 1 (
 )
 echo.
 
-echo [*] [3/5] Dang kiem tra goi Zero-Chrome Noise Gateway...
+echo [*] [3/6] Dang kiem tra goi Zero-Chrome Noise Gateway...
 "%PY_CMD%" -c "import curl_cffi, noise, google.protobuf, muse_cli.gateway" >nul 2>nul
 if errorlevel 1 (
     echo [!] Chua nap du goi Noise -> dang cai bo sung rieng...
@@ -91,11 +91,15 @@ if errorlevel 1 (
 )
 
 echo.
-echo [*] [4/5] Dang kiem tra FFmpeg / FFprobe (de ghep Outro 12s / noi clip 16s)...
+echo [*] [4/6] Dang kiem tra Microsoft Edge WebView2 Runtime (giao dien Desktop)...
+call :ensure_webview2
+
+echo.
+echo [*] [5/6] Dang kiem tra FFmpeg / FFprobe (de ghep Outro 12s / noi clip 16s)...
 call :ensure_ffmpeg
 
 echo.
-echo [*] [5/5] Dang kiem tra OpenVPN (Multi-Tunnel co lap)...
+echo [*] [6/6] Dang kiem tra OpenVPN (Multi-Tunnel co lap)...
 call :ensure_openvpn
 
 echo.
@@ -118,6 +122,17 @@ echo.
 echo [*] Dang kiem tra tong the moi truong MuseAI...
 "%PY_CMD%" -c "import fastapi, uvicorn, psutil, PIL, psycopg2, curl_cffi, noise, google.protobuf, muse_cli.gateway, noise_backend; print(f'  [OK] Python libs + Noise Gateway san sang (curl_cffi={curl_cffi.__version__}, protobuf={google.protobuf.__version__}, routes={len(muse_cli.gateway.ROUTES)})')"
 if errorlevel 1 goto :pip_fail
+
+call :has_webview2
+if not errorlevel 1 (
+    echo   [OK] Microsoft Edge WebView2 Runtime da san sang
+) else (
+    echo   [!] Chua thay Edge WebView2 Runtime ^(tai thu cong: https://go.microsoft.com/fwlink/p/?LinkId=2124703^)
+)
+"%PY_CMD%" -c "import winreg; k=winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r'SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full'); r,_=winreg.QueryValueEx(k,'Release'); exit(0 if int(r)>=394802 else 1)" >nul 2>nul
+if errorlevel 1 (
+    echo   [!] .NET Framework duoi 4.6.2 ^(can cai .NET Framework 4.8 de WebView2 hoat dong^)
+)
 
 where ffmpeg >nul 2>nul
 if not errorlevel 1 (
@@ -187,6 +202,47 @@ exit /b 0
 if not "%PY_CMD%"=="" exit /b 0
 "%~1" --version >nul 2>nul
 if not errorlevel 1 set "PY_CMD=%~1"
+exit /b 0
+
+:has_webview2
+reg query "HKLM\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" /v pv 2>nul | findstr /R /C:"REG_SZ.*[1-9][0-9]*\." >nul 2>&1
+if not errorlevel 1 exit /b 0
+reg query "HKLM\SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" /v pv 2>nul | findstr /R /C:"REG_SZ.*[1-9][0-9]*\." >nul 2>&1
+if not errorlevel 1 exit /b 0
+reg query "HKCU\SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" /v pv 2>nul | findstr /R /C:"REG_SZ.*[1-9][0-9]*\." >nul 2>&1
+if not errorlevel 1 exit /b 0
+exit /b 1
+
+:ensure_webview2
+call :has_webview2
+if not errorlevel 1 (
+    echo   [OK] Da co Microsoft Edge WebView2 Runtime.
+    exit /b 0
+)
+echo [!] Chua co Microsoft Edge WebView2 Runtime - dang tu dong tai va cai dat...
+set "WV2_SETUP=%TEMP%\MicrosoftEdgeWebview2Setup.exe"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; try { Invoke-WebRequest -UseBasicParsing -Uri 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile '%WV2_SETUP%' } catch { Write-Host $_.Exception.Message; exit 1 }"
+if exist "%WV2_SETUP%" (
+    echo [*] Dang cai dat Microsoft Edge WebView2 Runtime ^(vui long cho 20-60 giay^)...
+    start "" /wait "%WV2_SETUP%" /silent /install
+    del /q "%WV2_SETUP%" >nul 2>nul
+)
+call :has_webview2
+if not errorlevel 1 (
+    echo   [V] Da cai xong Microsoft Edge WebView2 Runtime.
+    exit /b 0
+)
+where winget >nul 2>nul
+if not errorlevel 1 (
+    echo [*] Thu cai Edge WebView2 Runtime bang winget...
+    winget install --id Microsoft.EdgeWebView2Runtime -e --silent --accept-package-agreements --accept-source-agreements
+)
+call :has_webview2
+if not errorlevel 1 (
+    echo   [V] Da cai xong Microsoft Edge WebView2 Runtime ^(winget^).
+    exit /b 0
+)
+echo [!] Khong tu cai duoc WebView2. Neu giao dien bi loi mau, tai thu cong: https://go.microsoft.com/fwlink/p/?LinkId=2124703
 exit /b 0
 
 :ensure_ffmpeg
