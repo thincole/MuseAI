@@ -101,14 +101,14 @@ _RE_HET = re.compile(
     r"次数.{0,6}(?:用完|用尽)|触达\s*429\s*限流|"
     r"429[^\n]{0,20}(?:限流|额度|配额|quota|limit|giới hạn|hạn mức)|"
     r"đã\s*hết\s*mức\s*sử\s*dụng|out\s*of\s*usage|"
-    r"hết\s*(?:hạn\s*mức|hạn\s*ngạch|mức\s*sử\s*dụng|quota|lượt\s*(?:tạo|video))|"
-    r"(?:đạt|chạm|vượt|lỗi|báo)\s*giới\s*hạn\s*(?:(?:tạo\s*)?video|24\s*giờ|24h|hàng\s*ngày)|"
-    r"giới\s*hạn\s*(?:tạo\s*)?video\s*(?:trong\s*)?(?:24\s*(?:giờ|h)|hàng\s*ngày|trong\s*ngày)|"
+    r"hết\s*(?:hạn\s*mức|hạn\s*ngạch|giới\s*hạn|mức\s*sử\s*dụng|quota|lượt\s*(?:tạo|video))|"
+    r"(?:đạt|chạm|vượt|hết|lỗi|báo)\s*giới\s*hạn\s*(?:(?:tạo\s*)?video|24\s*giờ|24h|hàng\s*ngày)|"
+    r"giới\s*hạn\s*(?:tạo\s*)?video\s*(?:trong\s*)?(?:24\s*(?:giờ|h)|hàng\s*ngày|trong\s*ngày|hôm\s*nay)|"
     r"(?:hạn\s*mức|hạn\s*ngạch|giới\s*hạn|quota)[^\n]{0,55}(?:đã\s*hết|vẫn\s*đang\s*hết|đang\s*hết|cạn\s*kiệt|chưa\s*khôi\s*phục|vượt\s*quá)|"
     r"trong\s*24\s*giờ\s*qua[^\n]{0,30}(?:đã\s*hết|đang\s*hết)|"
     r"daily_budget_exhausted|video_daily_budget_exhausted|video\s*budget|"
     r"(?:24-hour|daily)\s+video\s+(?:generation\s+)?(?:limit|quota)|"
-    r"video\s+limit\s+reached|generation\s+limit\s+reached|"
+    r"video\s+limit[^\n]{0,35}(?:reached|exhausted|đã\s*đạt|đạt|hết|chạm)|generation\s+limit\s+reached|"
     r"quota\s+(?:is\s+)?(?:exhausted|maxed|reached|used up)|out\s+of\s+credits|token\s+limit|"
     r"Scheduled task[\s\S]{0,120}(?:视频|额度|配额|video|quota|tomorrow|will finish|will generate)",
     re.I,

@@ -57,6 +57,7 @@ except ImportError:
     Store = None
 
 from mail_otp_api import (
+    extract_mail_otp,
     fetch_otp_dongvan_or_smail1s,
     is_recent_mail_time,
     is_tempmailplus_account,
@@ -118,6 +119,8 @@ def format_cookie_header(cookies: dict[str, str]) -> str:
 # dùng `curl_cffi` (impersonate="chrome") gọi /api/session -> /api/auth/check
 # -> /api/hatch/token -> /api/hatch/vm/wake để lấy đủ `hatch_vml` + `hatch_gw`.
 # ============================================================================
+_CHROME_FALLBACK_SEM = threading.Semaphore(12)
+
 _LEAN_BLOCKED_URLS = [
     "*.mp4*", "*.webm*", "*.mov*", "*.m4v*", "*.m3u8*",
     "*.mp3*", "*.wav*", "*.ogg*",
@@ -223,6 +226,32 @@ def _merge_set_cookie_headers(resp, cookies_out: dict[str, str], exp_out: dict[s
                 cookies_out[str(k)] = str(v)
     except Exception:
         pass
+
+
+def _extract_muse_cookies_from_session(sess) -> tuple[dict[str, str], dict[str, int]]:
+    """Trích cookie domain `muse.ai` từ phiên curl_cffi (loại bỏ cookie tạm `hatch_native_auth_*`)."""
+    ck: dict[str, str] = {}
+    exp: dict[str, int] = {}
+    try:
+        jar = getattr(sess.cookies, "jar", sess.cookies)
+        for c in jar:
+            dom = str(getattr(c, "domain", "") or "").lower()
+            name = str(getattr(c, "name", "") or "").strip()
+            val = str(getattr(c, "value", "") or "")
+            if not name or not val or "muse.ai" not in dom or name.startswith("hatch_native_auth_"):
+                continue
+            ck[name] = val
+            ex = getattr(c, "expires", None)
+            if ex is not None:
+                try:
+                    ex_i = int(float(ex))
+                    if ex_i > 0:
+                        exp[name] = ex_i
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    return ck, exp
 
 
 def _activate_session_curl_cffi(
@@ -649,6 +678,141 @@ def tuan89_extract_otp(mail: dict) -> str | None:
 
 
 # ============================================================================
+# NGUỒN ĐỌC OTP THỨ 5: hòm thư http://mail.monteam.net:8025/ (Monteam OTP Viewer)
+# Hỗ trợ định dạng:
+#   user@monteam.net
+#   user@monteam.net|password|...
+#   user@domain.com|http://mail.monteam.net:8025/ (hoặc ?email=...)
+#   http://mail.monteam.net:8025/?email=user%40monteam.net
+# ============================================================================
+MONTEAM_API_BASES = (
+    "http://mail.monteam.net:8025",
+    "http://23.172.120.194:8025",
+)
+MONTEAM_ATTEMPTS = 18     # số lần hỏi API (18 x 3s ~ 54s)
+MONTEAM_INTERVAL = 3      # giây giữa 2 lần hỏi
+
+
+def is_monteam_account(acc_line: str, email: str = "") -> bool:
+    """Kiểm tra xem dòng tài khoản có dùng dịch vụ OTP Monteam (:8025) hay không."""
+    target = f"{acc_line} {email}".lower()
+    return (
+        "monteam.net" in target
+        or "23.172.120.194:8025" in target
+        or bool(re.search(r"https?://[^|\s]+:8025", target))
+    )
+
+
+def parse_monteam_email(acc_line: str, email: str = "") -> str:
+    """Tách địa chỉ email sạch cho Monteam (hỗ trợ cả dòng chỉ có username khi kèm link monteam)."""
+    clean = parse_tuan89_email(acc_line, email).strip().lower()
+    if "@" in clean and not clean.startswith("http"):
+        return clean
+    first = (acc_line or "").split("|")[0].strip().strip('"\'').lower()
+    if first and not first.startswith("http"):
+        return first if "@" in first else f"{first}@monteam.net"
+    return clean
+
+
+def _monteam_mail_key(mail: dict) -> str:
+    """Tạo khóa định danh thư ổn định cho snapshot seen (phòng trường hợp JSON không có trường id)."""
+    mid = mail.get("id") or mail.get("_id")
+    if mid:
+        return str(mid)
+    return f"{mail.get('created_at', '')}|{mail.get('subject', '')}|{mail.get('from', '')}|{str(mail.get('body', ''))[:80]}"
+
+
+def monteam_fetch(email: str, acc_line: str = "", timeout: float = 10.0) -> list[dict] | None:
+    """Gọi API http://mail.monteam.net:8025/api/email/{domain}/{user}/?page=1&limit=20."""
+    import urllib.parse
+    import urllib.request
+
+    clean_email = parse_monteam_email(acc_line, email)
+    if "@" not in clean_email:
+        return None
+    user, dom = clean_email.split("@", 1)
+    if not user or not dom:
+        return None
+
+    bases: list[str] = []
+    for part in str(acc_line or "").split("|"):
+        m_orig = re.search(r"(https?://[^/\s]+:8025)", part.strip(), re.IGNORECASE)
+        if m_orig:
+            b = m_orig.group(1).rstrip("/")
+            if b not in bases:
+                bases.append(b)
+    for b in MONTEAM_API_BASES:
+        if b not in bases:
+            bases.append(b)
+
+    path = f"/api/email/{urllib.parse.quote(dom)}/{urllib.parse.quote(user)}/?page=1&limit=20"
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
+        "Accept": "application/json, text/plain, */*",
+    }
+    for base in bases:
+        try:
+            req = urllib.request.Request(f"{base}{path}", headers=headers)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            if isinstance(data, dict) and isinstance(data.get("emails"), list):
+                matched = []
+                for m in data["emails"]:
+                    if not isinstance(m, dict):
+                        continue
+                    to_addr = str(m.get("to") or "").strip().lower()
+                    if to_addr and to_addr != clean_email:
+                        continue
+                    matched.append(m)
+                return matched
+        except Exception:  # noqa: BLE001
+            continue
+    return None
+
+
+def monteam_extract_otp(mail: dict) -> str | None:
+    """Bóc mã OTP từ thư Monteam (ưu tiên trường `otp` từ server rồi fallback sang nội dung/tiêu đề)."""
+    if not isinstance(mail, dict):
+        return None
+    for k in ("otp", "otp_code", "code"):
+        val = str(mail.get(k) or "").strip()
+        if val and re.fullmatch(r"\d{5,8}", val):
+            return val
+    corpus = f"{mail.get('subject') or ''}\n{mail.get('body') or mail.get('html') or mail.get('text') or ''}"
+    m_ls = re.search(r"letter-spacing[^>]*>\s*(\d{5,8})\s*<", corpus, re.IGNORECASE)
+    if m_ls:
+        return m_ls.group(1)
+    m_phr = re.search(r"\b(\d{5,8})\b\s+(?:is\s+your|là\s+mã)", corpus, re.IGNORECASE)
+    if m_phr:
+        return m_phr.group(1)
+    return extract_mail_otp(mail)
+
+
+_COOKIE_KEY_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
+
+
+def _extract_line_cookies(acc_line: str) -> dict[str, str]:
+    """Tách dict cookie sẵn có từ một dòng tài khoản (ví dụ: email|NO_PASS|CODE|datr=...; hatch_sess=...)."""
+    for part in str(acc_line or "").split("|"):
+        seg = part.strip()
+        if not seg or "=" not in seg or seg.lower().startswith(("http://", "https://")):
+            continue
+        parsed: dict[str, str] = {}
+        for kv in seg.split(";"):
+            kv_s = kv.strip()
+            if "=" not in kv_s:
+                continue
+            k, v = kv_s.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            if k and _COOKIE_KEY_RE.fullmatch(k) and v != "":
+                parsed[k] = v
+        if parsed.get("hatch_sess"):
+            return parsed
+    return {}
+
+
+# ============================================================================
 # NGUỒN ĐỌC OTP CHÍNH (DONGVANFB OAUTH2 API - https://docs.dongvanfb.net/)
 # & NGUỒN DỰ PHÒNG (SMAIL1S API - https://smail1s.com/api-docs)
 # Toàn bộ logic API dùng chung nằm tại mail_otp_api.py
@@ -822,7 +986,7 @@ class LoginWorker(threading.Thread):
                 fport = pm.start_local_forwarder(self.proxy_str)
                 co.set_argument(f"--proxy-server=http://127.0.0.1:{fport}")
                 # Trang đọc hòm thư đi thẳng, không qua proxy: nhanh và tránh proxy chặn làm không đọc được OTP
-                co.set_argument("--proxy-bypass-list=dongvanfb.net;*.dongvanfb.net;smail1s.com;*.smail1s.com;tempmail.plus;*.tempmail.plus;tuan89.site;*.tuan89.site;lay2fa.xyz;*.lay2fa.xyz;nguyenmaucole.io.vn;*.nguyenmaucole.io.vn;localhost;127.0.0.1")
+                co.set_argument("--proxy-bypass-list=dongvanfb.net;*.dongvanfb.net;smail1s.com;*.smail1s.com;tempmail.plus;*.tempmail.plus;tuan89.site;*.tuan89.site;lay2fa.xyz;*.lay2fa.xyz;nguyenmaucole.io.vn;*.nguyenmaucole.io.vn;monteam.net;*.monteam.net;23.172.120.194;localhost;127.0.0.1")
             except Exception as exc:  # noqa: BLE001
                 self.controller.log(f"[Luồng {self.worker_id}] Không bật được proxy ({exc}) -> chạy IP thật")
         if prof:
@@ -930,29 +1094,44 @@ class LoginWorker(threading.Thread):
                 email = extract_account_email(acc_line)
                 if is_tuan89_account(acc_line, email):
                     email = parse_tuan89_email(acc_line, email)
+                elif is_monteam_account(acc_line, email):
+                    email = parse_monteam_email(acc_line, email)
 
-                # BỎ QUA NGAY nếu tài khoản đã xác nhận là ACC CHẾT (Muse is disconnected) từ trước
-                if self.controller.is_dead(email):
-                    self.controller.log(f"[Luồng {self.worker_id}] [{email}] ☠ Đã xác định là ACC CHẾT (Muse is disconnected) từ trước -> BỎ QUA LUÔN.")
-                    self.controller.update_status(row_idx, DEAD_STATUS, "#ef4444")
-                    self.controller.record_result(False)
-                    self.task_queue.task_done()
-                    continue
-
-                page = None
                 try:
-                    # MỖI TÀI KHOẢN = 1 TRÌNH DUYỆT MỚI: mở Chrome hồ sơ trắng -> làm xong -> tắt và xoá hết cookie
-                    self.controller.log(f"[Luồng {self.worker_id}] [{email}] Mở Chrome mới (hồ sơ trắng, Port {self.port}){proxy_note}...")
-                    page, dongvan_tab = self._launch_browser(acc_line, email)
-                    self.process_single_account(page, dongvan_tab, row_idx, acc_line, email)
-                except Exception as e:
-                    self.controller.log(f"[Luồng {self.worker_id}] Lỗi xử lý {email}: {e}")
-                    self.controller.update_status(row_idx, f"Lỗi: {e}", "#ef4444")
-                    self.controller.record_result(False)
+                    # BỎ QUA NGAY nếu tài khoản đã xác nhận là ACC CHẾT (Muse is disconnected) từ trước
+                    if self.controller.is_dead(email):
+                        self.controller.log(f"[Luồng {self.worker_id}] [{email}] ☠ Đã xác định là ACC CHẾT (Muse is disconnected) từ trước -> BỎ QUA LUÔN.")
+                        self.controller.update_status(row_idx, DEAD_STATUS, "#ef4444")
+                        self.controller.record_result(False)
+                    else:
+                        handled = False
+                        # 1. ƯU TIÊN 0-CHROME (cookie sẵn): nếu dòng có hatch_sess=..., kích hoạt thẳng qua HTTP
+                        pre_ck = _extract_line_cookies(acc_line)
+                        if pre_ck.get("hatch_sess") and self.controller.is_running:
+                            handled = self._try_http_existing_cookies(row_idx, email, pre_ck)
+
+                        # 2. ƯU TIÊN 0-CHROME (đăng nhập OTP): gửi/nhận OTP bằng curl_cffi, chỉ mở Chrome khi bị chặn/checkpoint
+                        if not handled and self.controller.is_running:
+                            handled = self._try_http_otp_login(row_idx, acc_line, email)
+
+                        # 3. FALLBACK CHROME: chỉ mở khi 0-Chrome không tự xử lý được (checkpoint / 2FA / consent / anti-bot)
+                        if not handled and self.controller.is_running:
+                            with _CHROME_FALLBACK_SEM:
+                                if self.controller.is_running:
+                                    page = None
+                                    try:
+                                        self.controller.log(f"[Luồng {self.worker_id}] [{email}] Mở Chrome dự phòng (hồ sơ trắng, Port {self.port}){proxy_note}...")
+                                        page, dongvan_tab = self._launch_browser(acc_line, email)
+                                        self.process_single_account(page, dongvan_tab, row_idx, acc_line, email)
+                                    except Exception as e:
+                                        self.controller.log(f"[Luồng {self.worker_id}] Lỗi xử lý {email}: {e}")
+                                        self.controller.update_status(row_idx, f"Lỗi: {e}", "#ef4444")
+                                        self.controller.record_result(False)
+                                    finally:
+                                        if page is not None:
+                                            self._close_browser(page)
+                                            self.controller.log(f"[Luồng {self.worker_id}] [{email}] Đã tắt Chrome và xoá toàn bộ cookie/hồ sơ.")
                 finally:
-                    if page is not None:
-                        self._close_browser(page)
-                        self.controller.log(f"[Luồng {self.worker_id}] [{email}] Đã tắt Chrome và xoá toàn bộ cookie/hồ sơ.")
                     self.task_queue.task_done()
 
                 self.controller.log(f"[Luồng {self.worker_id}] Đã hoàn thành tác vụ cho {email}, sẵn sàng nhận tài khoản mới...")
@@ -961,6 +1140,268 @@ class LoginWorker(threading.Thread):
         finally:
             self._wipe_profile()
             self.controller.log(f"[Luồng {self.worker_id}] Kết thúc luồng.")
+
+    def _try_http_existing_cookies(self, row_idx: int, email: str, pre_ck: dict[str, str]) -> bool:
+        """Kích hoạt & làm mới `hatch_vml` từ cookie có sẵn qua HTTP thuần (0 Chrome). Trả True nếu đã xử lý xong."""
+        try:
+            px_note = f" qua {self.proxy_str.split(':')[0]}" if self.proxy_str else ""
+            self.controller.log(
+                f"[Luồng {self.worker_id}] [{email}] Phát hiện cookie sẵn trong file ({len(pre_ck)} cookies) -> kiểm tra & làm mới qua HTTP (0 Chrome){px_note}..."
+            )
+            self.controller.update_status(row_idx, "Đang kích hoạt HTTP (cookie sẵn)...", "#38bdf8")
+            self.controller.set_otp(row_idx, "Cookie sẵn")
+            st_fast, ck_out, exp_out, detail_fast = _activate_session_curl_cffi(
+                pre_ck, {}, proxy_str=self.proxy_str, wake_vm=True
+            )
+            if st_fast == "dead":
+                self.controller.log(f"[Luồng {self.worker_id}] [{email}] ☠ Cookie sẵn báo ACC CHẾT ({detail_fast}) -> bỏ qua Chrome.")
+                self.controller.mark_dead(email, detail_fast or DEAD_STATUS)
+                self.controller.update_status(row_idx, DEAD_STATUS, "#ef4444")
+                self.controller.record_result(False)
+                return True
+            if st_fast == "ok" and ck_out.get("hatch_vml"):
+                self.controller.log(f"[Luồng {self.worker_id}] [{email}] ✓ Kích hoạt HTTP thành công (0 Chrome · {detail_fast}) -> lưu cookie mới!")
+                self.controller.save_account_success(row_idx, email, ck_out, exp_out)
+                return True
+            self.controller.log(
+                f"[Luồng {self.worker_id}] [{email}] Cookie sẵn chưa kích hoạt được ({detail_fast or st_fast}) -> chuyển sang luồng OTP..."
+            )
+        except Exception as exc:
+            self.controller.log(f"[Luồng {self.worker_id}] [{email}] Lỗi kiểm tra cookie sẵn ({exc}) -> chuyển sang luồng OTP...")
+        return False
+
+    def _snapshot_otp_state(self, acc_line: str, email: str) -> dict[str, set[str] | None]:
+        """Chụp danh sách thư đang có trước khi gửi yêu cầu OTP để chỉ nhận thư mới."""
+        snap: dict[str, set[str] | None] = {
+            "tuan89": None,
+            "mailapi": None,
+            "lay2fa": None,
+            "monteam": None,
+            "dongvan": None,
+        }
+        if is_tuan89_account(acc_line, email):
+            clean_em = parse_tuan89_email(acc_line, email)
+            before_t89 = tuan89_fetch(clean_em)
+            snap["tuan89"] = {str(m.get("id")) for m in before_t89 if m.get("id")} if before_t89 is not None else None
+        elif is_monteam_account(acc_line, email):
+            clean_mt = parse_monteam_email(acc_line, email)
+            before_mt = monteam_fetch(clean_mt, acc_line)
+            snap["monteam"] = {_monteam_mail_key(m) for m in before_mt} if before_mt is not None else None
+        elif is_lay2fa_account(acc_line, email):
+            u, d = parse_lay2fa_user_domain(acc_line, email)
+            before_l2f = lay2fa_fetch(d, u)
+            snap["lay2fa"] = {str(m.get("id")) for m in before_l2f} if before_l2f is not None else None
+        elif is_mailapi_email(email):
+            before = mailapi_fetch(email)
+            snap["mailapi"] = {str(m.get("id")) for m in before} if before is not None else None
+        else:
+            snap["dongvan"] = snapshot_mailbox(
+                acc_line,
+                email,
+                remember_otp_fn=lambda c: self.controller.remember_otp(email, c),
+            )
+        return snap
+
+    def _poll_otp_code(self, row_idx: int, acc_line: str, email: str, snapshots: dict[str, set[str] | None]) -> tuple[str | None, int]:
+        """Đọc OTP từ đúng nguồn API của dòng tài khoản, trả về `(otp_code, max_attempts)`."""
+        if is_tuan89_account(acc_line, email):
+            return self._otp_from_tuan89(row_idx, email, snapshots.get("tuan89")), TUAN89_ATTEMPTS
+        if is_monteam_account(acc_line, email):
+            return self._otp_from_monteam(row_idx, acc_line, email, snapshots.get("monteam")), MONTEAM_ATTEMPTS
+        if is_lay2fa_account(acc_line, email):
+            return self._otp_from_lay2fa(None, row_idx, acc_line, email, snapshots.get("lay2fa")), LAY2FA_ATTEMPTS
+        if is_mailapi_email(email):
+            return self._otp_from_mailapi(row_idx, email, snapshots.get("mailapi")), MAILAPI_ATTEMPTS
+        return self._otp_from_dongvan(None, None, row_idx, acc_line, email, snapshots.get("dongvan")), OTP_READ_ATTEMPTS
+
+    def _try_http_otp_login(self, row_idx: int, acc_line: str, email: str) -> bool:
+        """Đăng nhập Muse.ai bằng OTP thuần HTTP (`curl_cffi`, 0 Chrome).
+        Trả True nếu đã chốt kết quả (thành công, hết OTP, hoặc TK chết); False nếu cần fallback mở Chrome."""
+        if "@" not in (email or ""):
+            return False
+        try:
+            from curl_cffi import requests as rq
+        except Exception:
+            return False
+
+        px = _format_proxy_for_curl(self.proxy_str)
+        px_note = f" qua {self.proxy_str.split(':')[0]}" if self.proxy_str else ""
+        wf_id = str(uuid.uuid4())
+        base_hdr = {
+            "Origin": "https://muse.ai",
+            "Referer": "https://muse.ai/",
+            "Accept": "*/*",
+            "Sec-Fetch-Site": "same-origin",
+            "Sec-Fetch-Mode": "cors",
+            "Sec-Fetch-Dest": "empty",
+            "X-Hatch-Waterfall-Id": wf_id,
+        }
+
+        try:
+            sess_kw = {"impersonate": "chrome"}
+            if px:
+                sess_kw["proxy"] = px
+            with rq.Session(**sess_kw) as sess:
+                self.controller.log(f"[Luồng {self.worker_id}] [{email}] ⚡ Đăng nhập OTP qua HTTP (0 Chrome){px_note}...")
+                self.controller.update_status(row_idx, "⚡ Kết nối Muse (0 Chrome)...", "#38bdf8")
+
+                r0 = sess.get("https://muse.ai/", timeout=15.0)
+                if r0.status_code >= 400 or "/blocked" in str(getattr(r0, "url", "")).lower():
+                    self.controller.log(f"[Luồng {self.worker_id}] [{email}] Muse trả HTTP {r0.status_code} khi tải trang -> fallback Chrome...")
+                    return False
+
+                rb = sess.get("https://muse.ai/api/auth/native/bootstrap", headers=base_hdr, timeout=15.0)
+                if rb.status_code != 200:
+                    self.controller.log(f"[Luồng {self.worker_id}] [{email}] Bootstrap HTTP {rb.status_code} -> fallback Chrome...")
+                    return False
+                try:
+                    jb = rb.json() or {}
+                except Exception:
+                    jb = {}
+                csrf = str(jb.get("csrf_token") or "").strip()
+                flow_st = str(jb.get("flow_state") or "")
+                if not csrf or ("started" not in flow_st and flow_st):
+                    self.controller.log(f"[Luồng {self.worker_id}] [{email}] Bootstrap state={flow_st or '?'} -> fallback Chrome...")
+                    return False
+
+                auth_hdr = {
+                    **base_hdr,
+                    "Content-Type": "application/json",
+                    "X-Hatch-CSRF-Token": csrf,
+                    "X-Hatch-Caa-Reg-Entry-Point": "login_home",
+                }
+
+                # Chụp mailbox + đặt mốc thời gian TRƯỚC khi gọi send-otp
+                snapshots = self._snapshot_otp_state(acc_line, email)
+                self._otp_not_before = datetime.now().replace(second=0, microsecond=0) - timedelta(minutes=2)
+
+                rs = sess.post(
+                    "https://muse.ai/api/auth/native/send-otp",
+                    headers=auth_hdr,
+                    json={"contact_point": email},
+                    timeout=18.0,
+                )
+                try:
+                    js = rs.json() or {}
+                except Exception:
+                    js = {}
+                if rs.status_code not in (200, 201):
+                    err_type = js.get("type") or f"HTTP {rs.status_code}"
+                    self.controller.log(f"[Luồng {self.worker_id}] [{email}] send-otp ({err_type}) -> fallback Chrome...")
+                    return False
+
+                reg_state = str(js.get("registration_state") or "")
+                if reg_state != "otp_sent":
+                    self.controller.log(f"[Luồng {self.worker_id}] [{email}] send-otp trả state={reg_state} -> fallback Chrome...")
+                    return False
+
+                self.controller.update_status(row_idx, "⚡ Đã gửi OTP (0 Chrome)...", "#f59e0b")
+
+                otp_code, otp_attempts = self._poll_otp_code(row_idx, acc_line, email, snapshots)
+                if not self.controller.is_running:
+                    return True
+                if not otp_code:
+                    self.controller.update_status(row_idx, f"Không lấy được OTP sau {otp_attempts} lần", "#ef4444")
+                    self.controller.record_result(False)
+                    return True
+
+                self.controller.remember_otp(email, otp_code)
+                self.controller.set_otp(row_idx, otp_code)
+                self.controller.update_status(row_idx, f"⚡ Xác nhận OTP {otp_code} (0 Chrome)...", "#818cf8")
+                self.controller.log(f"[Luồng {self.worker_id}] [{email}] Đã nhận OTP {otp_code} -> gửi confirm-otp (0 Chrome)...")
+
+                rc = sess.post(
+                    "https://muse.ai/api/auth/native/confirm-otp",
+                    headers=auth_hdr,
+                    json={
+                        "otp_code": otp_code,
+                        "remember_device": True,
+                        "security_key_related_origins": False,
+                    },
+                    timeout=20.0,
+                )
+                try:
+                    jc = rc.json() or {}
+                except Exception:
+                    jc = {}
+
+                if rc.status_code >= 400:
+                    err_type = jc.get("type") or f"HTTP {rc.status_code}"
+                    self.controller.log(f"[Luồng {self.worker_id}] [{email}] confirm-otp ({err_type}) -> fallback Chrome...")
+                    return False
+
+                post_state = str(jc.get("registration_state") or "")
+                if jc.get("checkpoint_url") or post_state in (
+                    "two_factor_required",
+                    "account_selection_required",
+                    "completion_required",
+                ):
+                    self.controller.log(
+                        f"[Luồng {self.worker_id}] [{email}] Cần xử lý thêm trên trình duyệt ({post_state or 'checkpoint'}) -> fallback Chrome..."
+                    )
+                    return False
+
+                frl_token = ""
+                ams = jc.get("auth_meta_session") if isinstance(jc, dict) else None
+                if isinstance(ams, dict):
+                    frl_token = str(ams.get("frl_access_token") or "").strip()
+                if frl_token:
+                    try:
+                        r_meta = sess.post(
+                            "https://auth.meta.com/hatch/session/bootstrap/",
+                            data={"frl_access_token": frl_token},
+                            headers={
+                                "Origin": "https://muse.ai",
+                                "Referer": "https://muse.ai/",
+                                "Content-Type": "application/x-www-form-urlencoded",
+                            },
+                            allow_redirects=True,
+                            timeout=15.0,
+                        )
+                        meta_url = str(getattr(r_meta, "url", "") or "").lower()
+                        if any(k in meta_url for k in ("checkpoint", "instagram.com", "/blocked")):
+                            self.controller.log(f"[Luồng {self.worker_id}] [{email}] auth.meta chuyển hướng checkpoint -> fallback Chrome...")
+                            return False
+                    except Exception:
+                        pass
+
+                muse_ck, muse_exp = _extract_muse_cookies_from_session(sess)
+                if not muse_ck.get("hatch_sess"):
+                    redir = str(jc.get("redirect_to") or "/")
+                    if redir.startswith("/"):
+                        try:
+                            sess.get(f"https://muse.ai{redir}", allow_redirects=True, timeout=15.0)
+                            muse_ck, muse_exp = _extract_muse_cookies_from_session(sess)
+                        except Exception:
+                            pass
+
+                if not muse_ck.get("hatch_sess") or "hatch_checkpoint_oidc_return" in muse_ck:
+                    self.controller.log(f"[Luồng {self.worker_id}] [{email}] Chưa có hatch_sess sau confirm-otp -> fallback Chrome...")
+                    return False
+
+                st_act, ck_out, exp_out, detail_act = _activate_session_curl_cffi(
+                    muse_ck, muse_exp, proxy_str=self.proxy_str, wake_vm=True
+                )
+                if st_act == "dead":
+                    self.controller.log(f"[Luồng {self.worker_id}] [{email}] ☠ {detail_act} -> TK CHẾT, loại ra (0 Chrome).")
+                    self.controller.update_status(row_idx, DEAD_STATUS, "#ef4444")
+                    self.controller.mark_dead(email, detail_act or DEAD_STATUS)
+                    self.controller.record_result(False)
+                    return True
+                if st_act == "ok" and ck_out.get("hatch_vml"):
+                    self.controller.log(
+                        f"[Luồng {self.worker_id}] [{email}] ✓ Đăng nhập OTP + kích hoạt HTTP thành công (0 Chrome · {detail_act})!"
+                    )
+                    self.controller.save_account_success(row_idx, email, ck_out, exp_out)
+                    return True
+
+                self.controller.log(
+                    f"[Luồng {self.worker_id}] [{email}] Chưa lấy được hatch_vml qua HTTP ({detail_act or st_act}) -> fallback Chrome..."
+                )
+                return False
+        except Exception as exc:
+            self.controller.log(f"[Luồng {self.worker_id}] [{email}] Lỗi luồng HTTP 0-Chrome ({exc}) -> fallback Chrome...")
+            return False
 
     @staticmethod
     def _find_dongvan_otp(dongvan_tab, email: str, not_before=None, exclude=None) -> str | None:
@@ -1166,6 +1607,31 @@ class LoginWorker(threading.Thread):
             time.sleep(TUAN89_INTERVAL)
         return None
 
+    def _otp_from_monteam(self, row_idx: int, acc_line: str, email: str, seen: set[str] | None) -> str | None:
+        """Hỏi API mail.monteam.net:8025 mỗi MONTEAM_INTERVAL giây, chỉ nhận thư mới (trong 6 phút) chưa từng dùng."""
+        self.controller.log(f"[Luồng {self.worker_id}] [{email}] Đọc OTP qua Monteam API...")
+        used = self.controller.used_otps(email)
+        for attempt in range(1, MONTEAM_ATTEMPTS + 1):
+            if not self.controller.is_running:
+                return None
+            self.controller.update_status(row_idx, f"Đang lấy OTP Monteam (lần {attempt}/{MONTEAM_ATTEMPTS})...", "#fbbf24")
+            mails = monteam_fetch(email, acc_line)
+            if mails is None:
+                self.controller.log(f"[Luồng {self.worker_id}] [{email}] Đang kết nối Monteam API (lần {attempt})...")
+            else:
+                for mail in mails:
+                    mkey = _monteam_mail_key(mail)
+                    if seen is not None and mkey in seen:
+                        continue
+                    created_at = str(mail.get("created_at") or "").strip()
+                    if created_at and not is_recent_mail_time(created_at, max_age_seconds=360):
+                        continue
+                    code = monteam_extract_otp(mail)
+                    if code and code not in used:
+                        return code
+            time.sleep(MONTEAM_INTERVAL)
+        return None
+
     def _otp_from_lay2fa(self, page, row_idx: int, acc_line: str, email: str, seen: set[str] | None) -> str | None:
         """Hỏi API lay2fa.xyz mỗi LAY2FA_INTERVAL giây (tối đa LAY2FA_ATTEMPTS lần), chỉ nhận thư MỚI có mã 6 số."""
         u, d = parse_lay2fa_user_domain(acc_line, email)
@@ -1352,30 +1818,7 @@ class LoginWorker(threading.Thread):
             return
 
         # Chụp danh sách thư ĐANG CÓ trước khi bấm Continue để chỉ nhận thư MỚI
-        tuan89_seen: set[str] | None = None
-        if is_tuan89_account(acc_line, email):
-            clean_em = parse_tuan89_email(acc_line, email)
-            before_t89 = tuan89_fetch(clean_em)
-            tuan89_seen = {str(m.get("id")) for m in before_t89 if m.get("id")} if before_t89 is not None else None
-
-        mailapi_seen: set[str] | None = None
-        if is_mailapi_email(email):
-            before = mailapi_fetch(email)
-            mailapi_seen = {str(m.get("id")) for m in before} if before is not None else None
-
-        lay2fa_seen: set[str] | None = None
-        if is_lay2fa_account(acc_line, email):
-            u, d = parse_lay2fa_user_domain(acc_line, email)
-            before_l2f = lay2fa_fetch(d, u)
-            lay2fa_seen = {str(m.get("id")) for m in before_l2f} if before_l2f is not None else None
-
-        dongvan_seen: set[str] | None = None
-        if not (is_tuan89_account(acc_line, email) or is_lay2fa_account(acc_line, email) or is_mailapi_email(email)):
-            dongvan_seen = snapshot_mailbox(
-                acc_line,
-                email,
-                remember_otp_fn=lambda c: self.controller.remember_otp(email, c),
-            )
+        otp_snapshots = self._snapshot_otp_state(acc_line, email)
 
         # Mốc thời gian yêu cầu mã (dung sai 2 phút): chỉ nhận thư gửi SAU mốc này
         self._otp_not_before = datetime.now().replace(second=0, microsecond=0) - timedelta(minutes=2)
@@ -1449,18 +1892,11 @@ class LoginWorker(threading.Thread):
                 self.controller.record_result(False)
                 return
 
-            # 2. Lấy OTP: Tuan89 / Lay2FA / MailAPI / DongVanFB API
-            if is_tuan89_account(acc_line, email):
-                otp_code = self._otp_from_tuan89(row_idx, email, tuan89_seen)
-            elif is_lay2fa_account(acc_line, email):
-                otp_code = self._otp_from_lay2fa(page, row_idx, acc_line, email, lay2fa_seen)
-            elif is_mailapi_email(email):
-                otp_code = self._otp_from_mailapi(row_idx, email, mailapi_seen)
-            else:
-                otp_code = self._otp_from_dongvan(page, dongvan_tab, row_idx, acc_line, email, dongvan_seen)
+            # 2. Lấy OTP: Tuan89 / Monteam / Lay2FA / MailAPI / DongVanFB API
+            otp_code, otp_attempts = self._poll_otp_code(row_idx, acc_line, email, otp_snapshots)
 
             if not otp_code:
-                self.controller.update_status(row_idx, f"Không lấy được OTP sau {OTP_READ_ATTEMPTS} lần", "#ef4444")
+                self.controller.update_status(row_idx, f"Không lấy được OTP sau {otp_attempts} lần", "#ef4444")
                 self.controller.record_result(False)
                 return
 
@@ -2275,9 +2711,9 @@ class MainWindow(QMainWindow):
         row2.addSpacing(20)
         row2.addWidget(QLabel("Số luồng:"))
         self.spin_threads = QSpinBox()
-        self.spin_threads.setRange(1, 20)
+        self.spin_threads.setRange(1, 100)
         self.spin_threads.setValue(3)
-        self.spin_threads.setToolTip("Số trình duyệt chạy song song (tối đa 20 luồng · Chrome rút gọn + kích hatch_vml 0 Chrome)")
+        self.spin_threads.setToolTip("Số luồng chạy song song (tối đa 100 luồng · 0-Chrome HTTP ưu tiên, Chrome dự phòng tối đa 12 cùng lúc)")
         row2.addWidget(self.spin_threads)
 
         row2.addSpacing(15)
@@ -2443,6 +2879,8 @@ class MainWindow(QMainWindow):
             email = extract_account_email(acc)
             if is_tuan89_account(acc, email):
                 email = parse_tuan89_email(acc, email)
+            elif is_monteam_account(acc, email):
+                email = parse_monteam_email(acc, email)
             item_stt = QTableWidgetItem(str(row + 1))
             item_stt.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             item_email = QTableWidgetItem(email)

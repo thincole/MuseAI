@@ -1072,9 +1072,20 @@ def parse_batch(text: str) -> list[tuple[str, dict]]:
         label = ""
         body = line
         if "|" in line:
-            head, tail = line.split("|", 1)
-            if "=" not in head:          # `|` 出现在 cookie 里时不算分隔符
-                label, body = head.strip(), tail.strip()
+            parts = line.split("|")
+            if "=" not in parts[0]:       # `|` 出现在 cookie 里时不算分隔符
+                idx = next(
+                    (
+                        i for i, p in enumerate(parts[1:], 1)
+                        if "=" in p and not p.strip().lower().startswith(("http://", "https://"))
+                    ),
+                    None,
+                )
+                if idx is not None:
+                    label = parts[0].strip()
+                    body = "|".join(parts[idx:]).strip()
+                else:
+                    body = ""
         cookies = parse_cookie_text(body)
         if cookies:
             out.append((label, cookies))
@@ -1487,10 +1498,17 @@ def _refresh_account_quota_sync(aid: str, raise_on_empty: bool = True) -> dict |
         return q
 
 
+_AUTO_QUOTA_REFRESH_SEM = threading.BoundedSemaphore(2)
+
+
 def _kick_quota_refresh(acc: dict, max_cache_age_sec: int = 6 * 3600):
-    """Nếu cache hạn mức của TK đã cũ khi gặp lỗi quota, tự đọc lại hạn mức thật ngoài nền (tối đa 1 lần / 30 phút)."""
+    """Nếu cache hạn mức của TK đã cũ khi gặp lỗi quota, tự đọc lại hạn mức thật ngoài nền (tối đa 1 lần / 30 phút,
+    giới hạn tối đa 2 luồng Chrome đồng thời để không bao giờ gây bão Browser Context khi hàng trăm TK chạm hạn mức)."""
     aid = (acc or {}).get("id")
     if not aid or store.is_hub_client():
+        return
+    # Ở chế độ Không Chrome (Noise), lỗi giới hạn 50 video/24h không hiển thị trên trang tuần -> tránh bật Chrome thừa gây nghẽn
+    if get_engine_mode() == "noise" and max_cache_age_sec >= 12 * 3600:
         return
     q = (acc or {}).get("quota") or {}
     checked_at = int(q.get("checked_at") or 0)
@@ -1503,6 +1521,8 @@ def _kick_quota_refresh(acc: dict, max_cache_age_sec: int = 6 * 3600):
         _AUTO_QUOTA_REFRESH_TS[aid] = now
 
     def _run():
+        if not _AUTO_QUOTA_REFRESH_SEM.acquire(blocking=False):
+            return
         try:
             q_new = _refresh_account_quota_sync(aid, raise_on_empty=False)
             if q_new:
@@ -1510,6 +1530,8 @@ def _kick_quota_refresh(acc: dict, max_cache_age_sec: int = 6 * 3600):
                          aid, acc.get("label", aid), q_new.get("extra_left"), q_new.get("weekly_used_pct"))
         except Exception as exc:  # noqa: BLE001
             log.debug("[Hạn mức] Tự làm mới cho TK %s thất bại: %s", aid, exc)
+        finally:
+            _AUTO_QUOTA_REFRESH_SEM.release()
 
     threading.Thread(target=_run, daemon=True, name=f"quota-refresh-{aid[:6]}").start()
 

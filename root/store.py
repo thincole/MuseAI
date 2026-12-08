@@ -886,6 +886,8 @@ class Store:
             with self._COND:
                 fb = self._HUB_PENDING_FB.setdefault(aid, {})
                 fb["quota_exhausted"] = True
+                # Gửi kèm cooldown_seconds dự phòng để tương thích ngược nếu Hub vẫn đang ở bản cũ (<=v1.3.5)
+                fb["cooldown_seconds"] = max(float(fb.get("cooldown_seconds") or 0.0), float(tiers[0]))
                 self._COOLDOWN_UNTIL[aid] = time.time() + tiers[0]
                 self._COND.notify_all()
             return tiers[0]
