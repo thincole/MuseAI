@@ -1686,6 +1686,11 @@
             <select class="shopee-select" id="sp_review_style" style="min-width:160px;">
               <option value="Unboxing" selected>Unboxing</option>
               <option value="🎲 Random">🎲 Random</option>
+              <option value="🎲 Random V2 (Không mặt)">🎲 Random V2 (Không mặt)</option>
+              <option value="POV Hands-On (V2)">POV Hands-On (V2)</option>
+              <option value="Macro Feature Demo (V2)">Macro Feature Demo (V2)</option>
+              <option value="Lifestyle Tabletop (V2)">Lifestyle Tabletop (V2)</option>
+              <option value="Hands Comparison (V2)">Hands Comparison (V2)</option>
               <option value="Review kho hàng">Review kho hàng</option>
               <option value="Ngồi Review">Ngồi Review</option>
               <option value="POV (Góc nhìn thứ nhất)">POV (Góc nhìn thứ nhất)</option>
@@ -1731,8 +1736,12 @@
             </select>
 
             <span class="shopee-lbl" style="margin-left:8px;">Lưu Video:</span>
-            <input type="text" class="shopee-input" id="sp_out_dir" value="" placeholder="Mặc định: thư mục output cạnh app" style="width:320px;" onchange="saveShopeeSettings()">
+            <input type="text" class="shopee-input" id="sp_out_dir" value="" placeholder="Mặc định: thư mục output cạnh app" style="width:270px;" onchange="onShopeeOutDirChange()">
             <button type="button" class="shopee-btn shopee-btn-blue" onclick="pickShopeeFolder()">Chọn</button>
+
+            <span class="shopee-lbl" style="margin-left:8px;color:#38bdf8;" title="Thư mục lưu riêng cho Vòng 2 (PH_V2), giữ nguyên tên {item_id}.mp4, không ghi đè video Vòng 1">Lưu V2:</span>
+            <input type="text" class="shopee-input" id="sp_out_dir_v2" value="" placeholder="Tự suy: <Lưu Video>_V2 (vd D:\PH_V2)" style="width:210px;" onchange="saveShopeeSettings()">
+            <button type="button" class="shopee-btn shopee-btn-blue" onclick="pickShopeeV2Folder()">Chọn</button>
 
             <label class="shopee-chk" style="margin-left:8px;" title="Tự động tìm ổ SSD nhanh nhất còn đủ dung lượng để FFmpeg xử lý/ghép tạm trên SSD, xong mới chuyển (move) tuần tự sang thư mục Lưu Video (tránh nghẽn ổ HDD)">
               <input type="checkbox" id="sp_ssd_staging" checked onchange="saveShopeeSettings()">
@@ -1800,13 +1809,20 @@
             <input type="number" class="shopee-input" id="sp_min_monthly_sold" value="100" min="0" style="width:55px;" title="Mặc định 100 (đặt 0 để tắt lọc sale/tháng)">
           </div>
 
-          <!-- Row 2: Giá bán từ ... đến -->
+          <!-- Row 2: Giá bán từ ... đến & Chế độ vòng (V1 / Auto / V2 PH_V2) -->
           <div class="shopee-row">
             <span class="shopee-lbl">Giá bán từ:</span>
             <input type="number" class="shopee-input" id="sp_min_price" value="0" style="width:75px;">
             <span class="shopee-lbl">đến:</span>
             <input type="number" class="shopee-input" id="sp_max_price" value="" placeholder="" style="width:75px;">
-            <span class="shopee-lbl" style="color:var(--text-dim);font-size:11px;">(để trống = không giới hạn giá trên)</span>
+            <span class="shopee-lbl" style="color:var(--text-dim);font-size:11px;">(trống = không giới hạn)</span>
+
+            <span class="shopee-lbl" style="margin-left:12px;color:#38bdf8;font-weight:700;" title="V1: chạy pending như cũ (không ảnh hưởng gì). Auto: chạy hết V1 pending mới tự đá sang V2. V2: nhân bản SP ngon đã xong (hoa hồng > 0, 4 style không lộ mặt + Outro 4s mới, lưu vào folder PH_V2).">Chế độ vòng:</span>
+            <select class="shopee-select" id="sp_round_mode" style="min-width:255px;border-color:#38bdf8;" onchange="saveShopeeSettings()">
+              <option value="v1" selected>V1 — Pending mới (mặc định)</option>
+              <option value="auto">Auto — Hết V1 tự sang V2 (PH_V2)</option>
+              <option value="v2">V2 — Nhân bản SP ngon (PH_V2 · HH &gt; 0)</option>
+            </select>
           </div>
 
           <!-- Row 3: Buttons -->
@@ -4292,6 +4308,10 @@
       if (data.ai_prompt) document.getElementById("sp_ai_prompt").value = data.ai_prompt;
       if (data.naming) document.getElementById("sp_naming").value = data.naming;
       if (data.out_dir) document.getElementById("sp_out_dir").value = data.out_dir;
+      const elOutV2 = document.getElementById("sp_out_dir_v2");
+      if (elOutV2) elOutV2.value = data.out_dir_v2 || deriveShopeeV2OutDir(data.out_dir || "");
+      const elRoundMode = document.getElementById("sp_round_mode");
+      if (elRoundMode && data.round_mode) elRoundMode.value = data.round_mode;
       if (data.claim_limit) document.getElementById("sp_limit").value = data.claim_limit;
       if (data.sort_by) document.getElementById("sp_sort_by").value = data.sort_by;
       if (data.market) document.getElementById("sp_market").value = data.market;
@@ -4595,8 +4615,47 @@
     showToast(msg, "success");
   }
 
+  function deriveShopeeV2OutDir(baseDir) {
+    const raw = String(baseDir || "").trim().replace(/[\\/]+$/, "");
+    if (!raw) return "";
+    const sep = raw.includes("\\") ? "\\" : "/";
+    const parts = raw.split(/[\\/]/);
+    if (parts.length > 1 && /^\d{2}-\d{2}-\d{4}$/.test(parts[parts.length - 1])) {
+      parts.pop();
+    }
+    const leaf = parts[parts.length - 1] || "PH";
+    if (/^[a-zA-Z]:$/.test(leaf)) {
+      return `${leaf}${sep}PH_V2`;
+    }
+    const baseLeaf = leaf.replace(/_V\d+$/i, "") || leaf;
+    parts[parts.length - 1] = `${baseLeaf}_V2`;
+    return parts.join(sep);
+  }
+
+  function getEffectiveOutDirForProd(prod, form) {
+    const rnd = Math.max(1, parseInt(prod && prod.video_round) || 1);
+    if (rnd >= 2) {
+      return (form && form.out_dir_v2) || deriveShopeeV2OutDir(form && form.out_dir) || (form && form.out_dir) || "";
+    }
+    return (form && form.out_dir) || "";
+  }
+
+  function onShopeeOutDirChange() {
+    const elOut = document.getElementById("sp_out_dir");
+    const elV2 = document.getElementById("sp_out_dir_v2");
+    if (elOut && elV2) {
+      const curV2 = elV2.value.trim();
+      if (!curV2 || /_V2$/i.test(curV2)) {
+        elV2.value = deriveShopeeV2OutDir(elOut.value.trim());
+      }
+    }
+    saveShopeeSettings();
+  }
+
   function getShopeeFormData() {
     const autoThreads = isAutoThreadsSelected();
+    const outDirVal = document.getElementById("sp_out_dir").value.trim();
+    const outDirV2Val = (document.getElementById("sp_out_dir_v2")?.value || "").trim() || deriveShopeeV2OutDir(outDirVal);
     return {
       threads: autoThreads ? "auto" : (parseInt(document.getElementById("sp_threads")?.value) || 2),
       threads_mode: autoThreads ? "auto" : "manual",
@@ -4619,7 +4678,9 @@
       auto_delete_stale_accounts: !!document.getElementById("autoDeleteStaleAccs")?.checked,
       auto_delete_stale_hours: getAutoDeleteStaleHours(),
       naming: document.getElementById("sp_naming").value,
-      out_dir: document.getElementById("sp_out_dir").value.trim(),
+      out_dir: outDirVal,
+      out_dir_v2: outDirV2Val,
+      round_mode: (document.getElementById("sp_round_mode")?.value || "v1"),
       limit: parseInt(document.getElementById("sp_limit").value) || 2000,
       sort_by: document.getElementById("sp_sort_by").value,
       market: document.getElementById("sp_market").value,
@@ -4842,7 +4903,7 @@
   }
 
   function _shopeeRowKey(p, sym) {
-    return `${p._status || ""}|${p._finalizing ? 1 : 0}|${p._has_final ? 1 : 0}|${p._final_video || ""}|${p._clipA ? 1 : 0}|${p._clipB ? 1 : 0}|${p.name || ""}|${p.monthly_sold ?? ""}|${sym}`;
+    return `${p._status || ""}|${p._finalizing ? 1 : 0}|${p._has_final ? 1 : 0}|${p._final_video || ""}|${p._clipA ? 1 : 0}|${p._clipB ? 1 : 0}|${p.name || ""}|${p.monthly_sold ?? ""}|${p.video_round || 1}|${sym}`;
   }
 
   function _buildShopeeRowHtml(p, idx, sym) {
@@ -4852,6 +4913,7 @@
     const comm = p.commission_rate ? (p.commission_rate * 100).toFixed(0) : (p.commission ?? "0");
     const price = p.price_min ?? p.price ?? 0;
     const isImportedBadge = p._is_imported ? `<span style="background:rgba(234,88,12,0.25);color:#fb923c;font-size:10px;padding:1px 5px;border-radius:4px;border:1px solid rgba(234,88,12,0.4);margin-right:4px;">TXT</span>` : '';
+    const v2Badge = (Number(p.video_round) >= 2) ? `<span style="background:rgba(56,189,248,0.22);color:#38bdf8;font-size:10px;padding:1px 5px;border-radius:4px;border:1px solid rgba(56,189,248,0.45);margin-right:4px;font-weight:700;">V${Number(p.video_round)}</span>` : '';
     let clipHint = "";
     if (p._has_final || (p._final_video && p._status === "completed")) {
       clipHint = ` <span style="background:rgba(52,211,153,0.2);color:#34d399;font-size:10px;padding:1px 5px;border-radius:4px;border:1px solid rgba(52,211,153,0.3);">[Đã có Video]</span>`;
@@ -4862,7 +4924,7 @@
     } else if (p._clipB) {
       clipHint = ` <span style="background:rgba(251,191,36,0.2);color:#fbbf24;font-size:10px;padding:1px 5px;border-radius:4px;border:1px solid rgba(251,191,36,0.3);">[Có sẵn Clip B]</span>`;
     }
-    const line = `${statusIcon} [${idx + 1}] ${isImportedBadge}ID: ${_escHtml(p.item_id)} | ${_escHtml(p.name || '')} | ${sym}${_escHtml(price)} | Sold: ${_escHtml(sold)}${msText} | Comm: ${_escHtml(comm)}%${clipHint}`;
+    const line = `${statusIcon} [${idx + 1}] ${isImportedBadge}${v2Badge}ID: ${_escHtml(p.item_id)} | ${_escHtml(p.name || '')} | ${sym}${_escHtml(price)} | Sold: ${_escHtml(sold)}${msText} | Comm: ${_escHtml(comm)}%${clipHint}`;
     return `<div style="margin-bottom:3px;${p._status === 'completed' ? 'color:#34d399;' : (p._status === 'failed' ? 'color:#f87171;' : (p._status === 'skipped' ? 'color:#64748b;' : ''))}">${line}</div>`;
   }
 
@@ -4919,61 +4981,71 @@
       shopeeClaimedProducts.forEach(p => { if (p) p._clipsChecked = true; });
       return;
     }
-    const outDir = form.out_dir || "";
     const durStr = String(form.duration || "").toLowerCase();
     // Chế độ 2 clip A + B chỉ do độ dài 16s quyết định (8s/10s luôn 1 clip + ghép Outro 12s)
     const is16s = durStr.includes("16");
     const checkDuration = is16s ? 16 : 8;
+    const byRound = new Map();
+    shopeeClaimedProducts.forEach(p => {
+      if (!p) return;
+      const rnd = Math.max(1, parseInt(p.video_round) || 1);
+      if (!byRound.has(rnd)) byRound.set(rnd, []);
+      byRound.get(rnd).push(p);
+    });
     const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
     const timer = ctrl ? setTimeout(() => ctrl.abort(), 12000) : null;
     try {
-      const res = await fetch("/api/shopee/batch-check-clips", {
-        method: "POST",
-        headers: getHeaders(),
-        signal: ctrl ? ctrl.signal : undefined,
-        body: JSON.stringify({
-          out_dir: outDir,
-          item_ids: shopeeClaimedProducts.map(p => p.item_id),
-          duration: checkDuration
-        })
-      });
-      if (res.ok) {
-        const d = await res.json();
-        const results = d.results || {};
-        let countFinal = 0, countBoth = 0, countA = 0, countB = 0;
-        shopeeClaimedProducts.forEach(p => {
-          p._clipsChecked = true;
-          const r = results[String(p.item_id)];
-          if (r) {
-            if (r.has_final) {
-              p._final_video = r.final_video;
-              p._has_final = true;
-              p._status = "completed";
-              countFinal++;
-            }
-            if (is16s) {
-              if (r.has_a) p._clipA = r.clip_a;
-              if (r.has_b) p._clipB = r.clip_b;
-              if (r.has_both && !r.has_final) countBoth++;
-              else if (r.has_a && !r.has_b && !r.has_final) countA++;
-              else if (r.has_b && !r.has_a && !r.has_final) countB++;
-            } else {
-              p._clipA = null;
-              p._clipB = null;
-            }
-          }
+      let countFinal = 0, countBoth = 0, countA = 0, countB = 0;
+      for (const [rnd, group] of byRound.entries()) {
+        const groupOutDir = rnd >= 2 ? (form.out_dir_v2 || deriveShopeeV2OutDir(form.out_dir)) : (form.out_dir || "");
+        const res = await fetch("/api/shopee/batch-check-clips", {
+          method: "POST",
+          headers: getHeaders(),
+          signal: ctrl ? ctrl.signal : undefined,
+          body: JSON.stringify({
+            out_dir: groupOutDir,
+            item_ids: group.map(p => p.item_id),
+            duration: checkDuration,
+            video_round: rnd
+          })
         });
-        renderShopeeProductsConsole();
-        const notices = [];
-        if (countFinal > 0) notices.push(`${countFinal} đã có video hoàn chỉnh`);
-        if (is16s) {
-          if (countBoth > 0) notices.push(`${countBoth} đã có sẵn cả Clip A+B`);
-          if (countA > 0) notices.push(`${countA} đã có Clip A`);
-          if (countB > 0) notices.push(`${countB} đã có Clip B`);
+        if (res.ok) {
+          const d = await res.json();
+          const results = d.results || {};
+          group.forEach(p => {
+            p._clipsChecked = true;
+            const r = results[String(p.item_id)];
+            if (r) {
+              if (r.has_final) {
+                p._final_video = r.final_video;
+                p._has_final = true;
+                p._status = "completed";
+                countFinal++;
+              }
+              if (is16s) {
+                if (r.has_a) p._clipA = r.clip_a;
+                if (r.has_b) p._clipB = r.clip_b;
+                if (r.has_both && !r.has_final) countBoth++;
+                else if (r.has_a && !r.has_b && !r.has_final) countA++;
+                else if (r.has_b && !r.has_a && !r.has_final) countB++;
+              } else {
+                p._clipA = null;
+                p._clipB = null;
+              }
+            }
+          });
         }
-        if (notices.length > 0) {
-          appendShopeeLog(`⚡ [Kiểm tra thư mục output${is16s ? '/temp' : ''}]: Tìm thấy ${notices.join(", ")} -> Sẽ tận dụng ngay, không tạo lại!`);
-        }
+      }
+      renderShopeeProductsConsole();
+      const notices = [];
+      if (countFinal > 0) notices.push(`${countFinal} đã có video hoàn chỉnh`);
+      if (is16s) {
+        if (countBoth > 0) notices.push(`${countBoth} đã có sẵn cả Clip A+B`);
+        if (countA > 0) notices.push(`${countA} đã có Clip A`);
+        if (countB > 0) notices.push(`${countB} đã có Clip B`);
+      }
+      if (notices.length > 0) {
+        appendShopeeLog(`⚡ [Kiểm tra thư mục output${is16s ? '/temp' : ''}]: Tìm thấy ${notices.join(", ")} -> Sẽ tận dụng ngay, không tạo lại!`);
       }
     } catch (e) {
       shopeeClaimedProducts.forEach(p => { if (p) p._clipsChecked = true; });
@@ -5008,10 +5080,16 @@
 
       const data = await res.json();
       shopeeClaimedProducts = data.products || [];
+      const activeRnd = Math.max(1, parseInt(data.active_round) || 1);
       renderShopeeProductsConsole();
       batchCheckClipsForConsole();
-      appendShopeeLog(`✓ Đã nhận thành công ${shopeeClaimedProducts.length} sản phẩm từ Database!`);
-      if (shopeeClaimedProducts.length === 0 && form.min_monthly_sold > 0) {
+      if (activeRnd >= 2) {
+        const swNote = data.switched_to_v2 ? " (Auto: V1 đã hết pending → tự chuyển sang V2)" : "";
+        appendShopeeLog(`✓ [V2 · PH_V2] Đã nhận ${shopeeClaimedProducts.length} SP nhân bản (HH > 0, không lộ mặt + Outro 4s mới, lưu tại: ${data.effective_out_dir || form.out_dir_v2})${swNote}!`, "#38bdf8");
+      } else {
+        appendShopeeLog(`✓ Đã nhận thành công ${shopeeClaimedProducts.length} sản phẩm (V1) từ Database!`);
+      }
+      if (shopeeClaimedProducts.length === 0 && form.min_monthly_sold > 0 && activeRnd === 1) {
         appendShopeeLog(`⚠️ Không có SP đạt Sale/tháng >= ${form.min_monthly_sold} ở thị trường ${form.market} (nếu thị trường này chưa có dữ liệu monthly_sold, đặt Sale/tháng = 0 để tắt lọc).`, "#fbbf24");
       }
       if (data.blacklisted_count > 0) {
@@ -5057,7 +5135,8 @@
         products: shopeeClaimedProducts.map(p => ({
           item_id: p.item_id,
           name: p.name || "",
-          _is_imported: !!p._is_imported
+          _is_imported: !!p._is_imported,
+          video_round: Math.max(1, parseInt(p.video_round) || 1)
         })),
         mark_failed_on_db: true
       };
@@ -5101,17 +5180,24 @@
     const dur = document.getElementById("sp_duration").value;
     const ai = document.getElementById("sp_ai_prompt").value;
     const scene = document.getElementById("sp_scene").value;
+    const roundMode = document.getElementById("sp_round_mode")?.value || "v1";
+    const firstProd = shopeeClaimedProducts.length > 0 ? shopeeClaimedProducts[0] : null;
+    const testRound = (firstProd && Number(firstProd.video_round) >= 2) ? Number(firstProd.video_round) : (roundMode === "v2" ? 2 : 1);
 
-    appendShopeeLog(`Đang test sinh Prompt TVC cho sản phẩm: "${pName}" (Thị trường: ${market} - ${lang})...`);
+    appendShopeeLog(`Đang test sinh Prompt TVC (V${testRound}) cho sản phẩm: "${pName}" (Thị trường: ${market} - ${lang})...`);
     try {
       const res = await fetch("/api/shopee/test-prompt", {
         method: "POST",
         headers: getHeaders(),
-        body: JSON.stringify({ product_name: pName, lang: lang, market: market, review_style: style, duration: dur, ai_prompt: ai, scene: scene })
+        body: JSON.stringify({
+          product_name: pName, lang: lang, market: market, review_style: style,
+          duration: dur, ai_prompt: ai, scene: scene,
+          video_round: testRound, item_id: firstProd ? firstProd.item_id : ""
+        })
       });
       const data = await res.json();
-      appendShopeeLog(`[Prompt Test - ${data.label}]:\n${data.prompt}`);
-      alert(`[Kịch bản TVC Review ${data.label}]\n\nThị trường: ${market} (${lang})\nSản phẩm sạch: ${data.clean_title}\n\nPrompt:\n${data.prompt}`);
+      appendShopeeLog(`[Prompt Test V${data.video_round || testRound} - ${data.label}]:\n${data.prompt}`);
+      alert(`[Kịch bản TVC Review V${data.video_round || testRound} · ${data.label}]\n\nThị trường: ${market} (${lang})\nSản phẩm sạch: ${data.clean_title}\n\nPrompt:\n${data.prompt}`);
     } catch (e) {
       showToast(`Lỗi test prompt: ${e.message}`, "danger");
     }
@@ -5128,7 +5214,7 @@
         const res = await window.pywebview.api.pick_folder_dialog(cur);
         if (res && res.success && res.folder_path) {
           document.getElementById("sp_out_dir").value = res.folder_path;
-          saveShopeeSettings();
+          onShopeeOutDirChange();
           showToast(`Đã chọn thư mục: ${res.folder_path}`, "success");
           return;
         }
@@ -5139,6 +5225,30 @@
     const manual = prompt("Nhập đường dẫn thư mục lưu video:", cur);
     if (manual) {
       document.getElementById("sp_out_dir").value = manual.trim();
+      onShopeeOutDirChange();
+    }
+  }
+
+  async function pickShopeeV2Folder() {
+    const el = document.getElementById("sp_out_dir_v2");
+    if (!el) return;
+    const cur = el.value.trim() || deriveShopeeV2OutDir(document.getElementById("sp_out_dir")?.value || "");
+    if (window.pywebview && window.pywebview.api && window.pywebview.api.pick_folder_dialog) {
+      try {
+        const res = await window.pywebview.api.pick_folder_dialog(cur);
+        if (res && res.success && res.folder_path) {
+          el.value = res.folder_path;
+          saveShopeeSettings();
+          showToast(`Đã chọn thư mục V2: ${res.folder_path}`, "success");
+          return;
+        }
+      } catch (e) {
+        console.warn("pick v2 folder error:", e);
+      }
+    }
+    const manual = prompt("Nhập đường dẫn thư mục lưu video Vòng 2 (vd D:\\PH_V2):", cur);
+    if (manual) {
+      el.value = manual.trim();
       saveShopeeSettings();
     }
   }
@@ -5551,6 +5661,7 @@
   }
 
   async function fetchShopeePrompt(prod, form) {
+    const prodRound = Math.max(1, parseInt(prod && prod.video_round) || 1);
     const promptRes = await shopeeFetch("/api/shopee/test-prompt", {
       method: "POST",
       headers: getHeaders(),
@@ -5561,7 +5672,9 @@
         review_style: form.review_style,
         duration: form.duration,
         ai_prompt: form.ai_prompt,
-        scene: form.scene
+        scene: form.scene,
+        video_round: prodRound,
+        item_id: prod.item_id
       })
     });
     return promptRes.json();
@@ -5571,11 +5684,12 @@
   // Trả về {skip, reason}; lỗi mạng thì không chặn.
   async function checkShopeeJobOwnership(prod) {
     if (prod._is_imported) return { skip: false };
+    const prodRound = Math.max(1, parseInt(prod && prod.video_round) || 1);
     try {
       const res = await shopeeFetch("/api/shopee/job-status", {
         method: "POST",
         headers: getHeaders(),
-        body: JSON.stringify({ item_id: prod.item_id })
+        body: JSON.stringify({ item_id: prod.item_id, video_round: prodRound })
       });
       if (res.ok) return await res.json();
     } catch (_) {}
@@ -5624,14 +5738,17 @@
     (shopeeClaimedProducts || []).forEach(p => { if (p) delete p._prepPromise; });
   }
 
-  async function renderShopeeProductItem(prod, idx, form, outDir, workerId) {
+  async function renderShopeeProductItem(prod, idx, form, baseOutDir, workerId) {
+    const prodRound = Math.max(1, parseInt(prod && prod.video_round) || 1);
+    const outDir = prodRound >= 2 ? getEffectiveOutDirForProd(prod, form) : (baseOutDir || form.out_dir || "");
+    const roundTag = prodRound >= 2 ? ` [V${prodRound}]` : "";
     // Dữ liệu đã chuẩn bị sẵn trong lúc luồng render SP trước (nếu có)
     const prep = await takeShopeePrep(prod);
 
     // SP đã completed hoặc đã được giao cho máy khác trên Database -> bỏ qua, không render trùng
     const own = (prep && prep.skip) ? prep : await checkShopeeJobOwnership(prod);
     if (own.skip) {
-      appendShopeeLog(`⏭ [Luồng ${workerId}] Bỏ qua SP ${prod.item_id}: ${own.reason}`);
+      appendShopeeLog(`⏭ [Luồng ${workerId}]${roundTag} Bỏ qua SP ${prod.item_id}: ${own.reason}`);
       return { skipped: true, reason: own.reason };
     }
 
@@ -5640,7 +5757,7 @@
     // 0. Nếu là sản phẩm import từ TXT mà chưa có ảnh hoặc tên (chưa cào trước)
     await fetchShopeeLinkInfo(prod, `Luồng ${workerId}`);
 
-    appendShopeeLog(`[Luồng ${workerId}] [#${idx + 1}] Bắt đầu xử lý SP ${prod.item_id}: ${prod.name || ''}...`);
+    appendShopeeLog(`[Luồng ${workerId}]${roundTag} [#${idx + 1}] Bắt đầu xử lý SP ${prod.item_id}: ${prod.name || ''}...`);
 
     let targetFileName = `${prod.item_id}.mp4`;
     if (form.naming && form.naming.includes("15 ký tự")) {
@@ -5669,7 +5786,7 @@
       const chkCtrl = typeof AbortController !== "undefined" ? new AbortController() : null;
       const chkTimer = chkCtrl ? setTimeout(() => chkCtrl.abort(), 5000) : null;
       try {
-        const checkRes = await shopeeFetch(`/api/shopee/check-temp-clips?out_dir=${encodeURIComponent(outDir)}&item_id=${encodeURIComponent(prod.item_id)}&duration=${checkDuration}`, {
+        const checkRes = await shopeeFetch(`/api/shopee/check-temp-clips?out_dir=${encodeURIComponent(outDir)}&item_id=${encodeURIComponent(prod.item_id)}&duration=${checkDuration}&video_round=${prodRound}`, {
           headers: getHeaders(),
           signal: chkCtrl ? chkCtrl.signal : undefined
         });
@@ -5691,7 +5808,7 @@
 
     // TRƯỜNG HỢP 1: ĐÃ CÓ VIDEO HOÀN CHỈNH TRONG THƯ MỤC XUẤT
     if (finalVideoFile) {
-      appendShopeeLog(`⚡ [Luồng ${workerId}] SP ${prod.item_id}: ĐÃ TỒN TẠI VIDEO HOÀN CHỈNH (${finalVideoFile}) -> Bỏ qua toàn bộ, không tạo lại!`);
+      appendShopeeLog(`⚡ [Luồng ${workerId}]${roundTag} SP ${prod.item_id}: ĐÃ TỒN TẠI VIDEO HOÀN CHỈNH (${finalVideoFile}) -> Bỏ qua toàn bộ, không tạo lại!`);
       prod._status = "completed";
       prod._final_video = finalVideoFile;
       renderShopeeProductsConsole();
@@ -5700,7 +5817,7 @@
           await shopeeFetch("/api/shopee/complete", {
             method: "POST",
             headers: getHeaders(),
-            body: JSON.stringify({ item_id: prod.item_id, status: "completed", video_path: finalVideoFile })
+            body: JSON.stringify({ item_id: prod.item_id, status: "completed", video_path: finalVideoFile, video_round: prodRound })
           }, { preferSameOrigin: true, retries: 2 });
         } catch (_) {}
       }
@@ -5745,24 +5862,25 @@
         daily_out_subdir: form.daily_out_subdir,
         image_url: prod.image_url || prod.image || (prod.images && prod.images[0]) || "",
         image_data_url: null,
-        duration: form.duration
+        duration: form.duration,
+        video_round: prodRound
       });
       if (!saveOut16.ok) {
         throw new Error(`Lỗi lưu video 16s (${saveOut16.status}): ${saveOut16.errorText}`);
       }
       const saveData = saveOut16.data || {};
       const finalSavedPath = saveData.saved_path || `${outDir}/${targetFileName}`;
-      appendShopeeLog(`✓ [Luồng ${workerId}] Đã lưu video 16s hoàn chỉnh vào: ${finalSavedPath}`, "#4ade80");
+      appendShopeeLog(`✓ [Luồng ${workerId}]${roundTag} Đã lưu video 16s hoàn chỉnh vào: ${finalSavedPath}`, "#4ade80");
 
       if (!prod._is_imported) {
         await shopeeFetch("/api/shopee/complete", {
           method: "POST",
           headers: getHeaders(),
-          body: JSON.stringify({ item_id: prod.item_id, status: "completed", video_path: finalSavedPath })
+          body: JSON.stringify({ item_id: prod.item_id, status: "completed", video_path: finalSavedPath, video_round: prodRound })
         }, { preferSameOrigin: true, retries: 2 });
-        appendShopeeLog(`✓ [Luồng ${workerId}] Đã báo cáo hoàn tất Job ID: ${prod.item_id} về Database Shopee.`);
+        appendShopeeLog(`✓ [Luồng ${workerId}]${roundTag} Đã báo cáo hoàn tất Job ID: ${prod.item_id} về Database Shopee.`);
       } else {
-        appendShopeeLog(`✓ [Luồng ${workerId}] Hoàn tất xuất video cho Link Shopee: ${prod.item_id} (Lưu tại: ${finalSavedPath})`);
+        appendShopeeLog(`✓ [Luồng ${workerId}]${roundTag} Hoàn tất xuất video cho Link Shopee: ${prod.item_id} (Lưu tại: ${finalSavedPath})`);
       }
       return;
     }
@@ -5825,7 +5943,7 @@
           const saveResA = await shopeeFetch("/api/shopee/save-temp-clip", {
             method: "POST",
             headers: getHeaders(),
-            body: JSON.stringify({ filename: rawA, out_dir: outDir, item_id: String(prod.item_id), part: "a" })
+            body: JSON.stringify({ filename: rawA, out_dir: outDir, item_id: String(prod.item_id), part: "a", video_round: prodRound })
           });
           if (saveResA.ok) {
             const sDataA = await saveResA.json();
@@ -5854,7 +5972,7 @@
           const saveResB = await shopeeFetch("/api/shopee/save-temp-clip", {
             method: "POST",
             headers: getHeaders(),
-            body: JSON.stringify({ filename: rawB, out_dir: outDir, item_id: String(prod.item_id), part: "b" })
+            body: JSON.stringify({ filename: rawB, out_dir: outDir, item_id: String(prod.item_id), part: "b", video_round: prodRound })
           });
           if (saveResB.ok) {
             const sDataB = await saveResB.json();
@@ -5910,7 +6028,7 @@
         const sRes = await shopeeFetch("/api/shopee/save-temp-clip", {
           method: "POST",
           headers: getHeaders(),
-          body: JSON.stringify({ filename: finishedVideoFilename, out_dir: outDir, item_id: prod.item_id, part: "raw", image_url: imgUrl })
+          body: JSON.stringify({ filename: finishedVideoFilename, out_dir: outDir, item_id: prod.item_id, part: "raw", image_url: imgUrl, video_round: prodRound })
         });
         if (sRes.ok) {
           const sData = await sRes.json();
@@ -5922,7 +6040,7 @@
     }
 
     if (shouldGhepAnh) {
-      appendShopeeLog(`> [Luồng ${workerId}] Đang ghép ảnh Outro sản phẩm để tạo video 12s bằng FFmpeg...`);
+      appendShopeeLog(`> [Luồng ${workerId}]${roundTag} Đang ghép ảnh Outro sản phẩm để tạo video 12s bằng FFmpeg...`);
     }
 
     const saveOut = await saveRenderedVideoAsync({
@@ -5936,7 +6054,9 @@
       image_url: imgUrl,
       // Tránh đẩy lại cả chuỗi Base64 lớn qua mạng khi server đã cache sẵn lúc tải ảnh từ Shopee CDN
       image_data_url: imgUrl ? "" : refImageDataUrl,
-      duration: form.duration
+      duration: form.duration,
+      video_round: prodRound,
+      outro_variant: prodRound >= 2 ? "v2_auto" : "v1"
     });
     if (!saveOut.ok) {
       const errText = saveOut.errorText || "";
@@ -5944,18 +6064,18 @@
       if (shouldGhepAnh && keptInTemp && saveOut.status === 502) {
         // Video AI đã render xong và nằm an toàn trong temp ({item_id}-raw.mp4): vẫn báo hoàn tất về Database
         // để SP không bị nhận lại; phần ghép Outro 12s làm sau bằng nút "Ghép Clip Temp".
-        appendShopeeLog(`⚠️ [Luồng ${workerId}] SP ${prod.item_id}: chưa ghép được Outro 12s (${saveOut.status}) -> giữ video AI trong temp/${prod.item_id}-raw.mp4, bấm "Ghép Clip Temp" để ghép sau.`);
+        appendShopeeLog(`⚠️ [Luồng ${workerId}]${roundTag} SP ${prod.item_id}: chưa ghép được Outro 12s (${saveOut.status}) -> giữ video AI trong temp/${prod.item_id}-raw.mp4, bấm "Ghép Clip Temp" để ghép sau.`);
         const pendingPath = outDir ? `${outDir}/${targetFileName}` : targetFileName;
         if (!prod._is_imported) {
           try {
             await shopeeFetch("/api/shopee/complete", {
               method: "POST",
               headers: getHeaders(),
-              body: JSON.stringify({ item_id: prod.item_id, status: "completed", video_path: pendingPath })
+              body: JSON.stringify({ item_id: prod.item_id, status: "completed", video_path: pendingPath, video_round: prodRound })
             }, { preferSameOrigin: true, retries: 2, timeoutMs: 15000 });
-            appendShopeeLog(`✓ [Luồng ${workerId}] Đã báo hoàn tất Job ID: ${prod.item_id} về Database (video AI chờ ghép 12s trong temp).`);
+            appendShopeeLog(`✓ [Luồng ${workerId}]${roundTag} Đã báo hoàn tất Job ID: ${prod.item_id} về Database (video AI chờ ghép 12s trong temp).`);
           } catch (ce) {
-            appendShopeeLog(`⚠️ [Luồng ${workerId}] SP ${prod.item_id} đã lưu vào temp nhưng báo DB lỗi (${ce.message || ce}).`);
+            appendShopeeLog(`⚠️ [Luồng ${workerId}]${roundTag} SP ${prod.item_id} đã lưu vào temp nhưng báo DB lỗi (${ce.message || ce}).`);
           }
         }
         updateTempStitchButtonStatus();
@@ -5965,19 +6085,21 @@
     }
     const saveData = saveOut.data || {};
     const finalSavedPath = saveData.saved_path || `${outDir}/${targetFileName}`;
+    const outroTag = (saveData.outro_variant && saveData.outro_variant !== "v1") ? ` · ${saveData.outro_variant}` : "";
     if (saveData.stitched) {
-      appendShopeeLog(`✓ [Luồng ${workerId}] Đã ghép ảnh Outro thành công (12s) vào: ${finalSavedPath}`, "#4ade80");
+      appendShopeeLog(`✓ [Luồng ${workerId}]${roundTag} Đã ghép ảnh Outro thành công (12s${outroTag}) vào: ${finalSavedPath}`, "#4ade80");
     } else if (effectiveIs16s) {
-      appendShopeeLog(`✓ [Luồng ${workerId}] Đã lưu video 16s hoàn chỉnh vào: ${finalSavedPath}`, "#4ade80");
+      appendShopeeLog(`✓ [Luồng ${workerId}]${roundTag} Đã lưu video 16s hoàn chỉnh vào: ${finalSavedPath}`, "#4ade80");
     } else {
-      appendShopeeLog(`✓ [Luồng ${workerId}] Đã lưu video vào: ${finalSavedPath}`, "#4ade80");
+      appendShopeeLog(`✓ [Luồng ${workerId}]${roundTag} Đã lưu video vào: ${finalSavedPath}`, "#4ade80");
     }
 
     if (!prod._is_imported) {
       const reportBody = JSON.stringify({
         item_id: prod.item_id,
         status: "completed",
-        video_path: finalSavedPath
+        video_path: finalSavedPath,
+        video_round: prodRound
       });
       try {
         await shopeeFetch("/api/shopee/complete", {
@@ -6156,7 +6278,8 @@
 
     // Số SP đã bị gỡ khỏi đầu danh sách khi tự nhận thêm SP (giữ số thứ tự đặt tên file liên tục)
     let seqBase = 0;
-    const seenItemIds = new Set(shopeeClaimedProducts.map(p => String(p && p.item_id)));
+    const _seenKey = (p) => `${p && p.item_id}_v${Math.max(1, parseInt(p && p.video_round) || 1)}`;
+    const seenItemIds = new Set(shopeeClaimedProducts.map(_seenKey));
     const isPureImportedBatch = shopeeClaimedProducts.length > 0 && shopeeClaimedProducts.every(p => p && p._is_imported);
     const autoClaim = !!form.auto_claim && !isPureImportedBatch;
     const autoClaimThreshold = Math.max(100, maxWorkers * 5);
@@ -6200,6 +6323,11 @@
 
     // Trả về số SP mới thêm vào hàng đợi (0 = Database hết SP phù hợp, -1 = lỗi)
     async function autoClaimShopeeProducts() {
+      // Đọc nóng chế độ vòng & thư mục V2 để chuyển V1 -> Auto giữa chừng có tác dụng ngay
+      const liveRoundMode = document.getElementById("sp_round_mode")?.value;
+      if (liveRoundMode) form.round_mode = liveRoundMode;
+      const liveOutV2 = (document.getElementById("sp_out_dir_v2")?.value || "").trim();
+      if (liveOutV2) form.out_dir_v2 = liveOutV2;
       appendShopeeLog(`📥 [Tự nhận SP] Hàng đợi còn ${remainingShopeeProducts()} SP -> đang nhận thêm lô mới từ Database...`);
       try {
         const res = await fetch("/api/shopee/claim", {
@@ -6216,16 +6344,20 @@
         if (data.blacklisted_count > 0) {
           appendShopeeLog(`🛡️ [Tự nhận SP] Đã tự động lọc bỏ ${data.blacklisted_count} SP vi phạm Blacklist / thương hiệu bản quyền (đã đánh dấu bỏ qua trên DB).`);
         }
-        // Database trả lại cả SP mình đã nhận mà chưa làm xong -> chỉ thêm SP chưa có trong batch này
-        const fresh = (data.products || []).filter(p => p && p.item_id && !seenItemIds.has(String(p.item_id)));
-        fresh.forEach(p => seenItemIds.add(String(p.item_id)));
+        // Database trả lại cả SP mình đã nhận mà chưa làm xong -> chỉ thêm SP chưa có trong batch này (tách khóa theo vòng V1/V2)
+        const fresh = (data.products || []).filter(p => p && p.item_id && !seenItemIds.has(_seenKey(p)));
+        fresh.forEach(p => seenItemIds.add(_seenKey(p)));
         compactShopeeQueue();
         if (fresh.length) shopeeClaimedProducts = shopeeClaimedProducts.concat(fresh);
         else autoClaimEmptyAt = Date.now();
         renderShopeeProductsConsole();
         updateProgressText();
+        const activeRnd = Math.max(1, parseInt(data.active_round) || 1);
+        const rndNote = activeRnd >= 2
+          ? (data.switched_to_v2 ? ` [Auto → V2 · ${data.effective_out_dir || form.out_dir_v2}]` : ` [V2 · ${data.effective_out_dir || form.out_dir_v2}]`)
+          : "";
         appendShopeeLog(fresh.length
-          ? `✓ [Tự nhận SP] Đã thêm ${fresh.length} SP mới vào hàng đợi (${remainingShopeeProducts()} SP chờ làm).`
+          ? `✓ [Tự nhận SP]${rndNote} Đã thêm ${fresh.length} SP mới vào hàng đợi (${remainingShopeeProducts()} SP chờ làm).`
           : `⚠️ [Tự nhận SP] Database không còn SP mới phù hợp bộ lọc.`);
         return fresh.length;
       } catch (e) {
@@ -6277,13 +6409,15 @@
       if (form.skip_check_clips || document.getElementById("sp_skip_check_clips")?.checked) return null;
       const networkErr = err instanceof TypeError || /failed to fetch|networkerror|network error|load failed/i.test(err?.message || "");
       const checkDuration = String(form.duration || "").toLowerCase().includes("16") ? 16 : 8;
+      const prodRound = Math.max(1, parseInt(prod && prod.video_round) || 1);
+      const prodOut = getEffectiveOutDirForProd(prod, form);
       const tries = networkErr ? 10 : 1;
       for (let i = 0; i < tries; i++) {
         if (i > 0) await new Promise(r => setTimeout(r, 5000));
         const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
         const timer = ctrl ? setTimeout(() => ctrl.abort(), 5000) : null;
         try {
-          const res = await fetch(`/api/shopee/check-temp-clips?out_dir=${encodeURIComponent(outDir)}&item_id=${encodeURIComponent(prod.item_id)}&duration=${checkDuration}`, {
+          const res = await fetch(`/api/shopee/check-temp-clips?out_dir=${encodeURIComponent(prodOut)}&item_id=${encodeURIComponent(prod.item_id)}&duration=${checkDuration}&video_round=${prodRound}`, {
             headers: getHeaders(),
             signal: ctrl ? ctrl.signal : undefined
           });
@@ -6300,6 +6434,7 @@
     }
 
     async function markShopeeFailed(prod, err, workerId, opts = {}) {
+      const prodRound = Math.max(1, parseInt(prod && prod.video_round) || 1);
       // Chỉ kiểm tra video đã lưu trên ổ đĩa khi lỗi xảy ra ở bước lưu/ghép (checkDiskOnFail=true);
       // khi lỗi ở bước render Muse (chưa từng tạo video), không gọi check-temp-clips tránh dội hàng trăm lệnh stat SMB/phút.
       const finishedVideo = opts.checkDiskOnFail ? await findFinishedVideo(prod, err) : null;
@@ -6312,7 +6447,7 @@
             await shopeeFetch("/api/shopee/complete", {
               method: "POST",
               headers: getHeaders(),
-              body: JSON.stringify({ item_id: prod.item_id, status: "completed", video_path: finishedVideo })
+              body: JSON.stringify({ item_id: prod.item_id, status: "completed", video_path: finishedVideo, video_round: prodRound })
             }, { preferSameOrigin: true, retries: 1, timeoutMs: 12000 });
           } catch (_) {}
         }
@@ -6331,7 +6466,7 @@
           const cr = await shopeeFetch("/api/shopee/complete", {
             method: "POST",
             headers: getHeaders(),
-            body: JSON.stringify({ item_id: prod.item_id, status: "failed", error: errMsgStr.slice(0, 800) })
+            body: JSON.stringify({ item_id: prod.item_id, status: "failed", error: errMsgStr.slice(0, 800), video_round: prodRound })
           }, { preferSameOrigin: true, retries: 1, timeoutMs: 12000 });
           const cj = await cr.json().catch(() => ({}));
           if (cj && cj.requeued) {

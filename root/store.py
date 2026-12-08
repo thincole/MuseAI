@@ -27,6 +27,23 @@ _TERMINAL_STATUSES = ("completed", "succeeded", "success", "done", "failed")
 STUCK_COOLDOWN_AFTER = 2
 STUCK_COOLDOWN_SECONDS = max(60, int(float(os.environ.get("MUSE2API_STUCK_COOLDOWN_MIN", "60") or 60) * 60))
 
+
+def _parse_quota_cooldown_tiers() -> tuple[int, ...]:
+    raw = os.environ.get("MUSE2API_QUOTA_COOLDOWN_HOURS", "2,4,6").strip()
+    vals = []
+    for part in raw.split(","):
+        try:
+            h = float(part.strip())
+            if h > 0:
+                vals.append(max(300, int(h * 3600)))
+        except (TypeError, ValueError):
+            pass
+    return tuple(vals) if vals else (2 * 3600, 4 * 3600, 6 * 3600)
+
+
+# Bậc thang nghỉ khi chạm hạn ngạch video 24h (50 vid/24h): lần 1 nghỉ 2h -> lần 2 nghỉ 4h -> lần 3+ nghỉ 6h.
+QUOTA_COOLDOWN_TIERS: tuple[int, ...] = _parse_quota_cooldown_tiers()
+
 # 决定账号生死的核心 cookie（与 engine.ESSENTIAL_COOKIES 保持一致）
 ESSENTIAL_COOKIES = ("hatch_sess", "hatch_gw", "hatch_vml",
                      "hatch_native_auth_device")
@@ -418,8 +435,10 @@ class Store:
             while True:
                 self._accounts_flush_ev.wait(timeout=ACCOUNTS_PERSIST_INTERVAL)
                 self._accounts_flush_ev.clear()
-                # Gom đợt thay đổi liên tiếp (vd Lay Cookie POST + gán proxy + PATCH) vào 1 lần ghi đĩa duy nhất
-                time.sleep(0.15)
+                # Gom đợt thay đổi liên tiếp (vd 20 luồng Lay Cookie POST + gán proxy) vào 1 lần ghi đĩa duy nhất
+                delay = 0.2 if getattr(self, "_accounts_flush_urgent", False) else 2.0
+                self._accounts_flush_urgent = False
+                time.sleep(delay)
                 if not getattr(self, "_accounts_dirty", False):
                     continue
                 self._flush_accounts_now()
@@ -442,11 +461,14 @@ class Store:
                 with _LOCK:
                     self._accounts_dirty = True
 
-    def _save_accounts(self, force: bool = True):
+    def _save_accounts(self, force: bool = True, urgent: bool = False):
         now = time.time()
         self._accounts_dirty = True
         self._ensure_accounts_flusher()
-        if force or (now - getattr(self, "_accounts_written_at", 0.0)) >= ACCOUNTS_PERSIST_INTERVAL:
+        if urgent:
+            self._accounts_flush_urgent = True
+            self._accounts_flush_ev.set()
+        elif force or (now - getattr(self, "_accounts_written_at", 0.0)) >= ACCOUNTS_PERSIST_INTERVAL:
             self._accounts_flush_ev.set()
 
     # ---------- Chế độ Máy Trạm (Cloudflare Hub Client) ----------
@@ -631,9 +653,25 @@ class Store:
                        and a.get("ok") is not False
                        and (not a.get("expires_at") or a["expires_at"] > now_ts))
 
+    def proxy_summary(self) -> list[tuple[str, str, str, str]]:
+        """Trả về bản tóm tắt siêu nhẹ (id, proxy, proxy_ip, proxy_status) dưới _LOCK (<0.3ms cho 1.600+ TK),
+        tránh sao chép toàn bộ dict & gọi _hub_remote_busy hàng nghìn lần trong list_accounts()."""
+        if self.is_hub_client():
+            return []
+        with _LOCK:
+            return [
+                (
+                    a.get("id") or "",
+                    a.get("proxy") or "",
+                    str(a.get("proxy_ip") or ""),
+                    str(a.get("proxy_status") or ""),
+                )
+                for a in self.accounts
+            ]
+
     def _purge_account_runtime(self, aid: str):
         for dct in (
-            self._COOLDOWN_UNTIL, self._STUCK_STREAK, self._TIMEOUT_STREAK,
+            self._COOLDOWN_UNTIL, self._QUOTA_STREAK, self._STUCK_STREAK, self._TIMEOUT_STREAK,
             self._ATTACH_STREAK, self._OUTCOMES, self._OUTCOME_TS,
             self._LAST_FAIL_TS, self._LAST_ACQUIRE_TS, self._LATENCY_EWMA,
         ):
@@ -838,6 +876,27 @@ class Store:
                 fb["cooldown_seconds"] = max(float(fb.get("cooldown_seconds") or 0.0), float(seconds))
             self._COND.notify_all()
 
+    _QUOTA_STREAK: dict[str, int] = {}
+
+    def record_quota_exhausted(self, aid: str) -> int:
+        """Bậc thang cooldown khi chạm hạn ngạch video 24h (mặc định 2h -> 4h -> 6h).
+        Trả về số giây nghỉ áp dụng. Tự xóa bậc khi TK tạo được 1 video thành công."""
+        tiers = QUOTA_COOLDOWN_TIERS or (7200, 14400, 21600)
+        if self.is_hub_client():
+            with self._COND:
+                fb = self._HUB_PENDING_FB.setdefault(aid, {})
+                fb["quota_exhausted"] = True
+                self._COOLDOWN_UNTIL[aid] = time.time() + tiers[0]
+                self._COND.notify_all()
+            return tiers[0]
+        with self._COND:
+            n = self._QUOTA_STREAK.get(aid, 0) + 1
+            self._QUOTA_STREAK[aid] = n
+            sec = tiers[min(n - 1, len(tiers) - 1)]
+            self._COOLDOWN_UNTIL[aid] = max(self._COOLDOWN_UNTIL.get(aid, 0.0), time.time() + sec)
+            self._COND.notify_all()
+            return sec
+
     def set_max_jobs_per_account(self, n) -> int:
         v = normalize_jobs_per_account(n)
         with self._COND:
@@ -1016,6 +1075,7 @@ class Store:
             self._TIMEOUT_STREAK.pop(aid, None)
             self._ATTACH_STREAK.pop(aid, None)
             self._STUCK_STREAK.pop(aid, None)
+            self._QUOTA_STREAK.pop(aid, None)
             self._COOLDOWN_UNTIL.pop(aid, None)
             self._LAST_FAIL_TS.pop(aid, None)
             self._COND.notify_all()
@@ -1025,6 +1085,7 @@ class Store:
         with self._COND:
             self._STUCK_STREAK.pop(aid, None)
             self._TIMEOUT_STREAK.pop(aid, None)
+            self._QUOTA_STREAK.pop(aid, None)
             self._COOLDOWN_UNTIL.pop(aid, None)
             self._LAST_FAIL_TS.pop(aid, None)
             self._COND.notify_all()
@@ -1199,13 +1260,14 @@ class Store:
                     a.pop("proxy_error", None)
                 count += 1
             self._COOLDOWN_UNTIL.clear()
+            self._QUOTA_STREAK.clear()
             self._STUCK_STREAK.clear()
             self._TIMEOUT_STREAK.clear()
             self._ATTACH_STREAK.clear()
             self._OUTCOMES.clear()
             self._OUTCOME_TS.clear()
             self._LATENCY_EWMA.clear()
-            self._save_accounts(force=True)
+            self._save_accounts(force=True, urgent=True)
             self._COND.notify_all()
             return count
 
@@ -1214,14 +1276,25 @@ class Store:
         được giao việc, kể cả lượt lỗi)."""
         if self.is_hub_client():
             cfg = self._hub_cfg()
-            threading.Thread(
-                target=lambda: self._send_hub_req("POST", "/api/hub/report", {
-                    "account_id": aid,
-                    "client_id": cfg.get("client_id") or "WORKER",
-                    "video_success": True
-                }, timeout=6.0),
-                daemon=True
-            ).start()
+            pl = {
+                "account_id": aid,
+                "client_id": cfg.get("client_id") or "WORKER",
+                "video_success": True,
+            }
+            def _do_report(payload=pl):
+                for wait_s in (0.0, 1.0, 3.0):
+                    if wait_s > 0:
+                        time.sleep(wait_s)
+                    code, _ = self._send_hub_req("POST", "/api/hub/report", payload, timeout=10.0)
+                    if code == 200:
+                        return
+
+            rel_pool = getattr(self, "_hub_release_pool", None)
+            if rel_pool is None:
+                from concurrent.futures import ThreadPoolExecutor
+                rel_pool = ThreadPoolExecutor(max_workers=24, thread_name_prefix="hub-rel")
+                self._hub_release_pool = rel_pool
+            rel_pool.submit(_do_report)
             return
         with _LOCK:
             self._sync_from_disk()
@@ -1230,6 +1303,7 @@ class Store:
                 if a["id"] == aid:
                     a["success_count"] = int(a.get("success_count") or 0) + 1
                     a["last_success_at"] = now_ts
+                    self._QUOTA_STREAK.pop(aid, None)
                     break
             else:
                 return

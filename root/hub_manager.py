@@ -269,6 +269,8 @@ class AccountHubManager:
         self._lease_lookup: dict[str, str] = {}
         # client_id -> ClientNodeInfo
         self._clients: dict[str, ClientNodeInfo] = {}
+        # (client_id, account_id) -> list[ts] đã cộng success_count ngay lúc release (chống đếm trùng khi /report tới sau)
+        self._release_counted_ok: dict[tuple[str, str], list[float]] = {}
         self._start_time = time.time()
 
     @property
@@ -691,7 +693,20 @@ class AccountHubManager:
         if feedback.get("timeout_fail"):
             self.store.record_timeout(aid)
 
-        if feedback.get("cooldown_seconds"):
+        err_low = err_msg.lower()
+        is_quota_fb = (
+            bool(feedback.get("quota_exhausted"))
+            or status == "quota_exhausted"
+            or (
+                not is_ip_429
+                and any(k in err_low for k in ("hết hạn ngạch", "hết hạn mức", "video_daily_budget", "daily_budget"))
+            )
+        )
+
+        if is_quota_fb:
+            # Bậc thang nghỉ 2h -> 4h -> 6h cho hạn mức 24h (áp dụng cả cho máy trạm đời cũ v1.3.1 gửi cooldown 3600s)
+            self.store.record_quota_exhausted(aid)
+        elif feedback.get("cooldown_seconds"):
             try:
                 cd_sec = float(feedback["cooldown_seconds"])
                 if cd_sec > 0:
@@ -705,7 +720,6 @@ class AccountHubManager:
         if not is_ip_429 and "ok" in feedback and feedback["ok"] is not None:
             self.store.mark(aid, bool(feedback["ok"]), f"{prefix}{err_msg}" if err_msg else "")
         elif status == "quota_exhausted":
-            self.store.block_until(aid, 3600)
             self.store.mark(aid, True, f"{prefix}Hết hạn ngạch: {err_msg[:120]}")
         elif status == "cookie_expired":
             self.store.mark(aid, False, f"{prefix}Hết hạn cookie: {err_msg[:120]}")
@@ -714,7 +728,21 @@ class AccountHubManager:
             self.store.mark(aid, True, f"{prefix}{err_msg[:150]}")
 
         if feedback.get("video_success"):
-            self.store.record_success(aid)
+            should_count = True
+            if not feedback.get("_counted_from_release") and client_id:
+                now_ts = time.time()
+                key = (client_id, aid)
+                with self._lock:
+                    ts_list = [t for t in self._release_counted_ok.get(key, ()) if now_ts - t <= 180.0]
+                    if ts_list:
+                        ts_list.pop(0)
+                        should_count = False
+                    if ts_list:
+                        self._release_counted_ok[key] = ts_list
+                    else:
+                        self._release_counted_ok.pop(key, None)
+            if should_count:
+                self.store.record_success(aid)
 
     def release_account(
         self,
@@ -765,6 +793,20 @@ class AccountHubManager:
             # Nếu gọi từ SDK độc lập (muse_hub_client), cộng luôn thành công
             if fb.get("from_sdk", True) and "video_success" not in fb:
                 fb["video_success"] = True
+                fb["_counted_from_release"] = True
+
+        # Máy trạm (vd XEON-APTM) trả lease thành công (vm_ok=True): cộng ngay success_count cho TK trên Hub
+        # và đánh dấu chống trùng để /api/hub/report gửi sau 2-5s không cộng lặp 2 lần.
+        if status == "success" and fb.get("vm_ok") and not fb.get("video_success"):
+            fb["video_success"] = True
+            fb["_counted_from_release"] = True
+            if cid:
+                now_ts = time.time()
+                key = (cid, aid)
+                with self._lock:
+                    ts_list = [t for t in self._release_counted_ok.get(key, ()) if now_ts - t <= 180.0]
+                    ts_list.append(now_ts)
+                    self._release_counted_ok[key] = ts_list[-8:]
 
         self.apply_account_feedback(aid, client_id=cid, feedback=fb)
         # Đánh thức các luồng đang chờ trên Máy Chủ nếu có
@@ -1093,8 +1135,10 @@ def export_accounts(
 
 _SPEED_CACHE_LOCK = threading.Lock()
 _SPEED_FETCH_LOCK = threading.Lock()
-_SPEED_CACHE: dict = {"ts": 0.0, "data": None, "refreshing": False}
+_SPEED_CACHE: dict = {"ts": 0.0, "data": None, "refreshing": False, "poller_started": False}
 _SPEED_CACHE_TTL = 20.0
+_SPEED_POLL_INTERVAL = 25.0
+_SPEED_MAX_STALE = 90.0
 _DEFAULT_SHOPEE_KEY = "shopee_secret_2026"
 
 
@@ -1288,23 +1332,33 @@ def _refresh_speed_cache_bg() -> None:
             _SPEED_CACHE["refreshing"] = False
 
 
+def _speed_poller_loop() -> None:
+    """Giữ cache tốc độ/sản lượng luôn tươi ở nền (~25s/lần) để iPhone gọi bất cứ lúc nào cũng không gặp số cũ."""
+    while True:
+        try:
+            _refresh_speed_cache_sync()
+        except Exception as exc:
+            log.debug("[HubSpeed] Vòng lặp làm mới nền lỗi: %s", exc)
+        time.sleep(_SPEED_POLL_INTERVAL)
+
+
 def warm_speed_cache_async() -> None:
-    """Làm ấm cache tốc độ/sản lượng nền ngay lúc khởi động để iPhone gọi lần đầu không phải chờ DB."""
+    """Khởi động vòng lặp làm mới cache tốc độ/sản lượng nền ngay khi mở Hub Server."""
     with _SPEED_CACHE_LOCK:
-        if _SPEED_CACHE["data"] is not None or _SPEED_CACHE["refreshing"]:
+        if _SPEED_CACHE.get("poller_started"):
             return
-        _SPEED_CACHE["refreshing"] = True
-    threading.Thread(target=_refresh_speed_cache_bg, daemon=True, name="hub_speed_warmup").start()
+        _SPEED_CACHE["poller_started"] = True
+    threading.Thread(target=_speed_poller_loop, daemon=True, name="hub_speed_poller").start()
 
 
 @hub_router.get("/machine-speeds")
 def api_get_machine_speeds(_=Depends(_machine_speeds_auth)):
-    """Trả về tốc độ tạo video theo máy (3p/5p/10p/60p) kèm sản lượng trong ngày hôm nay (cache RAM 20s)."""
+    """Trả về tốc độ tạo video theo máy (3p/5p/10p/60p) kèm sản lượng trong ngày hôm nay (cache luôn tươi từ nền)."""
     now = time.time()
     with _SPEED_CACHE_LOCK:
         cached = _SPEED_CACHE["data"]
         age = now - _SPEED_CACHE["ts"]
-        if cached is not None:
+        if cached is not None and age < _SPEED_MAX_STALE:
             if age >= _SPEED_CACHE_TTL and not _SPEED_CACHE["refreshing"]:
                 _SPEED_CACHE["refreshing"] = True
                 threading.Thread(target=_refresh_speed_cache_bg, daemon=True, name="hub_speed_refresh").start()

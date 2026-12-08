@@ -2212,13 +2212,18 @@ def save_proxy_pool(proxies: list[str], source: str = POOL_SOURCE_HOMEPROXY):
         pass
 
 
-def _proxy_loads(proxies: list[str], exclude_acc: str | None = None) -> dict[str, int]:
-    """Số tài khoản đang gắn vào từng proxy (để luôn chọn proxy ít tài khoản nhất)."""
+def _proxy_loads(
+    proxies: list[str],
+    exclude_acc: str | None = None,
+    summary: list[tuple[str, str, str, str]] | None = None,
+) -> dict[str, int]:
+    """Số tài khoản đang gắn vào từng proxy (để luôn chọn proxy ít tài khoản nhất).
+    Dùng store.proxy_summary() siêu nhẹ (<0.3ms) thay vì store.list_accounts() để không làm nghẽn POST /admin/accounts."""
     loads = {p: 0 for p in proxies}
-    for a in store.list_accounts():
-        if a.get("id") == exclude_acc:
+    rows = summary if summary is not None else store.proxy_summary()
+    for aid, p, _ip, _st in rows:
+        if aid == exclude_acc:
             continue
-        p = a.get("proxy")
         if p in loads:
             loads[p] += 1
     return loads
@@ -2288,14 +2293,16 @@ def assign_random_proxy_for_account(
     if not overwrite and cur_proxy and not cur_dead and cur_proxy in pool:
         return cur_proxy
 
-    loads = _proxy_loads(pool, exclude_acc=acc_id)
+    # Chỉ đọc 1 bản tóm tắt siêu nhẹ duy nhất (<0.3ms) cho cả đếm tải lẫn tra IP đã biết (nhanh hơn ~60x)
+    summary = store.proxy_summary()
+    loads = _proxy_loads(pool, exclude_acc=acc_id, summary=summary)
     candidates = [p for p in pool if p != cur_proxy] or pool
     chosen = _least_loaded_first(candidates, loads)[0]
 
     known_ip = ""
-    for other in store.list_accounts():
-        if other.get("proxy") == chosen and other.get("proxy_ip") and other.get("proxy_status") == "alive":
-            known_ip = str(other.get("proxy_ip"))
+    for _oid, op, oip, ost in summary:
+        if op == chosen and oip and ost == "alive":
+            known_ip = oip
             break
 
     store.update_account(

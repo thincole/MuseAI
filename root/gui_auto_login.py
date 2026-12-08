@@ -1700,6 +1700,7 @@ class WorkerController(QThread):
         proxy_source: str = PROXY_SRC_FILE,
         proxy_file_path: str = "",
         manual_captcha: bool = False,
+        auto_enable: bool = True,
     ):
         super().__init__()
         self.proxy_source = proxy_source
@@ -1707,6 +1708,7 @@ class WorkerController(QThread):
         self.use_proxy = use_proxy
         self.use_fingerprint = use_fingerprint
         self.manual_captcha = manual_captcha
+        self.auto_enable = bool(auto_enable)
         self._used_otps: dict[str, set[str]] = {}
         self.accounts = accounts
         self.tasks = tasks if tasks is not None else [(idx, acc) for idx, acc in enumerate(accounts)]
@@ -1979,7 +1981,7 @@ class WorkerController(QThread):
                     "cookies": cookies,
                     "cookie_header": cstr,
                     "expires": {k: int(v) for k, v in cookies_exp.items() if v > 0},
-                    "enabled": False,
+                    "enabled": self.auto_enable,
                     "random_proxy": True,
                 }
                 if fallback_pool:
@@ -1998,7 +2000,8 @@ class WorkerController(QThread):
                             except Exception:
                                 pass
                             px_note = f", Proxy: {assigned_px}" if assigned_px else ""
-                            self.log(f"[✓] [{email}] Đã đồng bộ vào MuseAI Studio (trạng thái TẮT{px_note})!")
+                            st_lbl = "BẬT" if self.auto_enable else "TẮT"
+                            self.log(f"[✓] [{email}] Đã đồng bộ vào MuseAI Studio (trạng thái {st_lbl}{px_note})!")
                             break
                     except Exception:
                         if _sync_try < 2:
@@ -2007,9 +2010,9 @@ class WorkerController(QThread):
                 pass
 
         with self.lock:
-            # 2. Luôn ghi đè cập nhật vào data/accounts.json (trạng thái TẮT mặc định + gắn random Proxy)
+            # 2. Dự phòng ghi trực tiếp vào data/accounts.json nếu Studio chưa mở
             if self.save_to_store and not synced_studio and self.store:
-                acc = self.store.add_account(cookies, label=email, cookies_exp=cookies_exp, enabled=False)
+                acc = self.store.add_account(cookies, label=email, cookies_exp=cookies_exp, enabled=self.auto_enable)
                 assigned_px = acc.get("proxy")
                 try:
                     import proxy_manager as pm
@@ -2022,7 +2025,8 @@ class WorkerController(QThread):
                 except Exception:  # noqa: BLE001
                     pass
                 px_note = f", Proxy: {assigned_px}" if assigned_px else ""
-                self.log(f"[✓] [{email}] Đã ghi đè trực tiếp vào data/accounts.json (ID: {acc['id']}, trạng thái TẮT{px_note}).")
+                st_lbl = "BẬT" if self.auto_enable else "TẮT"
+                self.log(f"[✓] [{email}] Đã ghi đè trực tiếp vào data/accounts.json (ID: {acc['id']}, trạng thái {st_lbl}{px_note}).")
 
             # 3. Ghi đè vào file text dự phòng
             try:
@@ -2302,8 +2306,13 @@ class MainWindow(QMainWindow):
 
         self.chk_save_store = QCheckBox("Tự động nạp vào MuseAI Studio")
         self.chk_save_store.setChecked(True)
-        self.chk_save_store.setToolTip("Cập nhật trực tiếp vào data/accounts.json")
+        self.chk_save_store.setToolTip("Đồng bộ trực tiếp vào MuseAI Studio (Live API) / data/accounts.json")
         row3_opt.addWidget(self.chk_save_store)
+
+        self.chk_auto_enable = QCheckBox("Tự động BẬT TK ngay")
+        self.chk_auto_enable.setChecked(True)
+        self.chk_auto_enable.setToolTip("Mặc định BẬT: tài khoản lấy xong tự vào chạy ngay trên Hub, không cần vào tab Tài Khoản bấm bật tay")
+        row3_opt.addWidget(self.chk_auto_enable)
 
         self.chk_manual_captcha = QCheckBox("Chờ xác minh Captcha tay (10p) - [Mặc định: TẮT]")
         self.chk_manual_captcha.setChecked(False)
@@ -2624,6 +2633,7 @@ class MainWindow(QMainWindow):
             use_proxy=self.chk_proxy.isChecked(),
             use_fingerprint=self.chk_fp.isChecked(),
             manual_captcha=manual_captcha,
+            auto_enable=self.chk_auto_enable.isChecked(),
             **self._proxy_source_args(),
         )
         self.controller.log_signal.connect(self.log)
@@ -2735,6 +2745,7 @@ class MainWindow(QMainWindow):
             use_proxy=self.chk_proxy.isChecked(),
             use_fingerprint=self.chk_fp.isChecked(),
             manual_captcha=manual_captcha,
+            auto_enable=self.chk_auto_enable.isChecked(),
             tasks=tasks,
             **self._proxy_source_args(),
         )

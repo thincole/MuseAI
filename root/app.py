@@ -1748,11 +1748,12 @@ def _run_generation(prompt: str, kind: str, timeout: int,
                     log.warning("🚫 [Hết sạch Token] TK %s (%s) đã cạn 0 tokens left -> tự đánh dấu hết sạch và nghỉ 24h",
                                 cur_acc["id"], cur_acc.get("label"))
                 elif is_quota:
-                    # Muse TỪ CHỐI thật vì hết hạn mức 24h: cho TK nghỉ 1 giờ (thử lại mỗi 1h để bắt kịp ngay khi cửa sổ 24h mở lại), đóng luôn các phiên khác của TK này
-                    store.block_until(cur_acc["id"], 3600)
+                    # Muse TỪ CHỐI thật vì hết hạn mức 24h (50 vid/24h): bậc thang nghỉ 2h -> 4h -> 6h (giảm ~80% lượt hỏi vô ích)
+                    cd_sec = store.record_quota_exhausted(cur_acc["id"])
+                    cd_hrs = max(1, int(round(cd_sec / 3600.0)))
                     if token_out_soft:
                         store.mark(cur_acc["id"], True,
-                                   "Tác vụ gián đoạn: Muse báo hết mức sử dụng (số bảng là cache cũ) — nghỉ 1 giờ, đang tự kiểm tra lại hạn mức")
+                                   f"Tác vụ gián đoạn: Muse báo hết mức sử dụng (số bảng là cache cũ) — nghỉ {cd_hrs} giờ, đang tự kiểm tra lại hạn mức")
                         _kick_quota_refresh(cur_acc, max_cache_age_sec=6 * 3600)
                     else:
                         _kick_quota_refresh(cur_acc, max_cache_age_sec=12 * 3600)
@@ -1760,8 +1761,8 @@ def _run_generation(prompt: str, kind: str, timeout: int,
                         engine.close_session_for_account(cur_acc["id"])
                     except Exception:
                         pass
-                    log.warning("🚫 [Hạn mức 24h] Muse từ chối TK %s (%s) vì hết hạn ngạch 24h -> cho nghỉ 1 giờ, đổi TK khác ngay",
-                                cur_acc["id"], cur_acc.get("label"))
+                    log.warning("🚫 [Hạn mức 24h] Muse từ chối TK %s (%s) vì hết hạn ngạch 24h -> cho nghỉ %d giờ (bậc thang), đổi TK khác ngay",
+                                cur_acc["id"], cur_acc.get("label"), cd_hrs)
                 if is_region:
                     # Proxy hiện tại hoặc chính gốc TK Meta/IG bị chặn vùng địa lý (403 Region Blocked / video_not_available)
                     reg_streak = getattr(store, "_REGION_STREAK", None)
@@ -4214,6 +4215,32 @@ def _resolve_shopee_out_dir(raw_out_dir: str | None = None) -> str:
     return shopee_engine.resolve_out_dir(candidate, fallback_dir=fallback_out)
 
 
+def _normalize_round_mode(raw: Any) -> str:
+    val = str(raw or "v1").strip().lower()
+    if val in ("v2", "round2", "2"):
+        return "v2"
+    if val in ("auto", "v1_then_v2", "auto_v2"):
+        return "auto"
+    return "v1"
+
+
+def _resolve_shopee_v2_out_dir(raw_v2: str | None = None, base_out_dir: str | None = None) -> str:
+    """Resolve thư mục xuất cho Vòng 2 (mặc định tách sibling *_V2, vd D:\\PH -> D:\\PH_V2)."""
+    cfg = _get_shopee_settings()
+    cfg_base = cfg.get("out_dir") or shopee_engine.DEFAULT_OUT_DIR
+    explicit_base = (base_out_dir or "").strip()
+    base = explicit_base or cfg_base
+    derived = shopee_engine.derive_v2_out_dir(base, round_num=2)
+    raw = (raw_v2 or "").strip()
+    if raw:
+        cand = raw
+    elif explicit_base and os.path.normcase(os.path.normpath(explicit_base)) != os.path.normcase(os.path.normpath(cfg_base)):
+        cand = derived
+    else:
+        cand = str(cfg.get("out_dir_v2") or "").strip() or derived
+    return shopee_engine.resolve_out_dir(cand, fallback_dir=derived)
+
+
 def _get_shopee_settings() -> dict:
     default_settings = {
         "sv_server_url": shopee_engine.DEFAULT_SERVER_URL,
@@ -4229,6 +4256,8 @@ def _get_shopee_settings() -> dict:
         "ghep_anh": True,
         "naming": "Theo Item ID",
         "out_dir": shopee_engine.DEFAULT_OUT_DIR,
+        "out_dir_v2": "",
+        "round_mode": "v1",
         "claim_limit": "2000",
         "sort_by": "Số bán cao nhất",
         "market": "PH",
@@ -4259,6 +4288,10 @@ def _get_shopee_settings() -> dict:
     default_settings["out_dir"] = shopee_engine.resolve_out_dir(
         default_settings.get("out_dir")
     )
+    raw_v2 = str(default_settings.get("out_dir_v2") or "").strip()
+    derived_v2 = shopee_engine.derive_v2_out_dir(default_settings["out_dir"], round_num=2)
+    default_settings["out_dir_v2"] = shopee_engine.resolve_out_dir(raw_v2, fallback_dir=derived_v2) if raw_v2 else derived_v2
+    default_settings["round_mode"] = _normalize_round_mode(default_settings.get("round_mode"))
     default_settings["jobs_per_account"] = normalize_jobs_per_account(
         default_settings.get("jobs_per_account", 1)
     )
@@ -4308,6 +4341,13 @@ def save_shopee_settings(settings: dict):
     clean_settings = dict(settings)
     if "out_dir" in clean_settings:
         clean_settings["out_dir"] = shopee_engine.resolve_out_dir(clean_settings.get("out_dir"))
+    if "out_dir_v2" in clean_settings:
+        base_out = clean_settings.get("out_dir") or _get_shopee_settings().get("out_dir")
+        derived_v2 = shopee_engine.derive_v2_out_dir(base_out, round_num=2)
+        raw_v2 = str(clean_settings.get("out_dir_v2") or "").strip()
+        clean_settings["out_dir_v2"] = shopee_engine.resolve_out_dir(raw_v2, fallback_dir=derived_v2) if raw_v2 else derived_v2
+    if "round_mode" in clean_settings:
+        clean_settings["round_mode"] = _normalize_round_mode(clean_settings.get("round_mode"))
     if "jobs_per_account" in clean_settings:
         clean_settings["jobs_per_account"] = _apply_jobs_per_account(clean_settings["jobs_per_account"])
     if "account_dispatch_mode" in clean_settings:
@@ -4687,6 +4727,167 @@ def _claim_shopee_jobs_pg(
     return all_products, total_bl
 
 
+def _claim_shopee_jobs_v2_pg(
+    server_url: str,
+    client_id: str,
+    market: str,
+    limit: int,
+    sort_by: str,
+    min_item_id: int,
+    min_sold: int,
+    min_price: float,
+    max_price: float | None,
+    target_round: int = 2,
+) -> tuple[list[dict], int]:
+    """Claim lô sản phẩm Vòng 2 (nhân bản SP ngon đã completed ở Vòng 1, hoa hồng > 0) trực tiếp trên PostgreSQL.
+    Tuyệt đối KHÔNG đụng vào hàng đợi pending/processing của Vòng 1."""
+    import psycopg2.extras
+
+    rnd = max(2, int(target_round or 2))
+    prev_rnd = rnd - 1
+    proc_status = f"processing_v{rnd}"
+    cols = (
+        "item_id, shop_id, name, price, sold, rating, image_url, "
+        "product_url, commission_rate, market, monthly_sold"
+    )
+    where_parts = [
+        "market = %s",
+        "commission_rate > 0",
+        "item_id >= %s",
+        "COALESCE(sold, 0) >= %s",
+        "COALESCE(price, 0) >= %s",
+        "COALESCE(image_url, '') <> ''",
+    ]
+    filter_params: list = [
+        market,
+        int(min_item_id),
+        int(min_sold),
+        float(min_price),
+    ]
+    if max_price is not None:
+        where_parts.append("COALESCE(price, 0) <= %s")
+        filter_params.append(float(max_price))
+
+    where_sql = " AND ".join(where_parts)
+    ret_cols = ", ".join("p." + c.strip() for c in cols.split(","))
+    if sort_by == "commission":
+        order_sql = "commission_rate DESC, sold DESC"
+    else:
+        order_sql = "monthly_sold DESC NULLS LAST, sold DESC, commission_rate DESC"
+
+    def _row_to_prod(r: dict) -> dict:
+        return {
+            "item_id": int(r["item_id"]) if r.get("item_id") is not None else 0,
+            "shop_id": int(r["shop_id"]) if r.get("shop_id") is not None else 0,
+            "name": r.get("name") or "",
+            "price": float(r["price"]) if r.get("price") is not None else 0.0,
+            "sold": int(r["sold"] or 0),
+            "rating": float(r["rating"]) if r.get("rating") is not None else 0.0,
+            "image_url": r.get("image_url") or "",
+            "product_url": r.get("product_url") or "",
+            "commission_rate": float(r["commission_rate"]) if r.get("commission_rate") is not None else 0.0,
+            "market": r.get("market") or market,
+            "monthly_sold": int(r["monthly_sold"]) if r.get("monthly_sold") is not None else None,
+            "video_round": rnd,
+        }
+
+    try:
+        conn = _shopee_db_connect(server_url)
+    except Exception as exc:
+        raise HTTPException(
+            503,
+            f"Chế độ Vòng {rnd} (PH_V2) cần kết nối trực tiếp PostgreSQL ({os.environ.get('SHOPEE_DB_HOST', '192.168.1.81')}:5432): {exc}",
+        )
+
+    all_products: list[dict] = []
+    total_bl = 0
+    total_skipped_bl = 0
+    try:
+        cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+        for pass_idx in range(3):
+            rows = []
+            if pass_idx == 0:
+                cur.execute(
+                    f"SELECT {cols} FROM shopee_products "
+                    f"WHERE video_status = %s AND claimed_by = %s AND {where_sql} "
+                    f"ORDER BY {order_sql} LIMIT %s",
+                    [proc_status, client_id, *filter_params, int(limit)],
+                )
+                rows = list(cur.fetchall())
+
+            picked_new = 0
+            remain = max(0, int(limit) - len(all_products) - len(rows))
+            if remain > 0:
+                cur.execute(
+                    f"WITH picked AS ("
+                    f"  SELECT item_id FROM shopee_products "
+                    f"  WHERE video_status = 'completed' AND video_round = %s AND {where_sql} "
+                    f"  ORDER BY {order_sql} LIMIT %s "
+                    f"  FOR UPDATE SKIP LOCKED"
+                    f") "
+                    f"UPDATE shopee_products p "
+                    f"SET video_status = %s, claimed_by = %s, claimed_at = NOW() "
+                    f"FROM picked WHERE p.item_id = picked.item_id "
+                    f"RETURNING {ret_cols}",
+                    [prev_rnd, *filter_params, remain, proc_status, client_id],
+                )
+                new_rows = cur.fetchall()
+                picked_new = len(new_rows)
+                rows.extend(new_rows)
+
+            raw_batch = [_row_to_prod(r) for r in rows]
+            clean_batch, bl_cnt, rejected = shopee_engine.normalize_and_filter_products(
+                raw_batch,
+                min_item_id=min_item_id,
+                min_commission=0.0,
+                min_sold=min_sold,
+                min_monthly_sold=0,
+                min_price=min_price,
+                max_price=max_price,
+                return_rejected=True,
+            )
+            for p in clean_batch:
+                p["video_round"] = rnd
+            all_products.extend(clean_batch)
+            total_bl += bl_cnt
+
+            if rejected:
+                rej_ids = []
+                for rj in rejected:
+                    try:
+                        iid = int(rj.get("item_id") or 0)
+                        if iid > 0:
+                            rej_ids.append(iid)
+                    except Exception:
+                        pass
+                if rej_ids:
+                    # Giữ nguyên video_status='completed' của V1, chỉ đánh video_round=-1 để bỏ qua V2 vĩnh viễn
+                    cur.execute(
+                        "UPDATE shopee_products "
+                        "SET video_status = 'completed', video_round = -1, "
+                        "    claimed_by = NULL, claimed_at = NULL "
+                        "WHERE item_id = ANY(%s) AND video_status = %s AND claimed_by = %s",
+                        [rej_ids, proc_status, client_id],
+                    )
+                    total_skipped_bl += cur.rowcount or 0
+
+            conn.commit()
+            if all_products or (picked_new == 0 and (pass_idx > 0 or not rows)):
+                break
+        if total_skipped_bl > 0:
+            log.info("🗑️ [Blacklist V%d] Đã đánh dấu bỏ qua V%d (%d SP vi phạm, giữ nguyên completed V1)", rnd, rnd, total_skipped_bl)
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        conn.close()
+
+    return all_products, total_bl
+
+
 @app.post("/api/shopee/claim")
 def claim_shopee_jobs(req: dict):
     cfg = _get_shopee_settings()
@@ -4709,10 +4910,13 @@ def claim_shopee_jobs(req: dict):
     min_monthly_sold = max(0, int(raw_ms or 0))
     min_price = float(req.get("min_price") or 0.0)
     max_price = float(req.get("max_price")) if req.get("max_price") else None
+    round_mode = _normalize_round_mode(req.get("round_mode") or cfg.get("round_mode") or "v1")
+    out_dir_v1 = _resolve_shopee_out_dir(req.get("out_dir"))
+    out_dir_v2 = _resolve_shopee_v2_out_dir(req.get("out_dir_v2"), base_out_dir=out_dir_v1)
 
-    try:
+    def _claim_v1():
         if min_monthly_sold > 0:
-            products, bl_count = _claim_shopee_jobs_pg(
+            prods, bl_c = _claim_shopee_jobs_pg(
                 server_url=server_url,
                 client_id=client_id,
                 market=market,
@@ -4726,7 +4930,7 @@ def claim_shopee_jobs(req: dict):
                 max_price=max_price,
             )
         else:
-            products, bl_count, rejected = shopee_engine.claim_jobs_from_server(
+            prods, bl_c, rejected = shopee_engine.claim_jobs_from_server(
                 server_url=server_url,
                 api_key=api_key,
                 client_id=client_id,
@@ -4750,7 +4954,70 @@ def claim_shopee_jobs(req: dict):
                         daemon=True,
                         name="bl-mark-fail",
                     ).start()
-        return {"success": True, "count": len(products), "products": products, "blacklisted_count": bl_count}
+        for p in prods:
+            p["video_round"] = 1
+        return prods, bl_c
+
+    try:
+        if round_mode == "v2":
+            products, bl_count = _claim_shopee_jobs_v2_pg(
+                server_url=server_url,
+                client_id=client_id,
+                market=market,
+                limit=limit,
+                sort_by=sort_by,
+                min_item_id=min_item_id,
+                min_sold=min_sold,
+                min_price=min_price,
+                max_price=max_price,
+                target_round=2,
+            )
+            return {
+                "success": True,
+                "count": len(products),
+                "products": products,
+                "blacklisted_count": bl_count,
+                "active_round": 2,
+                "round_mode": round_mode,
+                "effective_out_dir": out_dir_v2,
+            }
+
+        products, bl_count = _claim_v1()
+        if round_mode == "auto" and len(products) == 0:
+            v2_products, v2_bl = _claim_shopee_jobs_v2_pg(
+                server_url=server_url,
+                client_id=client_id,
+                market=market,
+                limit=limit,
+                sort_by=sort_by,
+                min_item_id=min_item_id,
+                min_sold=min_sold,
+                min_price=min_price,
+                max_price=max_price,
+                target_round=2,
+            )
+            return {
+                "success": True,
+                "count": len(v2_products),
+                "products": v2_products,
+                "blacklisted_count": bl_count + v2_bl,
+                "active_round": 2,
+                "round_mode": round_mode,
+                "switched_to_v2": True,
+                "effective_out_dir": out_dir_v2,
+            }
+
+        return {
+            "success": True,
+            "count": len(products),
+            "products": products,
+            "blacklisted_count": bl_count,
+            "active_round": 1,
+            "round_mode": round_mode,
+            "effective_out_dir": out_dir_v1,
+        }
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(500, f"Lỗi lấy sản phẩm từ Database: {e}")
 
@@ -4763,7 +5030,24 @@ def release_shopee_jobs(req: dict):
     client_id = req.get("client_id") or cfg.get("sv_client_id") or shopee_engine.DEFAULT_CLIENT_ID
     try:
         released = shopee_engine.release_stuck_jobs(server_url, api_key, client_id)
-        return {"success": True, "released": released}
+        released_v2 = 0
+        try:
+            conn = _shopee_db_connect(server_url)
+            try:
+                cur = conn.cursor()
+                cur.execute(
+                    "UPDATE shopee_products "
+                    "SET video_status = 'completed', video_round = 1, claimed_by = NULL, claimed_at = NULL "
+                    "WHERE video_status = 'processing_v2' AND claimed_by = %s",
+                    (client_id,),
+                )
+                released_v2 = cur.rowcount or 0
+                conn.commit()
+            finally:
+                conn.close()
+        except Exception:
+            pass
+        return {"success": True, "released": released + released_v2, "released_v1": released, "released_v2": released_v2}
     except Exception as e:
         raise HTTPException(500, f"Lỗi giải phóng SP: {e}")
 
@@ -4779,6 +5063,59 @@ def _get_db_complete_executor():
     return _DB_COMPLETE_EXECUTOR
 
 
+def _complete_shopee_job_v2_pg(
+    server_url: str,
+    item_id: str,
+    status: str,
+    video_path: str | None,
+    video_round: int,
+    requeue_to_v2: bool,
+) -> bool:
+    """Cập nhật trạng thái hoàn tất/thất bại cho SP Vòng 2+ trực tiếp trên PostgreSQL (giữ nguyên trạng thái V1)."""
+    if not str(item_id or "").strip().isdigit():
+        return False
+    iid = int(str(item_id).strip())
+    rnd = max(2, int(video_round or 2))
+    try:
+        conn = _shopee_db_connect(server_url)
+        try:
+            cur = conn.cursor()
+            if status == "completed":
+                cur.execute(
+                    "UPDATE shopee_products "
+                    "SET video_status = 'completed', "
+                    "    video_round = GREATEST(COALESCE(video_round, 1), %s), "
+                    "    video_path = COALESCE(%s, video_path), "
+                    "    created_by_tool = %s, "
+                    "    video_updated_at = NOW() "
+                    "WHERE item_id = %s",
+                    (rnd, video_path, f"museai_v{rnd}", iid),
+                )
+            elif requeue_to_v2:
+                # Lỗi do TK/proxy -> trả về hàng chờ V2 (video_status='completed', video_round=rnd-1), KHÔNG mất V1
+                cur.execute(
+                    "UPDATE shopee_products "
+                    "SET video_status = 'completed', video_round = %s, claimed_by = NULL, claimed_at = NULL "
+                    "WHERE item_id = %s AND video_status = %s",
+                    (rnd - 1, iid, f"processing_v{rnd}"),
+                )
+            else:
+                # Lỗi SP / vi phạm CS ở V2 -> bỏ qua V2 vĩnh viễn (video_round=-1), giữ nguyên completed V1
+                cur.execute(
+                    "UPDATE shopee_products "
+                    "SET video_status = 'completed', video_round = -1, claimed_by = NULL, claimed_at = NULL "
+                    "WHERE item_id = %s AND video_status = %s",
+                    (iid, f"processing_v{rnd}"),
+                )
+            conn.commit()
+            return True
+        finally:
+            conn.close()
+    except Exception as exc:
+        log.warning("Báo cáo complete-job V%d thất bại (item_id=%s, status=%s): %s", rnd, item_id, status, exc)
+        return False
+
+
 def _complete_shopee_job_sync(req: dict) -> dict:
     cfg = _get_shopee_settings()
     server_url = req.get("server_url") or cfg.get("sv_server_url") or shopee_engine.DEFAULT_SERVER_URL
@@ -4787,15 +5124,20 @@ def _complete_shopee_job_sync(req: dict) -> dict:
     status = req.get("status", "completed")
     video_path = req.get("video_path")
     err_msg = str(req.get("error") or "")
+    try:
+        video_round = max(1, int(req.get("video_round") or 1))
+    except (TypeError, ValueError):
+        video_round = 1
     requeued = 0
     auto_blacklisted = False
+    rq_key = shopee_engine.clip_cache_key(item_id, video_round) or str(item_id)
     if status == "failed" and shopee_engine.is_account_fault(err_msg):
         # Lỗi do TK / proxy / Muse (không phải do SP): trả SP về hàng chờ thay vì đánh failed vĩnh viễn (tối đa MAX_REQUEUE lần)
-        requeued = shopee_engine.take_requeue_slot(item_id)
+        requeued = shopee_engine.take_requeue_slot(rq_key)
         if requeued:
             status = "pending"
-            log.info("↩️ [Hàng chờ] SP %s lỗi do TK/proxy -> trả về hàng chờ (lần %d/%d), không đánh failed",
-                     item_id, requeued, shopee_engine.MAX_REQUEUE)
+            log.info("↩️ [Hàng chờ V%d] SP %s lỗi do TK/proxy -> trả về hàng chờ (lần %d/%d), không đánh failed",
+                     video_round, item_id, requeued, shopee_engine.MAX_REQUEUE)
     elif status == "failed" and item_id and shopee_engine.is_policy_violation_error(err_msg):
         try:
             if shopee_engine.get_blacklist().get("auto_block_safety", True):
@@ -4804,9 +5146,21 @@ def _complete_shopee_job_sync(req: dict) -> dict:
         except Exception:
             pass
     elif status == "completed":
-        shopee_engine.forget_requeue(item_id)
+        shopee_engine.forget_requeue(rq_key)
+
+    if video_round >= 2:
+        res = _complete_shopee_job_v2_pg(
+            server_url,
+            str(item_id),
+            status,
+            video_path,
+            video_round=video_round,
+            requeue_to_v2=(status == "pending"),
+        )
+        return {"success": res, "requeued": requeued, "auto_blacklisted": auto_blacklisted, "video_round": video_round}
+
     res = shopee_engine.report_job_completion(server_url, api_key, item_id, status, video_path)
-    return {"success": res, "requeued": requeued, "auto_blacklisted": auto_blacklisted}
+    return {"success": res, "requeued": requeued, "auto_blacklisted": auto_blacklisted, "video_round": 1}
 
 
 @app.post("/api/shopee/complete")
@@ -5221,16 +5575,30 @@ def reclaim_stale_processing(hours: float = 24.0, market: str = "PH") -> int:
         cur.execute("SELECT item_id, claimed_by, claimed_at FROM shopee_products WHERE market = %s AND video_status = 'processing' "
                     "AND claimed_at < now() - (%s * interval '1 hour')", (market, float(hours)))
         rows = cur.fetchall()
-        if not rows:
+        cur.execute("SELECT item_id, claimed_by, claimed_at FROM shopee_products WHERE market = %s AND video_status = 'processing_v2' "
+                    "AND claimed_at < now() - (%s * interval '1 hour')", (market, float(hours)))
+        rows_v2 = cur.fetchall()
+        if not rows and not rows_v2:
             return 0
         bdir = os.path.join(CFG.data_dir, "backups")
         os.makedirs(bdir, exist_ok=True)
         with open(os.path.join(bdir, f"stale_processing_{time.strftime('%Y%m%d-%H%M%S')}.json"), "w", encoding="utf-8") as f:
-            json.dump([{"item_id": r[0], "claimed_by": r[1], "claimed_at": str(r[2])} for r in rows], f)
-        ids = [r[0] for r in rows]
-        cur.execute("UPDATE shopee_products SET video_status = 'pending', claimed_by = NULL, claimed_at = NULL "
-                    "WHERE market = %s AND video_status = 'processing' AND item_id = ANY(%s)", (market, ids))
-        n = cur.rowcount
+            json.dump(
+                [{"item_id": r[0], "claimed_by": r[1], "claimed_at": str(r[2]), "round": 1} for r in rows]
+                + [{"item_id": r[0], "claimed_by": r[1], "claimed_at": str(r[2]), "round": 2} for r in rows_v2],
+                f,
+            )
+        n = 0
+        if rows:
+            ids = [r[0] for r in rows]
+            cur.execute("UPDATE shopee_products SET video_status = 'pending', claimed_by = NULL, claimed_at = NULL "
+                        "WHERE market = %s AND video_status = 'processing' AND item_id = ANY(%s)", (market, ids))
+            n += cur.rowcount or 0
+        if rows_v2:
+            ids_v2 = [r[0] for r in rows_v2]
+            cur.execute("UPDATE shopee_products SET video_status = 'completed', video_round = 1, claimed_by = NULL, claimed_at = NULL "
+                        "WHERE market = %s AND video_status = 'processing_v2' AND item_id = ANY(%s)", (market, ids_v2))
+            n += cur.rowcount or 0
         conn.commit()
         return n
     finally:
@@ -5257,6 +5625,10 @@ def shopee_job_status(req: dict):
     có thể cùng có 1 SP trong danh sách. SP đã completed hoặc đang thuộc máy khác -> bỏ qua để không render trùng.
     Không kết nối được Database thì KHÔNG chặn (render như cũ)."""
     item_id = str(req.get("item_id") or "").strip()
+    try:
+        target_round = max(1, int(req.get("video_round") or 1))
+    except (TypeError, ValueError):
+        target_round = 1
     cfg = _get_shopee_settings()
     me = str(req.get("client_id") or cfg.get("sv_client_id") or shopee_engine.DEFAULT_CLIENT_ID)
     if not item_id.isdigit():
@@ -5266,7 +5638,7 @@ def shopee_job_status(req: dict):
         conn = _shopee_db_connect()
         try:
             cur = conn.cursor()
-            cur.execute("SELECT claimed_by, video_status FROM shopee_products WHERE item_id = %s", (int(item_id),))
+            cur.execute("SELECT claimed_by, video_status, COALESCE(video_round, 1) FROM shopee_products WHERE item_id = %s", (int(item_id),))
             row = cur.fetchone()
         finally:
             conn.close()
@@ -5283,13 +5655,25 @@ def shopee_job_status(req: dict):
             with urllib.request.urlopen(req_http, timeout=6) as resp:
                 body = json.loads(resp.read().decode("utf-8", errors="replace"))
             if body.get("found"):
-                row = (body.get("claimed_by") or "", body.get("video_status") or "")
+                row = (body.get("claimed_by") or "", body.get("video_status") or "", int(body.get("video_round") or 1))
         except Exception as exc:
             log.warning("Không kiểm tra được trạng thái SP %s trên Database: %s", item_id, exc)
             return {"skip": False, "reason": f"không kiểm tra được Database: {exc}"}
     if not row:
         return {"skip": False, "reason": "SP không có trong Database"}
     owner, status = str(row[0] or ""), str(row[1] or "")
+    row_round = int(row[2]) if len(row) > 2 and row[2] is not None else 1
+    if target_round >= 2:
+        if status == "completed" and row_round >= target_round:
+            return {"skip": True, "owner": owner, "status": status, "video_round": row_round,
+                    "reason": f"đã hoàn thành V{row_round} trên Database (máy {owner or '?'})"}
+        if status == "completed" and row_round < 0:
+            return {"skip": True, "owner": owner, "status": status, "video_round": row_round,
+                    "reason": "đã bỏ qua V2 trên Database"}
+        if status == f"processing_v{target_round}" and owner and owner != me:
+            return {"skip": True, "owner": owner, "status": status, "video_round": row_round,
+                    "reason": f"đang được máy {owner} render V{target_round}"}
+        return {"skip": False, "owner": owner, "status": status, "video_round": row_round, "me": me}
     if status == "completed":
         return {"skip": True, "owner": owner, "status": status, "reason": f"đã completed trên Database (máy {owner or '?'})"}
     if owner and owner != me:
@@ -5421,24 +5805,36 @@ def test_shopee_prompt(req: dict):
     lang_code = parse_shopee_lang_code(lang_val, market)
     review_style = req.get("review_style", "Unboxing")
     duration = str(req.get("duration", "8s")).strip().lower()
+    scene = req.get("scene", "🎲 Random")
+    item_id = req.get("item_id")
+    try:
+        video_round = max(1, int(req.get("video_round") or 1))
+    except (TypeError, ValueError):
+        video_round = 1
     # Chế độ 2 clip A + B chỉ do độ dài 16s quyết định; với 8s/10s luôn render 1 clip để còn ghép Outro 12s.
     is_16s = "16" in duration
     clean_title = shopee_engine.clean_product_title(product_name)
 
     if is_16s:
-        scene = req.get("scene", "🎲 Random")
-        prompts, label = shopee_engine.build_video_prompts_16s(product_name, scene_choice=scene, lang=lang_code, review_style=review_style)
+        prompts, label = shopee_engine.build_video_prompts_16s(
+            product_name, scene_choice=scene, lang=lang_code, review_style=review_style,
+            video_round=video_round, item_id=item_id,
+        )
         full_text = f"[Clip A (0-8s)]:\n{prompts[0]}\n\n[Clip B (8-16s)]:\n{prompts[1]}"
         return {
             "prompt": full_text,
             "prompts": prompts,
-            "label": f"{label} (16s)",
+            "label": f"{label} (16s)" if "(16s)" not in label else label,
             "clean_title": clean_title,
-            "is_16s": True
+            "is_16s": True,
+            "video_round": video_round,
         }
     else:
-        prompt, label = shopee_engine.build_tvc_prompt(product_name, lang=lang_code, review_style=review_style)
-        return {"prompt": prompt, "prompts": [prompt], "label": label, "clean_title": clean_title, "is_16s": False}
+        prompt, label = shopee_engine.build_tvc_prompt(
+            product_name, lang=lang_code, review_style=review_style,
+            video_round=video_round, scene_choice=scene, item_id=item_id,
+        )
+        return {"prompt": prompt, "prompts": [prompt], "label": label, "clean_title": clean_title, "is_16s": False, "video_round": video_round}
 
 
 @app.post("/api/shopee/concat-videos")
@@ -5481,8 +5877,12 @@ def set_shopee_clip_cache(item_id: str, req: dict):
 def save_temp_clip(req: dict):
     """Lưu clip video thô từ Muse.ai vào thư mục output_dir/temp/{item_id}-{part}.mp4."""
     filename = str(req.get("filename", "")).strip()
-    fallback_out = _resolve_shopee_out_dir()
-    out_dir = _resolve_shopee_out_dir(req.get("out_dir"))
+    try:
+        video_round = max(1, int(req.get("video_round") or 1))
+    except (TypeError, ValueError):
+        video_round = 1
+    fallback_out = _resolve_shopee_v2_out_dir() if video_round >= 2 else _resolve_shopee_out_dir()
+    out_dir = _resolve_shopee_v2_out_dir(req.get("out_dir")) if video_round >= 2 else _resolve_shopee_out_dir(req.get("out_dir"))
     item_id = str(req.get("item_id", "")).strip()
     part = str(req.get("part", "a")).lower().strip()  # "a", "b", "raw"
     if not filename or not item_id:
@@ -5514,7 +5914,7 @@ def save_temp_clip(req: dict):
         elif not image_url.startswith(("http://", "https://", "data:")) and not os.path.isfile(image_url):
             image_url = f"https://cf.shopee.ph/file/{image_url}"
         cache_updates["image_url"] = image_url
-    shopee_engine.set_cached_clips(item_id, cache_updates)
+    shopee_engine.set_cached_clips(shopee_engine.clip_cache_key(item_id, video_round), cache_updates)
     log.info("💾 [Temp Clip] Đã lưu clip thành phần: temp/%s (%s)", target_filename, target_path)
     # Clip đã đổi tên sang temp/{item}-raw.mp4: chuyển nhãn "TK nào sinh ra" sang tên mới, để bước ghép/lưu sau còn biết
     # cộng "Video thành công" cho đúng TK.
@@ -5586,9 +5986,14 @@ class _ClipIndex:
     gây treo ở bước "Đang rà soát thư mục xuất...".
     """
 
-    def __init__(self, target_out: str, duration: int = 16, cache_ids=None, max_scan_sec: float = 8.0):
+    def __init__(self, target_out: str, duration: int = 16, cache_ids=None, max_scan_sec: float = 8.0, *, strict_out_dir: bool = False, video_round: int = 1):
         self.target_out = os.path.normpath(str(target_out).strip())
         self.temp_dir = os.path.join(self.target_out, "temp")
+        try:
+            self.video_round = max(1, int(video_round or 1))
+        except (TypeError, ValueError):
+            self.video_round = 1
+        self.strict_out_dir = bool(strict_out_dir or self.video_round >= 2)
         try:
             self.check_temp = int(duration or 16) >= 16
         except (ValueError, TypeError):
@@ -5602,9 +6007,10 @@ class _ClipIndex:
         self._ab: dict[str, dict[str, list[str]]] = {"a": {}, "b": {}}
         if self.check_temp:
             temp_dirs = [self.temp_dir] if os.path.isdir(self.temp_dir) else []
-            def_temp = os.path.join(shopee_engine.DEFAULT_OUT_DIR, "temp")
-            if os.path.isdir(def_temp) and def_temp not in temp_dirs:
-                temp_dirs.append(def_temp)
+            if not self.strict_out_dir:
+                def_temp = os.path.join(shopee_engine.DEFAULT_OUT_DIR, "temp")
+                if os.path.isdir(def_temp) and def_temp not in temp_dirs:
+                    temp_dirs.append(def_temp)
             for tdir in temp_dirs:
                 if time.monotonic() > deadline:
                     break
@@ -5619,7 +6025,8 @@ class _ClipIndex:
                             if wanted_low is None or key in wanted_low:
                                 self._ab[m.group(1)].setdefault(key, []).append(path)
 
-        # Video hoàn chỉnh trong thư mục xuất (ưu tiên thư mục con theo ngày DD-MM-YYYY gần đây, rồi mới tới thư mục gốc)
+        # Video hoàn chỉnh trong thư mục xuất (ưu tiên thư mục con theo ngày DD-MM-YYYY gần đây, rồi mới tới thư mục gốc).
+        # Khi strict_out_dir=True (Vòng 2+ PH_V2): TUYỆT ĐỐI không quét sang DEFAULT_OUT_DIR để tránh nhận nhầm file V1!
         self._final: dict[str, list[str]] = {}
         out_dirs: list[str] = []
         if self.target_out:
@@ -5629,7 +6036,7 @@ class _ClipIndex:
             # Với đường dẫn SMB, tránh chặn lâu nếu share mất kết nối -> kiểm tra nhanh bên trong _probe_final_direct
             if (_is_network_path(self.target_out) or os.path.isdir(self.target_out)) and self.target_out not in out_dirs:
                 out_dirs.append(self.target_out)
-        if os.path.isdir(shopee_engine.DEFAULT_OUT_DIR):
+        if not self.strict_out_dir and os.path.isdir(shopee_engine.DEFAULT_OUT_DIR):
             for d_sub in shopee_engine.list_date_subdirs(shopee_engine.DEFAULT_OUT_DIR, max_days=14):
                 if d_sub not in out_dirs:
                     out_dirs.append(d_sub)
@@ -5647,7 +6054,8 @@ class _ClipIndex:
             else:
                 self._scan_final_local(od, {s.lower() for s in pending_list} if pending_list else wanted_low, deadline)
 
-        self._cache = shopee_engine.get_cached_clips_many(cache_ids) if (self.check_temp and cache_ids) else None
+        cache_lookup_ids = [shopee_engine.clip_cache_key(x, self.video_round) for x in cache_ids] if cache_ids else None
+        self._cache = shopee_engine.get_cached_clips_many(cache_lookup_ids) if (self.check_temp and cache_lookup_ids) else None
 
     def _probe_final_direct(self, od: str, item_ids: list[str], deadline: float) -> None:
         """Kiểm tra trực tiếp `{id}.mp4` O(1) (nhanh gấp ~100x so với scandir 300k file)."""
@@ -5787,8 +6195,9 @@ class _ClipIndex:
             res["clip_a"] = self._first_at_least(self._ab["a"].get(cid), 10000)
             res["clip_b"] = self._first_at_least(self._ab["b"].get(cid), 10000)
             if not res["clip_a"] or not res["clip_b"]:
-                cached = (self._cache.get(clean_id, {}) if self._cache is not None
-                          else shopee_engine.get_cached_clips(clean_id))
+                ckey = shopee_engine.clip_cache_key(clean_id, self.video_round)
+                cached = (self._cache.get(ckey, {}) if self._cache is not None
+                          else shopee_engine.get_cached_clips(ckey))
                 res["clip_a"] = res["clip_a"] or cached.get("clip_a")
                 res["clip_b"] = res["clip_b"] or cached.get("clip_b")
             res["has_a"] = bool(res["clip_a"])
@@ -5800,27 +6209,29 @@ class _ClipIndex:
         return res
 
 
-def _inspect_product_clips(target_out: str, item_id: str, duration: int = 16) -> dict:
-    target_out = _resolve_shopee_out_dir(target_out)
+def _inspect_product_clips(target_out: str, item_id: str, duration: int = 16, video_round: int = 1) -> dict:
+    target_out = _resolve_shopee_v2_out_dir(target_out) if int(video_round or 1) >= 2 else _resolve_shopee_out_dir(target_out)
     clean_id = str(item_id or "").strip()
-    return _ClipIndex(target_out, duration, cache_ids=[clean_id] if clean_id else None).inspect(clean_id)
+    return _ClipIndex(target_out, duration, cache_ids=[clean_id] if clean_id else None, video_round=video_round).inspect(clean_id)
 
 
 @app.get("/api/shopee/check-temp-clips")
-def check_temp_clips(out_dir: str = "", item_id: str = "", duration: int = 16):
+def check_temp_clips(out_dir: str = "", item_id: str = "", duration: int = 16, video_round: int = 1):
     """Kiểm tra xem các clip thô {item_id}-a.mp4 và {item_id}-b.mp4 hoặc video hoàn chỉnh đã có sẵn chưa.
     Với video độ dài 8s và 10s: chỉ kiểm tra video hoàn chỉnh trong out_dir, bỏ qua thư mục temp."""
-    target_out = _resolve_shopee_out_dir(out_dir)
-    return _inspect_product_clips(target_out, item_id, duration=duration)
+    rnd = max(1, int(video_round or 1))
+    target_out = _resolve_shopee_v2_out_dir(out_dir) if rnd >= 2 else _resolve_shopee_out_dir(out_dir)
+    return _inspect_product_clips(target_out, item_id, duration=duration, video_round=rnd)
 
 
 @app.post("/api/shopee/batch-check-clips")
 def batch_check_shopee_clips(req: dict):
     """Kiểm tra nhanh hàng loạt sản phẩm xem đã có clip -a, -b hoặc video hoàn chỉnh chưa."""
-    out_dir = _resolve_shopee_out_dir(req.get("out_dir"))
+    rnd = max(1, int(req.get("video_round") or 1))
+    out_dir = _resolve_shopee_v2_out_dir(req.get("out_dir")) if rnd >= 2 else _resolve_shopee_out_dir(req.get("out_dir"))
     duration = int(req.get("duration", 16) or 16)
     ids = [s for s in (str(iid).strip() for iid in (req.get("item_ids") or [])) if s]
-    index = _ClipIndex(out_dir, duration, cache_ids=ids)
+    index = _ClipIndex(out_dir, duration, cache_ids=ids, video_round=rnd)
     return {"success": True, "results": {sid: index.inspect(sid) for sid in ids}}
 
 
@@ -6360,6 +6771,7 @@ def filter_shopee_violations(req: dict):
 
     removed_ids: list[str] = []
     db_fail_ids: list[int] = []
+    db_fail_v2_ids: list[int] = []
     samples: list[str] = []
     for p in items:
         if not isinstance(p, dict):
@@ -6370,12 +6782,15 @@ def filter_shopee_violations(req: dict):
             if sid:
                 removed_ids.append(sid)
                 if not p.get("_is_imported") and sid.isdigit():
-                    db_fail_ids.append(int(sid))
+                    if int(p.get("video_round") or 1) >= 2:
+                        db_fail_v2_ids.append(int(sid))
+                    else:
+                        db_fail_ids.append(int(sid))
             if len(samples) < 5:
                 samples.append(f"SP {sid}: {reason}")
 
     marked_db = 0
-    if mark_db and db_fail_ids:
+    if mark_db and (db_fail_ids or db_fail_v2_ids):
         cfg = _get_shopee_settings()
         server_url = req.get("server_url") or cfg.get("sv_server_url") or shopee_engine.DEFAULT_SERVER_URL
         api_key = req.get("api_key") or cfg.get("sv_api_key") or shopee_engine.DEFAULT_API_KEY
@@ -6385,20 +6800,30 @@ def filter_shopee_violations(req: dict):
                 conn = _shopee_db_connect(server_url)
                 try:
                     cur = conn.cursor()
-                    cur.execute(
-                        "UPDATE shopee_products "
-                        "SET video_status = 'failed', "
-                        "    created_by_tool = COALESCE(created_by_tool, 'museai'), "
-                        "    video_updated_at = NOW() "
-                        "WHERE item_id = ANY(%s) AND video_status = 'processing' AND claimed_by = %s",
-                        [db_fail_ids, client_id],
-                    )
-                    marked_db = cur.rowcount or 0
+                    if db_fail_ids:
+                        cur.execute(
+                            "UPDATE shopee_products "
+                            "SET video_status = 'failed', "
+                            "    created_by_tool = COALESCE(created_by_tool, 'museai'), "
+                            "    video_updated_at = NOW() "
+                            "WHERE item_id = ANY(%s) AND video_status = 'processing' AND claimed_by = %s",
+                            [db_fail_ids, client_id],
+                        )
+                        marked_db += cur.rowcount or 0
+                    if db_fail_v2_ids:
+                        cur.execute(
+                            "UPDATE shopee_products "
+                            "SET video_status = 'completed', video_round = -1, "
+                            "    claimed_by = NULL, claimed_at = NULL "
+                            "WHERE item_id = ANY(%s) AND video_status = 'processing_v2' AND claimed_by = %s",
+                            [db_fail_v2_ids, client_id],
+                        )
+                        marked_db += cur.rowcount or 0
                     conn.commit()
                 finally:
                     conn.close()
             except Exception:
-                if api_key:
+                if api_key and db_fail_ids:
                     threading.Thread(
                         target=shopee_engine.mark_blacklisted_jobs_failed,
                         args=(server_url, api_key, db_fail_ids),
@@ -6963,8 +7388,17 @@ _SAVE_JOBS_LOCK = threading.Lock()
 def _save_rendered_video_sync(req: dict) -> dict:
     """Thực thi đồng bộ việc lưu / ghép ảnh Outro 12s cho video đã render."""
     filename = str(req.get("filename") or "").strip()
-    fallback_out = _resolve_shopee_out_dir()
-    out_dir = _resolve_shopee_out_dir(req.get("out_dir"))
+    try:
+        video_round = max(1, int(req.get("video_round") or 1))
+    except (TypeError, ValueError):
+        video_round = 1
+    outro_variant = str(req.get("outro_variant") or ("v2_auto" if video_round >= 2 else "v1")).strip()
+    fallback_out = _resolve_shopee_v2_out_dir() if video_round >= 2 else _resolve_shopee_out_dir()
+    out_dir = (
+        _resolve_shopee_v2_out_dir(req.get("out_dir"))
+        if video_round >= 2
+        else _resolve_shopee_out_dir(req.get("out_dir"))
+    )
     target_name = req.get("target_name") or filename
     ghep_anh = bool(req.get("ghep_anh", False))
     del_img = bool(req.get("del_img", True))
@@ -7029,17 +7463,18 @@ def _save_rendered_video_sync(req: dict) -> dict:
                 src = c
                 break
 
-    # 6. Tìm theo clip cache trong engine
-    if not src and item_id:
-        cached = shopee_engine.get_cached_clips(item_id)
+    # 6. Tìm theo clip cache trong engine (tách khóa theo video_round để V2 không lấy nhầm clip V1)
+    cache_item_key = shopee_engine.clip_cache_key(item_id, video_round) if item_id else ""
+    if not src and cache_item_key:
+        cached = shopee_engine.get_cached_clips(cache_item_key)
         for ck in ("clip_raw", "clip_a", "final_video"):
             cp = cached.get(ck)
             if cp and os.path.isfile(cp) and os.path.getsize(cp) >= 200000:
                 src = cp
                 break
 
-    # 7. Fallback kiểm tra bất kỳ file video nào trong CFG.media_dir có chứa item_id
-    if not src and item_id and os.path.isdir(CFG.media_dir):
+    # 7. Fallback kiểm tra bất kỳ file video nào trong CFG.media_dir có chứa item_id (chỉ V1)
+    if not src and video_round <= 1 and item_id and os.path.isdir(CFG.media_dir):
         for fn in os.listdir(CFG.media_dir):
             if item_id in fn and fn.lower().endswith(_VIDEO_EXTS):
                 p = os.path.join(CFG.media_dir, fn)
@@ -7077,6 +7512,7 @@ def _save_rendered_video_sync(req: dict) -> dict:
         stitched = False
         dst_verified = False
         ghep_fail_reason = ""
+        outro_variant_used = outro_variant
         temp_img_path = None
         t_ghep0 = time.monotonic()
         if ghep_anh and (has_cached_local_img or image_url or image_data_url):
@@ -7107,11 +7543,18 @@ def _save_rendered_video_sync(req: dict) -> dict:
                     img_path_to_use = image_url
 
                 if img_path_to_use and os.path.isfile(img_path_to_use) and os.path.getsize(img_path_to_use) > 100:
-                    log.info("[Ghep 12s] Đang ghép ảnh Outro vào %s (đã chọn: %ss)...",
-                             target_name, ai_dur or "?")
+                    log.info("[Ghep 12s] Đang ghép ảnh Outro vào %s (V%d · %s · đã chọn: %ss)...",
+                             target_name, video_round, outro_variant, ai_dur or "?")
                     ghep_meta: dict[str, Any] = {}
                     ok = shopee_engine.ghep_anh_12s(
-                        src, img_path_to_use, dst, fallback_duration=ai_dur, out_meta=ghep_meta
+                        src,
+                        img_path_to_use,
+                        dst,
+                        fallback_duration=ai_dur,
+                        out_meta=ghep_meta,
+                        outro_variant=outro_variant,
+                        item_id=item_id,
+                        video_round=video_round,
                     )
                     if ok:
                         if ghep_meta.get("verified") and ghep_meta.get("duration") is not None:
@@ -7123,7 +7566,8 @@ def _save_rendered_video_sync(req: dict) -> dict:
                             dst_verified = valid
                         if valid:
                             stitched = True
-                            log.info("[Ghep 12s] Ghép thành công: %s (%.2fs)", dst, out_dur)
+                            outro_variant_used = ghep_meta.get("outro_variant") or outro_variant
+                            log.info("[Ghep 12s] Ghép thành công: %s (%.2fs · V%d · %s)", dst, out_dur, video_round, outro_variant_used)
                         else:
                             ghep_fail_reason = (f"video sau ghép dài {out_dur:.2f}s, không phải 12s" if out_dur
                                                 else "không đo được độ dài video sau ghép")
@@ -7171,7 +7615,10 @@ def _save_rendered_video_sync(req: dict) -> dict:
                         rescue_cache = {"clip_raw": raw_target_path}
                         if image_url and not image_url.startswith("data:"):
                             rescue_cache["image_url"] = image_url
-                        shopee_engine.set_cached_clips(tid_rescue, rescue_cache)
+                        shopee_engine.set_cached_clips(
+                            shopee_engine.clip_cache_key(tid_rescue, video_round),
+                            rescue_cache,
+                        )
                 except Exception as re_err:
                     log.warning("Không lưu được clip raw sang temp cho SP %s: %s", tid_rescue, re_err)
             # Đã yêu cầu ghép 12s mà không ghép được: KHÔNG lưu bản 8s/10s ra thư mục xuất và KHÔNG xóa
@@ -7212,9 +7659,10 @@ def _save_rendered_video_sync(req: dict) -> dict:
                     tid = m_target_id.group(1)
             if tid:
                 temp_dir = os.path.join(out_dir, "temp")
+                tid_cache_key = shopee_engine.clip_cache_key(tid, video_round)
                 src_in_temp = os.path.normcase(src_abs).startswith(os.path.normcase(os.path.abspath(temp_dir)) + os.sep)
-                had_cached_raw = bool(shopee_engine.get_cached_clips(tid).get("clip_raw")) if not src_in_temp else True
-                shopee_engine.clear_cached_clip_keys(tid, ("clip_raw",))
+                had_cached_raw = bool(shopee_engine.get_cached_clips(tid_cache_key).get("clip_raw")) if not src_in_temp else True
+                shopee_engine.clear_cached_clip_keys(tid_cache_key, ("clip_raw",))
                 if (src_in_temp or had_cached_raw) and os.path.isdir(temp_dir):
                     for ext in (".mp4", ".mov", ".webm"):
                         for suffix in (f"{tid}-raw{ext}", f"{tid}_raw{ext}"):
@@ -7240,7 +7688,7 @@ def _save_rendered_video_sync(req: dict) -> dict:
         if total_save_s >= 25.0:
             log.warning("⚠️ [Save Chậm] %s mất %.1fs (ghép+chuyển=%.1fs, dọn=%.1fs)",
                         target_name, total_save_s, ghep_elapsed, clean_elapsed)
-        return {"success": True, "saved_path": dst, "stitched": stitched}
+        return {"success": True, "saved_path": dst, "stitched": stitched, "outro_variant": outro_variant_used, "video_round": video_round}
     except HTTPException:
         raise
     except Exception as e:

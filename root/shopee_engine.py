@@ -26,6 +26,7 @@ import unicodedata
 import urllib.parse
 import urllib.request
 import uuid
+import zlib
 
 import ssl_ctx
 from config import CFG
@@ -875,6 +876,24 @@ def resolve_out_dir(raw_dir: str | None = None, fallback_dir: str | None = None)
     return norm
 
 
+def derive_v2_out_dir(base_out: str | None = None, round_num: int = 2) -> str:
+    """Suy ra thư mục xuất tách riêng cho Vòng 2+ (vd D:\\PH -> D:\\PH_V2, E:\\PH -> E:\\PH_V2).
+    Idempotent: nếu đường dẫn đã kết thúc bằng _V2 thì giữ nguyên, không nối thành _V2_V2."""
+    r = max(2, int(round_num or 2))
+    suffix = f"_V{r}"
+    norm = os.path.normpath(str(base_out or "").strip() or DEFAULT_OUT_DIR)
+    if _DATE_FOLDER_RE.match(os.path.basename(norm)):
+        norm = os.path.dirname(norm) or norm
+    clean = norm.rstrip("\\/")
+    if not clean or (len(clean) == 2 and clean[1] == ":"):
+        return os.path.join(clean + os.sep, f"PH{suffix}")
+    parent, leaf = os.path.split(clean)
+    if not leaf:
+        return os.path.join(clean, f"PH{suffix}")
+    leaf_base = re.sub(r"_V\d+$", "", leaf, flags=re.IGNORECASE) or leaf
+    return os.path.join(parent, f"{leaf_base}{suffix}") if parent else f"{leaf_base}{suffix}"
+
+
 def ensure_out_dir(raw_dir: str | None = None, fallback_dir: str | None = None, subdir: str = "") -> tuple[str, str]:
     """Đảm bảo tạo được thư mục xuất (hoặc thư mục con như 'temp'); lỗi OS/ổ đĩa tự fallback an toàn."""
     target = resolve_out_dir(raw_dir, fallback_dir=fallback_dir)
@@ -1222,24 +1241,179 @@ def pick_scene(user_choice: str, lang: str = "en") -> tuple[str, str]:
     return user_choice, smap.get(user_choice, default)
 
 
-def build_tvc_prompt(product_name: str, lang: str = "ph", review_style: str = "Unboxing") -> tuple[str, str]:
-    """Prompt TVC 8s/10s + ràng buộc giữ nguyên sản phẩm theo ảnh tham chiếu (PRODUCT_FIDELITY)."""
-    prompt, label = _build_tvc_prompt_base(product_name, lang=lang, review_style=review_style)
+V2_FACELESS_STYLES: tuple[str, ...] = (
+    "POV Hands-On (V2)",
+    "Macro Feature Demo (V2)",
+    "Lifestyle Tabletop (V2)",
+    "Hands Comparison (V2)",
+)
+
+# Bối cảnh sạch cho Vòng 2 (bỏ "Bàn unboxing" & "Nhà máy" để khác hẳn góc đập hộp V1)
+_V2_SCENES: list[tuple[str, str, str]] = [
+    s for s in SCENES
+    if "unbox" not in s[0].lower() and "nhà máy" not in s[0].lower() and "tổng kho" not in s[0].lower()
+]
+
+
+def _stable_pick_index(item_id: str | int | None, n: int, salt: str = "") -> int:
+    if n <= 1:
+        return 0
+    sid = str(item_id or "").strip()
+    if sid:
+        raw = f"{salt}:{sid}".encode("utf-8", errors="ignore")
+        return zlib.crc32(raw) % n
+    return random.randrange(n)
+
+
+def pick_v2_faceless_style(item_id: str | int | None = None, review_style: str = "") -> str:
+    """Chọn style không lộ mặt cho Vòng 2+. Nếu người dùng đã chỉ đích danh 1 trong 4 style V2 thì giữ nguyên,
+    còn không thì xoay đều 4 style không lộ mặt (bỏ hẳn Unboxing đập hộp)."""
+    s = str(review_style or "").strip().lower()
+    if "pov hands-on" in s or ("pov" in s and "v2" in s):
+        return V2_FACELESS_STYLES[0]
+    if "macro feature" in s or ("macro" in s and "v2" in s):
+        return V2_FACELESS_STYLES[1]
+    if "lifestyle tabletop" in s or ("lifestyle" in s and "v2" in s):
+        return V2_FACELESS_STYLES[2]
+    if "hands comparison" in s or ("comparison" in s and "v2" in s):
+        return V2_FACELESS_STYLES[3]
+    return V2_FACELESS_STYLES[_stable_pick_index(item_id, len(V2_FACELESS_STYLES), salt="v2style")]
+
+
+def _pick_v2_scene_desc(scene_choice: str = "🎲 Random", item_id: str | int | None = None) -> str:
+    s_raw = str(scene_choice or "").strip()
+    if s_raw and "random" not in s_raw.lower() and "🎲" not in s_raw:
+        if "unbox" not in s_raw.lower() and s_raw in SCENE_MAP_EN:
+            return SCENE_MAP_EN[s_raw]
+    pool = _V2_SCENES or SCENES
+    return pool[_stable_pick_index(item_id, len(pool), salt="v2scene")][1]
+
+
+def clip_cache_key(item_id: str | int, video_round: int = 1) -> str:
+    """Khóa cache tách theo vòng (V1 giữ nguyên '{item_id}', V2+ dùng '{item_id}_v2') để V2 không tái dùng clip V1."""
+    sid = str(item_id or "").strip()
+    try:
+        r = max(1, int(video_round or 1))
+    except (TypeError, ValueError):
+        r = 1
+    if not sid:
+        return ""
+    return f"{sid}_v{r}" if r >= 2 else sid
+
+
+def build_tvc_prompt(
+    product_name: str,
+    lang: str = "ph",
+    review_style: str = "Unboxing",
+    *,
+    video_round: int = 1,
+    scene_choice: str = "🎲 Random",
+    item_id: str | int | None = None,
+) -> tuple[str, str]:
+    """Prompt TVC 8s/10s + ràng buộc giữ nguyên sản phẩm theo ảnh tham chiếu (PRODUCT_FIDELITY).
+    Khi video_round >= 2 (hoặc chọn style V2): tự động xoay 4 phong cách review V2 100% không lộ mặt, bỏ hộp đập hộp."""
+    prompt, label = _build_tvc_prompt_base(
+        product_name,
+        lang=lang,
+        review_style=review_style,
+        video_round=video_round,
+        scene_choice=scene_choice,
+        item_id=item_id,
+    )
     return f"{_image_first(prompt, clean_product_title(product_name))} {PRODUCT_FIDELITY}", label
 
 
-def _build_tvc_prompt_base(product_name: str, lang: str = "ph", review_style: str = "Unboxing") -> tuple[str, str]:
+def _build_tvc_prompt_base(
+    product_name: str,
+    lang: str = "ph",
+    review_style: str = "Unboxing",
+    *,
+    video_round: int = 1,
+    scene_choice: str = "🎲 Random",
+    item_id: str | int | None = None,
+) -> tuple[str, str]:
     """Tạo 1 prompt TVC 8s chuẩn cho video quảng cáo / review sản phẩm Shopee từ Novagate.
     Hỗ trợ đầy đủ phong cách:
-    - POV / Góc nhìn thứ nhất: TUYỆT ĐỐI KHÔNG có mặt người mẫu, chỉ có 2 bàn tay thao tác trên mặt bàn.
-    - Unboxing / Đập hộp: Góc máy từ trên xuống, chỉ có 2 bàn tay bóc hộp / giới thiệu.
-    - Demo Công Dụng: Cận cảnh macro 100% vào tính năng sản phẩm, không quay mặt.
-    - Review có MC: Người mẫu nữ (hoặc nam nếu Malaysia).
+    - Vòng 2+ (video_round >= 2) hoặc style V2: 4 style 100% không lộ mặt, không đập hộp carton:
+      POV Hands-On, Macro Feature Demo, Lifestyle Tabletop, Hands Comparison.
+    - Vòng 1: giữ nguyên hành vi cũ (Unboxing / POV / Demo Công Dụng / Mẫu Nữ / Mẫu Nam).
     """
     _tvc = _LANG_MAP.get(lang, _LANG_MAP["ph"])
     short_name = clean_product_title(product_name)
+    try:
+        rnd = max(1, int(video_round or 1))
+    except (TypeError, ValueError):
+        rnd = 1
 
     style_raw = str(review_style or "").strip()
+    style_lower_init = style_raw.lower()
+    is_explicit_v2_style = (
+        "(v2)" in style_lower_init
+        or "random v2" in style_lower_init
+        or "không mặt" in style_lower_init
+        or "pov hands-on" in style_lower_init
+        or "macro feature" in style_lower_init
+        or "lifestyle tabletop" in style_lower_init
+        or "hands comparison" in style_lower_init
+    )
+
+    if rnd >= 2 or is_explicit_v2_style:
+        v2_style = pick_v2_faceless_style(item_id=item_id, review_style=style_raw)
+        scene_desc = _pick_v2_scene_desc(scene_choice=scene_choice, item_id=item_id)
+        no_face = (
+            "ABSOLUTELY NO human face, NO head, NO presenter body, NO mirror reflection of a face visible. "
+            "NO cardboard shipping box and NO unboxing sequence — the product is already out and ready to use. "
+        )
+        vo_tail = (
+            f'Voiceover speaks naturally and enthusiastically in {_tvc["language_tvc"]} with a fresh hook '
+            f'explaining the real-world benefits right away without greeting; no text or subtitles displayed in the video. '
+            f'The product is accurately sized. The product price is not mentioned in the video.'
+        )
+
+        if v2_style == V2_FACELESS_STYLES[0]:
+            prompt = (
+                f'Create a fresh hands-on product review video (TVC) showcasing the product "{short_name}". '
+                f'First-person eye-level POV shot {scene_desc}, looking naturally at the product already resting on the surface. '
+                f'{no_face}'
+                f'Two clean, natural hands pick up the product, rotate it smoothly to show every angle, '
+                f'and actively operate or demonstrate how it works in real daily use. '
+                f'Smooth handheld-feel camera motion with crisp natural lighting. '
+                f'{vo_tail}'
+            )
+            return prompt, V2_FACELESS_STYLES[0]
+
+        if v2_style == V2_FACELESS_STYLES[1]:
+            prompt = (
+                f'Create an extreme close-up macro feature demonstration video (TVC) for the product "{short_name}". '
+                f'Dynamic macro product cinematography {scene_desc} with crisp directional key lighting and shallow depth of field. '
+                f'{no_face}'
+                f'The camera glides tightly over the surface texture, stitching, material finish, and functional details '
+                f'while clean hands test durability, flexibility, and practical performance right in frame. '
+                f'{vo_tail}'
+            )
+            return prompt, V2_FACELESS_STYLES[1]
+
+        if v2_style == V2_FACELESS_STYLES[2]:
+            prompt = (
+                f'Create an aesthetic lifestyle tabletop commercial video (TVC) for the product "{short_name}". '
+                f'The product is styled naturally as the hero centerpiece {scene_desc} bathed in soft warm ambient light. '
+                f'{no_face}'
+                f'The camera performs a slow, cinematic orbit and smooth push-in around the product; '
+                f'one clean hand enters briefly to adjust, open, or tap key details to highlight quality and usability. '
+                f'{vo_tail}'
+            )
+            return prompt, V2_FACELESS_STYLES[2]
+
+        prompt = (
+            f'Create an honest tabletop scale-and-quality review video (TVC) for the product "{short_name}". '
+            f'Shot on a clean review surface {scene_desc}, placing the product beside subtle everyday items for authentic size reference. '
+            f'{no_face}'
+            f'Camera transitions smoothly from a clear medium tabletop angle to a sharp close-up while two clean hands lift, '
+            f'inspect, and demonstrate the product sturdiness and practical details. '
+            f'{vo_tail}'
+        )
+        return prompt, V2_FACELESS_STYLES[3]
+
     if not style_raw or "random" in style_raw.lower() or "🎲" in style_raw:
         style_raw = random.choice([
             "Unboxing", "POV (Góc nhìn thứ nhất)", "Review tự nhiên",
@@ -2248,20 +2422,72 @@ def concat_videos(clip_paths: list[str], output_path: str) -> bool:
             _safe_remove(output_path)  # không để lại file video hỏng/dở dang
 
 
-def build_video_prompts_16s(product_name: str, scene_choice: str = "🎲 Random", lang: str = "ph", review_style: str = "Unboxing") -> tuple[list[str], str]:
+def build_video_prompts_16s(
+    product_name: str,
+    scene_choice: str = "🎲 Random",
+    lang: str = "ph",
+    review_style: str = "Unboxing",
+    *,
+    video_round: int = 1,
+    item_id: str | int | None = None,
+) -> tuple[list[str], str]:
     """Prompt A + B (16s) + ràng buộc giữ nguyên sản phẩm theo ảnh tham chiếu (PRODUCT_FIDELITY) cho cả 2 đoạn."""
-    prompts, label = _build_video_prompts_16s_base(product_name, scene_choice=scene_choice, lang=lang, review_style=review_style)
+    prompts, label = _build_video_prompts_16s_base(
+        product_name,
+        scene_choice=scene_choice,
+        lang=lang,
+        review_style=review_style,
+        video_round=video_round,
+        item_id=item_id,
+    )
     short_name = clean_product_title(product_name)
     return [f"{_image_first(p, short_name)} {PRODUCT_FIDELITY}" for p in prompts], label
 
 
-def _build_video_prompts_16s_base(product_name: str, scene_choice: str = "🎲 Random", lang: str = "ph", review_style: str = "Unboxing") -> tuple[list[str], str]:
+def _build_video_prompts_16s_base(
+    product_name: str,
+    scene_choice: str = "🎲 Random",
+    lang: str = "ph",
+    review_style: str = "Unboxing",
+    *,
+    video_round: int = 1,
+    item_id: str | int | None = None,
+) -> tuple[list[str], str]:
     """Tạo 2 prompt Prompt A (0-8s) và Prompt B (8-16s) chuẩn TVC Review sản phẩm Shopee."""
     _tvc = _LANG_MAP.get(lang, _LANG_MAP["ph"])
     short_name = clean_product_title(product_name)
-    scene_name, scene_desc = pick_scene(scene_choice, lang="vi" if lang == "vi" else "en")
+    try:
+        rnd = max(1, int(video_round or 1))
+    except (TypeError, ValueError):
+        rnd = 1
 
     style_raw = str(review_style or "").strip().lower()
+    if rnd >= 2 or "(v2)" in style_raw or "random v2" in style_raw or "không mặt" in style_raw:
+        v2_style = pick_v2_faceless_style(item_id=item_id, review_style=review_style)
+        scene_desc = _pick_v2_scene_desc(scene_choice=scene_choice, item_id=item_id)
+        no_face = (
+            "ABSOLUTELY NO human face, NO head, NO presenter body visible. "
+            "NO cardboard box and NO unboxing — the product is already set out in use. "
+        )
+        prompt_a = (
+            f'Create segment 1 of a 2-part faceless product review video (0-8 seconds) for "{short_name}". '
+            f'Style: {v2_style}. Shot {scene_desc} with crisp natural lighting. '
+            f'{no_face}'
+            f'Camera glides smoothly over the product while clean hands pick it up, turn it, and reveal key build details. '
+            f'Voiceover speaks naturally in {_tvc["language_tvc"]} with a fresh hook explaining key benefits right away; no text displayed. '
+            f'CRITICAL HANDOFF: Segment ends with hands holding the product steady at center frame.'
+        )
+        prompt_b = (
+            f'Create segment 2 of a 2-part faceless product review video (8-16 seconds) for "{short_name}". '
+            f'Continuation from segment 1 {scene_desc}. '
+            f'{no_face}'
+            f'Starting pose matches: clean hands holding the product, then actively testing real-world features and durability in close-up. '
+            f'Voiceover speaks in {_tvc["language_tvc"]} giving genuine recommendation and call to action; no text displayed.'
+        )
+        return [prompt_a, prompt_b], f"{v2_style} (16s)"
+
+    scene_name, scene_desc = pick_scene(scene_choice, lang="vi" if lang == "vi" else "en")
+
     is_pov = any(k in style_raw for k in ("pov", "góc nhìn thứ nhất"))
     is_unbox = any(k in style_raw for k in ("unbox", "đập hộp"))
     is_demo = any(k in style_raw for k in ("demo", "công dụng", "feature"))
@@ -2905,6 +3131,40 @@ def is_valid_12s_output(vp: str) -> tuple[bool, float | None]:
     return abs(dur - OUTRO_TARGET_SECONDS) <= OUTRO_TOLERANCE_SECONDS, dur
 
 
+OUTRO_V2_VARIANTS: tuple[str, ...] = (
+    "blur_card_zoom_out",
+    "blur_card_pan_lr",
+    "blur_card_pan_rl",
+    "diag_zoom_out",
+)
+
+_OUTRO_V2_XFADE: dict[str, str] = {
+    "blur_card_zoom_out": "fade",
+    "blur_card_pan_lr": "slideleft",
+    "blur_card_pan_rl": "wiperight",
+    "diag_zoom_out": "smoothup",
+}
+
+
+def pick_outro_variant(
+    outro_variant: str | None = None,
+    *,
+    item_id: str | int | None = None,
+    video_round: int = 1,
+) -> str:
+    """Chọn kiểu Outro 4s: V1 giữ nguyên 'v1' (zoom-in full-bleed); V2+ tự xoay 4 biến thể khác hoàn toàn V1."""
+    raw = str(outro_variant or "").strip().lower()
+    if raw in OUTRO_V2_VARIANTS:
+        return raw
+    try:
+        rnd = max(1, int(video_round or 1))
+    except (TypeError, ValueError):
+        rnd = 1
+    if rnd >= 2 or raw in ("v2", "v2_auto", "auto_v2", "random"):
+        return OUTRO_V2_VARIANTS[_stable_pick_index(item_id, len(OUTRO_V2_VARIANTS), salt="v2outro")]
+    return "v1"
+
+
 def ghep_anh_12s(
     video_path: str,
     image_path: str,
@@ -2913,17 +3173,22 @@ def ghep_anh_12s(
     total_duration: float = 12.0,
     fallback_duration: float | None = None,
     out_meta: dict | None = None,
+    outro_variant: str | None = None,
+    item_id: str | int | None = None,
+    video_round: int = 1,
 ) -> bool:
     """Ghép ảnh sản phẩm làm Outro vào video AI để tạo thành video chuẩn 12.0s:
-    - Nếu video AI 8s: giữ nguyên tốc độ chuẩn 8s (không làm chậm), tạo Outro ảnh phóng to (zoom-in) 4s -> Tổng 12.0s.
-    - Nếu video AI 10s: giữ nguyên tốc độ chuẩn 10s, tạo Outro ảnh phóng to (zoom-in) 2s -> Tổng 12.0s.
-    - Xử lý làm mượt âm thanh (fade out tự nhiên cuối đoạn AI) để nối sang Outro không bị giật/nổ tiếng.
-    - Tự động chọn ổ SSD để chạy toàn bộ FFmpeg + -movflags +faststart + kiểm tra độ dài tạm trên SSD,
-      nhả FFMPEG_SEMAPHORE xong mới move atomic (giới hạn 2 luồng/ổ HDD) sang thư mục output đích.
-    - Thất bại thì xóa sạch file tạm / output dở dang.
+    - Vòng 1 (outro_variant='v1'): giữ nguyên ảnh full-bleed zoom-in 1.0x -> 1.25x.
+    - Vòng 2+ (outro_variant='v2_auto' hoặc video_round>=2): tự xoay 4 biến thể Outro khác hoàn toàn V1
+      (Blur-Card Zoom-Out / Blur-Card Pan trái-phải / Blur-Card Pan phải-trái / Diag Zoom-Out) + xfade 0.32s
+      + vi chỉnh tương phản/bão hòa nhẹ để đổi hoàn toàn visual fingerprint & file hash, giữ chuẩn 12.0s.
     """
     if not os.path.isfile(video_path) or not os.path.isfile(image_path):
         return False
+
+    chosen_variant = pick_outro_variant(outro_variant, item_id=item_id, video_round=video_round)
+    if out_meta is not None:
+        out_meta["outro_variant"] = chosen_variant
 
     t0 = time.time()
     stage_dir, stage_meta = select_ssd_staging_dir(output_path)
@@ -2978,52 +3243,137 @@ def ghep_anh_12s(
                 video_dur = 8.0
                 image_dur = 4.0
 
-            total_image_frames = int(round(image_dur * fps_int))
-
-            # Hiệu ứng phóng to mượt mà (Zoom-In) 1.0x -> 1.25x trực tiếp ở đúng kích thước width x height
-            # trong không gian yuv420p + fast_bilinear (nhanh gấp ~4x so với upscale 1.3x + bicubic trên RGB/YUV444).
-            zoom_step = 0.25 / max(1, total_image_frames)
-            zoom_expr = f"min(zoom+{zoom_step:.6f},1.25)"
-            x_expr = "iw/2-(iw/zoom/2)"
-            y_expr = "ih/2-(ih/zoom/2)"
-
             # Video AI nguyên bản, cắt chuẩn video_dur; chỉ tpad khi clip thật sự ngắn hơn video_dur (hoặc chưa đo được)
-            # để tránh nhân bản thừa cả 8s frame rồi cắt bỏ.
             need_pad = (probed_dur is None) or (probed_dur < (video_dur - 0.05))
             scale_v0 = "" if has_dims else f"scale={width}:{height}:flags=fast_bilinear,"
             tpad_v0 = ""
             if need_pad:
                 pad_sec = max(0.5, video_dur - (probed_dur or 0.0) + 0.5)
                 tpad_v0 = f"tpad=stop_mode=clone:stop_duration={pad_sec:.2f},"
-            v_part = f"[0:v]{scale_v0}fps={fps_int},{tpad_v0}trim=0:{video_dur},setsar=1,setpts=PTS-STARTPTS[v_part]"
 
-            # Outro ảnh chuyển động phóng to (zoom-in): đưa về yuv420p trước zoompan để giảm 3x lượng pixel chroma phải xử lý
-            i_v = (
-                f"[1:v]scale={width}:{height}:force_original_aspect_ratio=increase:flags=fast_bilinear,"
-                f"crop={width}:{height},format=yuv420p,"
-                f"zoompan=z='{zoom_expr}':d={total_image_frames}:x='{x_expr}':y='{y_expr}':s={width}x{height}:fps={fps_int},"
-                f"trim=0:{image_dur},setsar=1,setpts=PTS-STARTPTS[i_v]"
-            )
+            if chosen_variant == "v1":
+                total_image_frames = int(round(image_dur * fps_int))
+                # Hiệu ứng phóng to mượt mà (Zoom-In) 1.0x -> 1.25x trực tiếp ở đúng kích thước width x height
+                zoom_step = 0.25 / max(1, total_image_frames)
+                zoom_expr = f"min(zoom+{zoom_step:.6f},1.25)"
+                x_expr = "iw/2-(iw/zoom/2)"
+                y_expr = "ih/2-(ih/zoom/2)"
 
-            filter_parts = [v_part, i_v]
-            if has_audio:
-                fade_dur = 0.6
-                fade_start = max(0.0, video_dur - fade_dur)
-                # Làm mượt âm thanh: chuẩn hóa stereo 48kHz, chỉ apad khi clip ngắn hơn video_dur, fade-out 0.6s cuối AI
-                apad_a0 = f"apad=whole_dur={video_dur}," if need_pad else ""
-                a_part = (
-                    f"[0:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
-                    f"{apad_a0}atrim=0:{video_dur},"
-                    f"afade=t=out:st={fade_start:.2f}:d={fade_dur:.2f},asetpts=PTS-STARTPTS[a_part]"
+                v_part = f"[0:v]{scale_v0}fps={fps_int},{tpad_v0}trim=0:{video_dur},setsar=1,setpts=PTS-STARTPTS[v_part]"
+                i_v = (
+                    f"[1:v]scale={width}:{height}:force_original_aspect_ratio=increase:flags=fast_bilinear,"
+                    f"crop={width}:{height},format=yuv420p,"
+                    f"zoompan=z='{zoom_expr}':d={total_image_frames}:x='{x_expr}':y='{y_expr}':s={width}x{height}:fps={fps_int},"
+                    f"trim=0:{image_dur},setsar=1,setpts=PTS-STARTPTS[i_v]"
                 )
-                i_a = f"anullsrc=r=48000:cl=stereo,atrim=0:{image_dur},asetpts=PTS-STARTPTS[i_a]"
-                concat = "[v_part][a_part][i_v][i_a]concat=n=2:v=1:a=1[outv][outa]"
-                filter_parts.extend([a_part, i_a, concat])
-                map_args = ["-map", "[outv]", "-map", "[outa]"]
+                filter_parts = [v_part, i_v]
+                if has_audio:
+                    fade_dur = 0.6
+                    fade_start = max(0.0, video_dur - fade_dur)
+                    apad_a0 = f"apad=whole_dur={video_dur}," if need_pad else ""
+                    a_part = (
+                        f"[0:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
+                        f"{apad_a0}atrim=0:{video_dur},"
+                        f"afade=t=out:st={fade_start:.2f}:d={fade_dur:.2f},asetpts=PTS-STARTPTS[a_part]"
+                    )
+                    i_a = f"anullsrc=r=48000:cl=stereo,atrim=0:{image_dur},asetpts=PTS-STARTPTS[i_a]"
+                    concat = "[v_part][a_part][i_v][i_a]concat=n=2:v=1:a=1[outv][outa]"
+                    filter_parts.extend([a_part, i_a, concat])
+                    map_args = ["-map", "[outv]", "-map", "[outa]"]
+                else:
+                    concat = "[v_part][i_v]concat=n=2:v=1:a=0[outv]"
+                    filter_parts.append(concat)
+                    map_args = ["-map", "[outv]"]
             else:
-                concat = "[v_part][i_v]concat=n=2:v=1:a=0[outv]"
-                filter_parts.append(concat)
-                map_args = ["-map", "[outv]"]
+                # Vòng 2+: Outro khác hoàn toàn V1 + xfade 0.32s mượt (tổng thời lượng vẫn chuẩn xác 12.00s).
+                xf_dur = 0.32
+                xf_offset = max(0.5, round(video_dur - xf_dur, 3))
+                outro_ext_dur = round(image_dur + xf_dur, 3)
+                outro_frames = max(2, int(round(outro_ext_dur * fps_int)))
+                denom = max(1, outro_frames - 1)
+                xf_tr = _OUTRO_V2_XFADE.get(chosen_variant, "fade")
+                tb_str = f"1/{fps_int * 1000}"
+
+                # Chuẩn hóa timebase + pix_fmt trên cả 2 đầu trước xfade để không bao giờ lỗi lệch timebase
+                v_part = (
+                    f"[0:v]{scale_v0}fps={fps_int},{tpad_v0}trim=0:{video_dur},"
+                    f"format=yuv420p,setsar=1,settb={tb_str},setpts=PTS-STARTPTS[v_part]"
+                )
+
+                if chosen_variant == "diag_zoom_out":
+                    step_out = 0.22 / denom
+                    z_expr = f"max(1.24-on*{step_out:.6f},1.02)"
+                    x_expr = f"(iw-iw/zoom)*(0.20+0.60*min(on/{denom},1))"
+                    y_expr = f"(ih-ih/zoom)*(0.80-0.60*min(on/{denom},1))"
+                    i_v = (
+                        f"[1:v]scale={width}:{height}:force_original_aspect_ratio=increase:flags=fast_bilinear,"
+                        f"crop={width}:{height},eq=contrast=1.04:saturation=1.06,format=yuv420p,"
+                        f"zoompan=z='{z_expr}':d={outro_frames}:x='{x_expr}':y='{y_expr}':s={width}x{height}:fps={fps_int},"
+                        f"trim=0:{outro_ext_dur},format=yuv420p,setsar=1,settb={tb_str},setpts=PTS-STARTPTS[i_v]"
+                    )
+                    filter_parts = [v_part, i_v]
+                else:
+                    # Blur-Card: làm mờ 1 khung nền ở độ phân giải nhỏ 180x320 (<5ms) rồi đặt khung sản phẩm sắc nét
+                    # nguyên tỷ lệ (có viền sáng mảnh) chuyển động ngược V1 ở chính giữa — nhanh hơn V1 & khác hẳn 100%.
+                    bg_w = max(96, (width // 4) & ~1)
+                    bg_h = max(160, (height // 4) & ~1)
+                    card_s = max(240, (int(min(width, height) * 0.84)) & ~1)
+                    border = 10
+                    padded_s = card_s + border * 2
+                    if chosen_variant == "blur_card_zoom_out":
+                        step_c = 0.22 / denom
+                        z_expr = f"max(1.22-on*{step_c:.6f},1.0)"
+                        x_expr = "iw/2-(iw/zoom/2)"
+                        y_expr = "ih/2-(ih/zoom/2)"
+                        eq_fg = "eq=contrast=1.03:saturation=1.05"
+                    elif chosen_variant == "blur_card_pan_lr":
+                        z_expr = "1.16"
+                        x_expr = f"(iw-iw/zoom)*min(on/{denom},1)"
+                        y_expr = "(ih-ih/zoom)/2"
+                        eq_fg = "eq=contrast=1.02:saturation=1.06"
+                    else:  # blur_card_pan_rl
+                        z_expr = "1.16"
+                        x_expr = f"(iw-iw/zoom)*(1-min(on/{denom},1))"
+                        y_expr = "(ih-ih/zoom)/2"
+                        eq_fg = "eq=contrast=1.03:saturation=1.04"
+
+                    bg_part = (
+                        f"[1:v]split=2[bg_src][fg_src]; "
+                        f"[bg_src]scale={bg_w}:{bg_h}:force_original_aspect_ratio=increase:flags=fast_bilinear,"
+                        f"crop={bg_w}:{bg_h},boxblur=6:2,scale={width}:{height}:flags=fast_bilinear,"
+                        f"eq=brightness=-0.12:saturation=1.10,format=yuv420p,"
+                        f"loop=loop={outro_frames - 1}:size=1:start=0,fps={fps_int},setpts=PTS-STARTPTS[bg_v]"
+                    )
+                    fg_part = (
+                        f"[fg_src]scale={card_s}:{card_s}:force_original_aspect_ratio=increase:flags=fast_bilinear,"
+                        f"crop={card_s}:{card_s},{eq_fg},format=yuv420p,"
+                        f"zoompan=z='{z_expr}':d={outro_frames}:x='{x_expr}':y='{y_expr}':s={card_s}x{card_s}:fps={fps_int},"
+                        f"pad={padded_s}:{padded_s}:{border}:{border}:color=white,setpts=PTS-STARTPTS[fg_v]"
+                    )
+                    ov_part = (
+                        f"[bg_v][fg_v]overlay=(W-w)/2:(H-h)/2:shortest=1,"
+                        f"trim=0:{outro_ext_dur},format=yuv420p,setsar=1,settb={tb_str},setpts=PTS-STARTPTS[i_v]"
+                    )
+                    filter_parts = [v_part, bg_part, fg_part, ov_part]
+
+                xf_part = f"[v_part][i_v]xfade=transition={xf_tr}:duration={xf_dur:.2f}:offset={xf_offset:.2f},format=yuv420p[outv]"
+                filter_parts.append(xf_part)
+
+                if has_audio:
+                    fade_dur = 0.65
+                    fade_start = max(0.0, video_dur - fade_dur)
+                    apad_a0 = f"apad=whole_dur={video_dur}," if need_pad else ""
+                    a_part = (
+                        f"[0:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
+                        f"{apad_a0}atrim=0:{video_dur},"
+                        f"afade=t=out:st={fade_start:.2f}:d={fade_dur:.2f},asetpts=PTS-STARTPTS[a_part]"
+                    )
+                    i_a = f"anullsrc=r=48000:cl=stereo,atrim=0:{image_dur},asetpts=PTS-STARTPTS[i_a]"
+                    a_concat = "[a_part][i_a]concat=n=2:v=0:a=1[outa]"
+                    filter_parts.extend([a_part, i_a, a_concat])
+                    map_args = ["-map", "[outv]", "-map", "[outa]"]
+                else:
+                    map_args = ["-map", "[outv]"]
 
             filter_complex_str = "; ".join(filter_parts)
 

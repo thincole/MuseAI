@@ -108,6 +108,7 @@ _RE_HET = re.compile(
     r"trong\s*24\s*giờ\s*qua[^\n]{0,30}(?:đã\s*hết|đang\s*hết)|"
     r"daily_budget_exhausted|video_daily_budget_exhausted|video\s*budget|"
     r"(?:24-hour|daily)\s+video\s+(?:generation\s+)?(?:limit|quota)|"
+    r"video\s+limit\s+reached|generation\s+limit\s+reached|"
     r"quota\s+(?:is\s+)?(?:exhausted|maxed|reached|used up)|out\s+of\s+credits|token\s+limit|"
     r"Scheduled task[\s\S]{0,120}(?:视频|额度|配额|video|quota|tomorrow|will finish|will generate)",
     re.I,
@@ -118,7 +119,7 @@ _RE_VUNG = re.compile(
     r"(?:isn't|is\s+not|not)\s+available(?:\s+for\s+this\s+account)?\s+in\s+(?:your|its|this)\s+(?:country|region)|"
     r"region\s*blocked|region(?:al)?\s*(?:restriction|block)|video_not_available|"
     r"không\s*(?:khả\s*dụng|được\s*hỗ\s*trợ|hỗ\s*trợ)[^\n]{0,30}(?:tại|ở)\s*(?:quốc\s*gia|khu\s*vực|vùng)|"
-    r"(?:giới\s*hạn|hạn\s*chế|chặn)\s*(?:khu\s*vực|vùng\s*địa\s*lý|quốc\s*gia)",
+    r"(?:giới\s*hạn|hạn\s*chế|chặn)\s*(?:theo\s*)?(?:khu\s*vực|vùng\s*địa\s*lý|quốc\s*gia)",
     re.I,
 )
 

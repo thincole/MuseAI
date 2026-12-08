@@ -26,7 +26,7 @@ const DEFAULT_CONFIG = {
   autoAllMachines: false,
   showOthers: false,
   windowMinutes: 3, // 3 | 5 | 10
-  refreshMinutes: 5,
+  refreshMinutes: 1,
   cacheFileName: "museai_speed_widget_cache.json",
 };
 
@@ -296,20 +296,50 @@ async function requestJson(url, apiKey, timeoutSec = 8) {
   return data;
 }
 
+function sleepMs(ms) {
+  return new Promise((resolve) => {
+    if (typeof Timer !== "undefined") {
+      try {
+        const t = new Timer();
+        t.timeInterval = ms; // Scriptable Timer.timeInterval dùng mili-giây
+        t.repeats = false;
+        t.schedule(() => resolve());
+        return;
+      } catch (_) {}
+    }
+    if (typeof setTimeout !== "undefined") {
+      setTimeout(resolve, ms);
+    } else {
+      resolve();
+    }
+  });
+}
+
 async function fetchSpeedSnapshot(cfg) {
   const endpoints = [];
   if (cfg.hubBase) {
-    endpoints.push({ url: `${cfg.hubBase.replace(/\/+$/, "")}/api/hub/machine-speeds`, timeout: 9 });
+    endpoints.push({ isHub: true, url: `${cfg.hubBase.replace(/\/+$/, "")}/api/hub/machine-speeds`, timeout: 6 });
   }
   if (cfg.apiBase) {
-    endpoints.push({ url: `${cfg.apiBase.replace(/\/+$/, "")}/api/machine-speeds`, timeout: 7 });
+    endpoints.push({ isHub: false, url: `${cfg.apiBase.replace(/\/+$/, "")}/api/machine-speeds`, timeout: 3.5 });
   }
 
   let chosen = null;
   let lastErr = null;
   for (const ep of endpoints) {
     try {
-      const d = await requestJson(ep.url, cfg.apiKey, ep.timeout);
+      let d = await requestJson(ep.url, cfg.apiKey, ep.timeout);
+      if (ep.isHub && d.cached_at) {
+        const cAt = Number(d.cached_at) * 1000;
+        if (Number.isFinite(cAt) && (Date.now() - cAt) > 45000) {
+          // Đánh thức server làm mới nền (~0.8s nhờ index mới) rồi lấy ngay số tươi mới
+          await sleepMs(1100);
+          try {
+            const d2 = await requestJson(ep.url, cfg.apiKey, ep.timeout);
+            if ((Number(d2.cached_at || 0) * 1000) >= cAt) d = d2;
+          } catch (_) {}
+        }
+      }
       if (!chosen) chosen = d;
       const hasToday = Boolean(d.has_today) || d.rows.some((r) => parseTodayField(r) !== null);
       if (hasToday) {
@@ -322,11 +352,13 @@ async function fetchSpeedSnapshot(cfg) {
   }
 
   if (chosen) {
-    const ts = Date.now();
+    const serverTs = chosen.cached_at ? Number(chosen.cached_at) * 1000 : Date.now();
+    const ts = Number.isFinite(serverTs) && serverTs > 0 ? serverTs : Date.now();
+    const ageMs = Math.max(0, Date.now() - ts);
     const meta = { has_today: chosen.has_today, total_today: chosen.total_today };
     const parsed = transformApiRows(chosen.rows || [], cfg, meta);
     writeLocalCache(cfg.cacheFileName, { ts, rows: chosen.rows || [], meta });
-    return { ok: true, stale: false, error: "", ts, ...parsed };
+    return { ok: true, stale: ageMs > 120000, error: "", ts, ...parsed };
   }
 
   const cached = readLocalCache(cfg.cacheFileName);
@@ -789,7 +821,35 @@ async function presentInAppTable(snap, cfg) {
   const table = new UITable();
   table.showSeparators = true;
   fillUITable(table, snap, cfg);
-  await table.present(false);
+
+  let timer = null;
+  let closed = false;
+  if (typeof Timer !== "undefined") {
+    try {
+      timer = new Timer();
+      timer.timeInterval = 15000; // 15 giây (Scriptable Timer dùng mili-giây)
+      timer.repeats = true;
+      timer.schedule(async () => {
+        if (closed) return;
+        const fresh = await fetchSpeedSnapshot(cfg);
+        if (!closed) {
+          fillUITable(table, fresh, cfg);
+          table.reload();
+        }
+      });
+    } catch (_) {
+      timer = null;
+    }
+  }
+
+  try {
+    await table.present(false);
+  } finally {
+    closed = true;
+    if (timer) {
+      try { timer.invalidate(); } catch (_) {}
+    }
+  }
 }
 
 async function main() {
