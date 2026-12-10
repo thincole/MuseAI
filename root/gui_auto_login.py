@@ -376,6 +376,10 @@ def _activate_session_curl_cffi(
 PROXY_SRC_FILE = "file"          # Import danh sách từ file TXT
 PROXY_SRC_APP = "app"            # Theo "Nguồn Proxy" trong cài đặt MuseAI Studio
 
+SYNC_TARGET_MASTER = "master"    # Nạp thẳng lên Điện thoại Master (https://hub.aptm.io.vn)
+SYNC_TARGET_LOCAL = "local"      # Nạp vào Server MuseAI cục bộ của máy này (127.0.0.1 / data/accounts.json)
+SYNC_TARGET_CUSTOM = "custom"    # Nạp vào địa chỉ Server / Hub tùy chỉnh
+
 
 def _proxy_pool_for(pm, source: str, proxy_file_path: str = "", log=None) -> list[str]:
     """Danh sách proxy theo nguồn đã chọn trong công cụ (file TXT hoặc theo MuseAI Studio)."""
@@ -2268,6 +2272,8 @@ class WorkerController(QThread):
         proxy_file_path: str = "",
         manual_captcha: bool = False,
         auto_enable: bool = True,
+        sync_target: str = SYNC_TARGET_MASTER,
+        sync_custom_url: str = "",
     ):
         super().__init__()
         self.proxy_source = proxy_source
@@ -2276,6 +2282,8 @@ class WorkerController(QThread):
         self.use_fingerprint = use_fingerprint
         self.manual_captcha = manual_captcha
         self.auto_enable = bool(auto_enable)
+        self.sync_target = (sync_target or SYNC_TARGET_MASTER).strip().lower()
+        self.sync_custom_url = (sync_custom_url or "").strip().rstrip("/")
         self._used_otps: dict[str, set[str]] = {}
         self.accounts = accounts
         self.tasks = tasks if tasks is not None else [(idx, acc) for idx, acc in enumerate(accounts)]
@@ -2307,7 +2315,42 @@ class WorkerController(QThread):
             except Exception:
                 pass
 
+    def _resolve_sync_destination(self) -> tuple[str, str, str, bool]:
+        """Trả về `(post_url, display_label, api_key, allow_local_file_fallback)` theo nơi nạp người dùng đã chọn."""
+        default_key = (CFG.api_key if CFG else "") or "m2a_museai_video_studio_2026"
+        hub_url = "https://hub.aptm.io.vn"
+        hub_key = default_key
+        try:
+            import hub_manager
+            hcfg = hub_manager.get_hub_node_config()
+            if hcfg.get("hub_server"):
+                hub_url = str(hcfg["hub_server"]).strip().rstrip("/")
+            if hcfg.get("api_key"):
+                hub_key = str(hcfg["api_key"]).strip()
+        except Exception:
+            pass
+
+        if self.sync_target == SYNC_TARGET_LOCAL:
+            port = CFG.port if CFG else 18610
+            return f"http://127.0.0.1:{port}/admin/accounts", "Server cục bộ (127.0.0.1)", default_key, True
+
+        if self.sync_target == SYNC_TARGET_CUSTOM:
+            raw = self.sync_custom_url or hub_url
+            if raw and not raw.startswith(("http://", "https://")):
+                raw = "https://" + raw
+            base = raw.rstrip("/")
+            url = base if base.endswith("/admin/accounts") else f"{base}/admin/accounts"
+            return url, f"Server tùy chỉnh ({base})", hub_key, False
+
+        # Mặc định: SYNC_TARGET_MASTER (Điện thoại Master)
+        return f"{hub_url}/admin/accounts", f"Điện thoại Master ({hub_url})", hub_key, False
+
     def run(self):
+        if self.save_to_store:
+            _u, dest_lbl, _k, _fb = self._resolve_sync_destination()
+            self.log(f"[*] Nơi nạp cookie: {dest_lbl}")
+        else:
+            self.log("[*] Chế độ: Chỉ lưu file data/auto_login_success_cookies.txt (không tự nạp server)")
         self.log(f"Bắt đầu xử lý {self.total} tài khoản với {self.num_threads} luồng song song...")
         q = queue.Queue()
         for idx, acc in self.tasks:
@@ -2536,24 +2579,13 @@ class WorkerController(QThread):
         synced_studio = False
         fallback_pool = self._fallback_proxy_pool()
 
-        # 1. Đồng bộ trực tiếp vào Hub trung tâm (Samsung Master: https://hub.aptm.io.vn) nếu máy đang ở chế độ Hub Client,
-        # hoặc vào MuseAI Studio cục bộ (127.0.0.1:18610) nếu máy chạy kho TK độc lập.
+        # 1. Đồng bộ trực tiếp vào nơi nạp người dùng đã chọn (Điện thoại Master / Server cục bộ / Server tùy chỉnh)
+        allow_local_fallback = False
+        target_label = "MuseAI Studio"
         if self.save_to_store and CFG:
             try:
                 import requests
-                target_url = f"http://127.0.0.1:{CFG.port}/admin/accounts"
-                target_label = "MuseAI Studio"
-                api_key_use = CFG.api_key or ""
-                try:
-                    import hub_manager
-                    hcfg = hub_manager.get_hub_node_config()
-                    if hcfg.get("is_client") and hcfg.get("hub_server"):
-                        target_url = f"{str(hcfg['hub_server']).rstrip('/')}/admin/accounts"
-                        target_label = f"Hub Master ({hcfg['hub_server']})"
-                        api_key_use = str(hcfg.get("api_key") or api_key_use or hub_manager.DEFAULT_HUB_KEY)
-                except Exception:
-                    pass
-
+                target_url, target_label, api_key_use, allow_local_fallback = self._resolve_sync_destination()
                 headers = {}
                 if api_key_use:
                     headers["Authorization"] = f"Bearer {api_key_use}"
@@ -2567,8 +2599,9 @@ class WorkerController(QThread):
                     "enabled": self.auto_enable,
                     "random_proxy": True,
                 }
-                if fallback_pool:
+                if fallback_pool and allow_local_fallback:
                     payload["proxy_pool"] = fallback_pool
+                last_sync_err = ""
                 for _sync_try in range(3):
                     try:
                         r = requests.post(target_url, json=payload, headers=headers, timeout=15)
@@ -2586,15 +2619,20 @@ class WorkerController(QThread):
                             st_lbl = "BẬT" if self.auto_enable else "TẮT"
                             self.log(f"[✓] [{email}] Đã đồng bộ vào {target_label} (trạng thái {st_lbl}{px_note})!")
                             break
-                    except Exception:
+                        last_sync_err = f"HTTP {r.status_code}: {r.text[:120]}"
+                    except Exception as exc:
+                        last_sync_err = str(exc)[:120]
                         if _sync_try < 2:
                             time.sleep(1.0 + _sync_try * 1.5)
-            except Exception:
-                pass
+                if not synced_studio and not allow_local_fallback:
+                    self.log(f"[!] [{email}] Không đẩy được lên {target_label} ({last_sync_err}) — đã lưu dự phòng vào auto_login_success_cookies.txt")
+            except Exception as exc:
+                if not allow_local_fallback:
+                    self.log(f"[!] [{email}] Lỗi đẩy lên {target_label}: {exc}")
 
         with self.lock:
-            # 2. Dự phòng ghi trực tiếp vào data/accounts.json nếu Studio chưa mở
-            if self.save_to_store and not synced_studio and self.store:
+            # 2. Chỉ ghi dự phòng vào data/accounts.json cục bộ khi người dùng chọn 'Server cục bộ'
+            if self.save_to_store and allow_local_fallback and not synced_studio and self.store:
                 acc = self.store.add_account(cookies, label=email, cookies_exp=cookies_exp, enabled=self.auto_enable)
                 assigned_px = acc.get("proxy")
                 try:
@@ -2609,7 +2647,7 @@ class WorkerController(QThread):
                     pass
                 px_note = f", Proxy: {assigned_px}" if assigned_px else ""
                 st_lbl = "BẬT" if self.auto_enable else "TẮT"
-                self.log(f"[✓] [{email}] Đã ghi đè trực tiếp vào data/accounts.json (ID: {acc['id']}, trạng thái {st_lbl}{px_note}).")
+                self.log(f"[✓] [{email}] Đã ghi đè trực tiếp vào data/accounts.json cục bộ (ID: {acc['id']}, trạng thái {st_lbl}{px_note}).")
 
             # 3. Ghi đè vào file text dự phòng
             try:
@@ -2618,7 +2656,10 @@ class WorkerController(QThread):
                 pass
 
             self.cookie_signal.emit(row_idx, f"{len(cookies)} cookies")
-            self.update_status(row_idx, "✓ Thành công (Ghi đè)", "#10b981")
+            if self.save_to_store and not synced_studio and not allow_local_fallback:
+                self.update_status(row_idx, "✓ Lấy OK (Lỗi đẩy Server)", "#f59e0b")
+            else:
+                self.update_status(row_idx, "✓ Thành công (Ghi đè)", "#10b981")
 
         # 4. Ghi nhận kết quả ra ngoài lock
         self.record_result(True)
@@ -2887,16 +2928,6 @@ class MainWindow(QMainWindow):
         self.chk_fp.setToolTip("Mỗi lần mở Chrome dùng 1 hồ sơ riêng: màn hình, cửa sổ, số nhân CPU, RAM, card đồ hoạ, nhiễu Canvas/Audio, múi giờ, ngôn ngữ")
         row3_opt.addWidget(self.chk_fp)
 
-        self.chk_save_store = QCheckBox("Tự động nạp vào MuseAI Studio")
-        self.chk_save_store.setChecked(True)
-        self.chk_save_store.setToolTip("Đồng bộ trực tiếp vào MuseAI Studio (Live API) / data/accounts.json")
-        row3_opt.addWidget(self.chk_save_store)
-
-        self.chk_auto_enable = QCheckBox("Tự động BẬT TK ngay")
-        self.chk_auto_enable.setChecked(True)
-        self.chk_auto_enable.setToolTip("Mặc định BẬT: tài khoản lấy xong tự vào chạy ngay trên Hub, không cần vào tab Tài Khoản bấm bật tay")
-        row3_opt.addWidget(self.chk_auto_enable)
-
         self.chk_manual_captcha = QCheckBox("Chờ xác minh Captcha tay (10p) - [Mặc định: TẮT]")
         self.chk_manual_captcha.setChecked(False)
         self.chk_manual_captcha.setToolTip(
@@ -2907,6 +2938,50 @@ class MainWindow(QMainWindow):
 
         row3_opt.addStretch()
         ctrl_layout.addLayout(row3_opt)
+
+        # Hàng 3b: Chọn nơi nạp cookie (Điện thoại Master / Server cục bộ máy này / Server khác)
+        row3_sync = QHBoxLayout()
+
+        self.chk_save_store = QCheckBox("Tự động nạp cookie vào:")
+        self.chk_save_store.setChecked(True)
+        self.chk_save_store.setToolTip("Chọn bật/tắt tự động nạp cookie lấy được vào Điện thoại Master hoặc Server cục bộ")
+        self.chk_save_store.toggled.connect(self._on_sync_target_toggled)
+        row3_sync.addWidget(self.chk_save_store)
+
+        self.cmb_sync_target = QComboBox()
+        self.cmb_sync_target.addItem("📱 Điện thoại Master (hub.aptm.io.vn)", SYNC_TARGET_MASTER)
+        self.cmb_sync_target.addItem("🖥️ Server cục bộ máy này (accounts.json)", SYNC_TARGET_LOCAL)
+        self.cmb_sync_target.addItem("🌐 Server khác (Nhập URL...)", SYNC_TARGET_CUSTOM)
+        # Tự chọn mặc định theo chế độ Hub hiện tại của máy (máy lẻ -> Server cục bộ, máy trạm -> Điện thoại Master)
+        try:
+            import hub_manager
+            default_idx = 0 if hub_manager.get_hub_node_config().get("is_client") else 1
+        except Exception:
+            default_idx = 0
+        self.cmb_sync_target.setCurrentIndex(default_idx)
+        self.cmb_sync_target.setMinimumWidth(285)
+        self.cmb_sync_target.setToolTip(
+            "Chọn nơi nạp cookie sau khi lấy thành công:\n"
+            "- Điện thoại Master: đẩy thẳng lên kho chung 24/7 (https://hub.aptm.io.vn)\n"
+            "- Server cục bộ máy này: chỉ nạp vào MuseAI Studio / data/accounts.json của máy đang chạy\n"
+            "- Server khác: nhập URL của máy chủ MuseAI khác"
+        )
+        self.cmb_sync_target.currentIndexChanged.connect(self._on_sync_target_changed)
+        row3_sync.addWidget(self.cmb_sync_target)
+
+        self.txt_sync_url = QLineEdit()
+        self.txt_sync_url.setPlaceholderText("VD: https://hub.aptm.io.vn hoặc http://192.168.1.x:18610")
+        self.txt_sync_url.setMinimumWidth(240)
+        self.txt_sync_url.setVisible(False)
+        row3_sync.addWidget(self.txt_sync_url)
+
+        self.chk_auto_enable = QCheckBox("Tự động BẬT TK ngay")
+        self.chk_auto_enable.setChecked(True)
+        self.chk_auto_enable.setToolTip("Mặc định BẬT: tài khoản lấy xong tự vào chạy ngay trên kho đã chọn")
+        row3_sync.addWidget(self.chk_auto_enable)
+
+        row3_sync.addStretch()
+        ctrl_layout.addLayout(row3_sync)
 
         # Hàng 3: Các nút hành động
         row3 = QHBoxLayout()
@@ -3182,6 +3257,21 @@ class MainWindow(QMainWindow):
         self.txt_proxy_path.setVisible(is_file)
         self.btn_browse_proxy.setVisible(is_file)
 
+    def _on_sync_target_toggled(self, checked: bool):
+        self.cmb_sync_target.setEnabled(checked)
+        self.txt_sync_url.setEnabled(checked)
+        self.chk_auto_enable.setEnabled(checked)
+
+    def _on_sync_target_changed(self, _idx: int = 0):
+        is_custom = (self.cmb_sync_target.currentData() == SYNC_TARGET_CUSTOM)
+        self.txt_sync_url.setVisible(is_custom)
+
+    def _sync_target_args(self) -> dict:
+        return {
+            "sync_target": self.cmb_sync_target.currentData() or SYNC_TARGET_MASTER,
+            "sync_custom_url": self.txt_sync_url.text().strip(),
+        }
+
     def _proxy_source_args(self) -> dict:
         """(nguồn proxy, file proxy) cho WorkerController."""
         src = self.cmb_proxy_src.currentData() or PROXY_SRC_FILE
@@ -3219,6 +3309,7 @@ class MainWindow(QMainWindow):
             use_fingerprint=self.chk_fp.isChecked(),
             manual_captcha=manual_captcha,
             auto_enable=self.chk_auto_enable.isChecked(),
+            **self._sync_target_args(),
             **self._proxy_source_args(),
         )
         self.controller.log_signal.connect(self.log)
@@ -3332,6 +3423,7 @@ class MainWindow(QMainWindow):
             manual_captcha=manual_captcha,
             auto_enable=self.chk_auto_enable.isChecked(),
             tasks=tasks,
+            **self._sync_target_args(),
             **self._proxy_source_args(),
         )
         self.controller.log_signal.connect(self.log)
@@ -3384,11 +3476,15 @@ class MainWindow(QMainWindow):
         self.btn_retry.setEnabled(True)
         self.btn_stop.setEnabled(False)
         self.log(">>> TIẾN TRÌNH ĐÃ HOÀN TẤT <<<")
+        dest_note = "file data/auto_login_success_cookies.txt"
+        if self.controller and self.controller.save_to_store:
+            _u, dest_lbl, _k, _fb = self.controller._resolve_sync_destination()
+            dest_note = f"{dest_lbl} và file data/auto_login_success_cookies.txt"
         QMessageBox.information(
             self,
             "Hoàn tất",
             f"Đã xử lý xong toàn bộ danh sách!\nThành công: {self.controller.success}/{self.controller.total}\n"
-            f"Cookies đã được cập nhật vào data/accounts.json và xuất file data/auto_login_success_cookies.txt",
+            f"Cookies đã được nạp vào: {dest_note}",
         )
 
     def open_cookie_folder(self):

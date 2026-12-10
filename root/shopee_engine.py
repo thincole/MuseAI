@@ -2549,17 +2549,125 @@ def _build_video_prompts_16s_base(
 
 # ==================== DATABASE SERVER API CALLS ====================
 
+_SEED_HTTP_LOCK = threading.Lock()
+_SEED_HTTP_SESSION = None
+
+
+class SeedHTTPError(RuntimeError):
+    """Lỗi HTTP (4xx/5xx) khi gọi API máy chủ Database Shopee."""
+
+    def __init__(self, code: int, body: str, url: str = ""):
+        self.code = int(code)
+        self.body = str(body or "")
+        self.url = str(url or "")
+        super().__init__(f"HTTP {self.code}: {self.body[:240]}")
+
+
+def _get_seed_http_session():
+    """Trả về requests.Session dùng chung có pool Keep-Alive (tái sử dụng kết nối TCP+TLS tới db.aptm.io.vn)."""
+    global _SEED_HTTP_SESSION
+    if _SEED_HTTP_SESSION is not None:
+        return _SEED_HTTP_SESSION
+    with _SEED_HTTP_LOCK:
+        if _SEED_HTTP_SESSION is not None:
+            return _SEED_HTTP_SESSION
+        try:
+            import requests
+            from requests.adapters import HTTPAdapter
+            sess = requests.Session()
+            adapter = HTTPAdapter(pool_connections=16, pool_maxsize=64, pool_block=False)
+            sess.mount("https://", adapter)
+            sess.mount("http://", adapter)
+            sess.headers.update({
+                "Connection": "keep-alive",
+                "User-Agent": "MuseAI/1.0",
+            })
+            try:
+                import certifi
+                sess.verify = certifi.where()
+            except Exception:
+                pass
+            _SEED_HTTP_SESSION = sess
+            return _SEED_HTTP_SESSION
+        except Exception:
+            return None
+
+
+def close_seed_http_session() -> None:
+    """Đóng sạch pool Keep-Alive khi tắt ứng dụng."""
+    global _SEED_HTTP_SESSION
+    with _SEED_HTTP_LOCK:
+        sess = _SEED_HTTP_SESSION
+        _SEED_HTTP_SESSION = None
+    if sess is not None:
+        try:
+            sess.close()
+        except Exception:
+            pass
+
+
+def seed_http_json(
+    url: str,
+    method: str = "GET",
+    headers: dict | None = None,
+    data: dict | None = None,
+    timeout: float = 90.0,
+) -> dict:
+    """Gọi HTTP JSON tới máy chủ DB Shopee qua pool HTTP Keep-Alive (giảm 2-5s bắt tay TLS mỗi request).
+    Tự động thử lại 1 lần nếu socket keep-alive cũ bị phía Cloudflare/server đóng ngang."""
+    method_u = str(method or "GET").upper()
+    req_headers = dict(headers or {})
+    if method_u != "GET" and "Content-Type" not in req_headers:
+        req_headers["Content-Type"] = "application/json"
+
+    sess = _get_seed_http_session()
+    if sess is not None:
+        import requests
+        connect_to = min(10.0, max(3.0, float(timeout)))
+        read_to = max(3.0, float(timeout))
+        for attempt in range(2):
+            try:
+                resp = sess.request(
+                    method_u,
+                    url,
+                    json=(data if method_u != "GET" else None),
+                    headers=req_headers,
+                    timeout=(connect_to, read_to),
+                )
+                break
+            except requests.exceptions.Timeout:
+                raise
+            except (requests.exceptions.ConnectionError, requests.exceptions.ChunkedEncodingError):
+                if attempt == 0:
+                    continue
+                raise
+        raw_text = resp.text or ""
+        if resp.status_code >= 400:
+            raise SeedHTTPError(resp.status_code, raw_text, url)
+        return json.loads(raw_text) if raw_text.strip() else {}
+
+    # Fallback urllib nếu môi trường không có requests
+    import urllib.error
+    body = json.dumps(data or {}).encode("utf-8") if method_u != "GET" else None
+    req = urllib.request.Request(url, data=body, headers=req_headers, method=method_u)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx.SSL_CONTEXT) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return json.loads(raw) if raw.strip() else {}
+    except urllib.error.HTTPError as he:
+        err_raw = ""
+        try:
+            err_raw = he.read().decode("utf-8", errors="replace")
+        except Exception:
+            pass
+        raise SeedHTTPError(he.code, err_raw, url) from he
+
+
 def call_seed_api(server_url: str, api_key: str, method: str, path: str, data: dict = None, timeout: int = 90):
-    """Gọi API Server PostgreSQL trung tâm từ Novagate."""
+    """Gọi API Server PostgreSQL trung tâm từ Novagate (dùng kết nối Keep-Alive)."""
     url = server_url.rstrip("/") + path
     headers = {"X-API-Key": api_key, "Content-Type": "application/json"}
-    if method == "GET":
-        req = urllib.request.Request(url, headers=headers)
-    else:
-        body = json.dumps(data or {}).encode("utf-8")
-        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx.SSL_CONTEXT) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    return seed_http_json(url, method=method, headers=headers, data=data, timeout=float(timeout))
 
 
 def parse_count(v) -> int:

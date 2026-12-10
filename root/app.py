@@ -4836,10 +4836,7 @@ def _master_shopee_v2_request(
     timeout: float = 25.0,
 ) -> dict:
     """Gọi thẳng HTTP API Vòng 2 trên máy chủ Database Master (https://db.aptm.io.vn/api/thinaptm/v2/*).
-    Hoạt động độc lập hoàn toàn ở mọi nơi qua Internet, không phụ thuộc IP LAN hay CT2A."""
-    import urllib.error
-    import urllib.request
-
+    Hoạt động độc lập hoàn toàn ở mọi nơi qua Internet, tái sử dụng pool HTTP Keep-Alive."""
     cfg_s = _get_shopee_settings()
     api_base = shopee_engine._normalize_db_server_url(
         server_url or cfg_s.get("sv_server_url") or shopee_engine._env_server_url()
@@ -4850,24 +4847,18 @@ def _master_shopee_v2_request(
     }
     if key:
         headers["X-API-Key"] = key
-    data = None
-    if method.upper() != "GET":
-        headers["Content-Type"] = "application/json"
-        data = json.dumps(payload or {}).encode("utf-8")
-
-    req_http = urllib.request.Request(
-        f"{api_base}{path}",
-        data=data,
-        headers=headers,
-        method=method.upper(),
-    )
     try:
-        with urllib.request.urlopen(req_http, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8", errors="replace")) or {}
-    except urllib.error.HTTPError as he:
+        return shopee_engine.seed_http_json(
+            f"{api_base}{path}",
+            method=method.upper(),
+            headers=headers,
+            data=(payload if method.upper() != "GET" else None),
+            timeout=float(timeout),
+        ) or {}
+    except shopee_engine.SeedHTTPError as he:
         err_body = ""
         try:
-            raw = he.read().decode("utf-8", errors="replace")
+            raw = he.body or ""
             jd = json.loads(raw) if raw.strip().startswith("{") else {}
             err_body = str(jd.get("error") or jd.get("detail") or raw[:200]).strip()
         except Exception:
@@ -5296,6 +5287,306 @@ def release_shopee_jobs(req: dict):
 
 
 _DB_COMPLETE_EXECUTOR = None
+_SHOPEE_COMPLETE_QUEUE = None
+_SHOPEE_COMPLETE_QUEUE_LOCK = threading.Lock()
+
+
+class _ShopeeCompleteQueue:
+    """Hàng đợi nền bền trên đĩa cho báo cáo trạng thái SP về Database Shopee.
+    - Trả phản hồi HTTP /api/shopee/complete cho trình duyệt trong <2ms (không giữ 6 socket HTTP/1.1).
+    - 12 worker nền dùng chung pool HTTP Keep-Alive gửi bền tới DB Master, tự thử lại giãn cách nếu mạng/tunnel chậm.
+    - Lưu tự động xuống data/pending_db_completes.json để không mất báo cáo khi tắt hoặc mở lại app."""
+
+    MAX_ATTEMPTS = 24
+    WORKERS = 12
+    FLUSH_INTERVAL_SEC = 0.5
+
+    def __init__(self, persist_path: str):
+        self._persist_path = persist_path
+        self._cond = threading.Condition(threading.Lock())
+        self._items: dict[str, dict] = {}
+        self._dirty = False
+        self._last_flush = 0.0
+        self._seq = 0
+        self._stop = False
+        self._started = False
+        self._threads: list[threading.Thread] = []
+        self._total_enqueued = 0
+        self._total_sent = 0
+        self._total_retries = 0
+        self._total_dropped = 0
+        self._load_persisted()
+
+    def _load_persisted(self) -> None:
+        try:
+            if not os.path.isfile(self._persist_path):
+                return
+            with open(self._persist_path, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            if not isinstance(raw, list):
+                return
+            now = time.time()
+            loaded = 0
+            for entry in raw:
+                if not isinstance(entry, dict) or not entry.get("item_id"):
+                    continue
+                rnd = max(1, int(entry.get("video_round") or 1))
+                iid = str(entry.get("item_id")).strip()
+                key = f"{rnd}:{iid}"
+                self._seq += 1
+                self._items[key] = {
+                    "key": key,
+                    "seq": self._seq,
+                    "item_id": iid,
+                    "status": str(entry.get("status") or "completed"),
+                    "video_path": entry.get("video_path"),
+                    "video_round": rnd,
+                    "requeue_to_v2": bool(entry.get("requeue_to_v2")),
+                    "server_url": str(entry.get("server_url") or ""),
+                    "api_key": "",
+                    "enqueued_at": float(entry.get("enqueued_at") or now),
+                    "attempts": int(entry.get("attempts") or 0),
+                    "next_try_at": 0.0,
+                    "in_flight": False,
+                }
+                loaded += 1
+            if loaded:
+                log.info("📥 Khôi phục %d báo cáo hoàn tất DB còn dở từ phiên trước.", loaded)
+        except Exception as exc:
+            log.warning("Không đọc được file hàng đợi DB nền (%s): %s", self._persist_path, exc)
+
+    def _snapshot_for_disk_locked(self) -> list[dict]:
+        out = []
+        for it in self._items.values():
+            out.append({
+                "item_id": it["item_id"],
+                "status": it["status"],
+                "video_path": it.get("video_path"),
+                "video_round": it["video_round"],
+                "requeue_to_v2": bool(it.get("requeue_to_v2")),
+                "server_url": it.get("server_url") or "",
+                "enqueued_at": it.get("enqueued_at") or 0.0,
+                "attempts": int(it.get("attempts") or 0),
+            })
+        return out
+
+    def _flush_disk_snapshot(self, snapshot: list[dict]) -> None:
+        try:
+            if not snapshot:
+                if os.path.exists(self._persist_path):
+                    try:
+                        os.remove(self._persist_path)
+                    except OSError:
+                        shopee_engine._atomic_write_json(self._persist_path, [], compact=True)
+            else:
+                shopee_engine._atomic_write_json(self._persist_path, snapshot, compact=True)
+        except Exception as exc:
+            log.debug("Lưu hàng đợi DB nền lỗi: %s", exc)
+
+    def start(self) -> None:
+        with self._cond:
+            if self._started:
+                return
+            self._started = True
+            self._stop = False
+            for idx in range(self.WORKERS):
+                t = threading.Thread(
+                    target=self._worker_loop,
+                    args=(idx == 0,),
+                    daemon=True,
+                    name=f"shopee_db_q{idx + 1}",
+                )
+                t.start()
+                self._threads.append(t)
+
+    def enqueue(
+        self,
+        *,
+        item_id: str,
+        status: str,
+        video_path: str | None,
+        video_round: int,
+        requeue_to_v2: bool,
+        server_url: str,
+        api_key: str,
+    ) -> int:
+        self.start()
+        iid = str(item_id or "").strip()
+        if not iid:
+            return len(self._items)
+        rnd = max(1, int(video_round or 1))
+        key = f"{rnd}:{iid}"
+        with self._cond:
+            existing = self._items.get(key)
+            # Nếu đã có bản ghi 'completed' chờ gửi thì không cho 'failed'/'pending' đè ngược
+            if existing and existing.get("status") == "completed" and status != "completed":
+                return len(self._items)
+            self._seq += 1
+            self._items[key] = {
+                "key": key,
+                "seq": self._seq,
+                "item_id": iid,
+                "status": status,
+                "video_path": video_path,
+                "video_round": rnd,
+                "requeue_to_v2": bool(requeue_to_v2),
+                "server_url": server_url or "",
+                "api_key": api_key or "",
+                "enqueued_at": time.time(),
+                "attempts": 0,
+                "next_try_at": 0.0,
+                "in_flight": False,
+            }
+            self._total_enqueued += 1
+            self._dirty = True
+            q_len = len(self._items)
+            self._cond.notify_all()
+            return q_len
+
+    def _send_one(self, entry: dict) -> bool:
+        cfg = _get_shopee_settings()
+        server_url = entry.get("server_url") or cfg.get("sv_server_url") or shopee_engine.DEFAULT_SERVER_URL
+        api_key = entry.get("api_key") or cfg.get("sv_api_key") or shopee_engine.DEFAULT_API_KEY
+        if int(entry.get("video_round") or 1) >= 2:
+            return bool(_complete_shopee_job_v2_pg(
+                server_url,
+                entry["item_id"],
+                entry["status"],
+                entry.get("video_path"),
+                video_round=int(entry["video_round"]),
+                requeue_to_v2=bool(entry.get("requeue_to_v2")),
+                api_key=api_key,
+            ))
+        return bool(shopee_engine.report_job_completion(
+            server_url,
+            api_key,
+            entry["item_id"],
+            entry["status"],
+            entry.get("video_path"),
+        ))
+
+    def _worker_loop(self, is_flusher: bool) -> None:
+        while True:
+            entry = None
+            flush_snapshot = None
+            with self._cond:
+                while True:
+                    now = time.time()
+                    if is_flusher and self._dirty and (now - self._last_flush) >= self.FLUSH_INTERVAL_SEC:
+                        flush_snapshot = self._snapshot_for_disk_locked()
+                        self._dirty = False
+                        self._last_flush = now
+                        break
+                    if self._stop:
+                        return
+                    picked = None
+                    earliest_wait = None
+                    for it in self._items.values():
+                        if it.get("in_flight"):
+                            continue
+                        nta = float(it.get("next_try_at") or 0.0)
+                        if nta <= now:
+                            picked = it
+                            break
+                        if earliest_wait is None or nta < earliest_wait:
+                            earliest_wait = nta
+                    if picked is not None:
+                        picked["in_flight"] = True
+                        entry = dict(picked)
+                        break
+                    wait_s = self.FLUSH_INTERVAL_SEC if (is_flusher and self._dirty) else 1.0
+                    if earliest_wait is not None:
+                        wait_s = max(0.05, min(wait_s, earliest_wait - now))
+                    self._cond.wait(timeout=wait_s)
+
+            if flush_snapshot is not None:
+                self._flush_disk_snapshot(flush_snapshot)
+                continue
+
+            if entry is None:
+                continue
+
+            ok = False
+            try:
+                ok = self._send_one(entry)
+            except Exception as exc:
+                log.warning("Hàng đợi DB nền lỗi khi gửi SP %s: %s", entry.get("item_id"), exc)
+                ok = False
+
+            with self._cond:
+                cur = self._items.get(entry["key"])
+                if cur is None or cur.get("seq") != entry["seq"]:
+                    # Đã bị thay bằng trạng thái mới hơn trong lúc đang gửi
+                    continue
+                if ok:
+                    self._items.pop(entry["key"], None)
+                    self._total_sent += 1
+                    self._dirty = True
+                else:
+                    cur["in_flight"] = False
+                    cur["attempts"] = int(cur.get("attempts") or 0) + 1
+                    self._total_retries += 1
+                    if cur["attempts"] >= self.MAX_ATTEMPTS:
+                        self._items.pop(entry["key"], None)
+                        self._total_dropped += 1
+                        self._dirty = True
+                        log.warning(
+                            "⚠️ Bỏ qua báo cáo DB sau %d lần thử thất bại cho SP %s (status=%s).",
+                            self.MAX_ATTEMPTS, entry["item_id"], entry["status"],
+                        )
+                    else:
+                        delay = min(60.0, 2.0 * (1.6 ** min(cur["attempts"] - 1, 8)))
+                        cur["next_try_at"] = time.time() + delay
+                        self._dirty = True
+                        if cur["attempts"] in (1, 5, 10, 20):
+                            log.warning(
+                                "⏳ Báo cáo DB nền chậm cho SP %s (lần %d/%d, thử lại sau %.0fs).",
+                                entry["item_id"], cur["attempts"], self.MAX_ATTEMPTS, delay,
+                            )
+                self._cond.notify_all()
+
+    def stats(self) -> dict:
+        with self._cond:
+            in_flight = sum(1 for it in self._items.values() if it.get("in_flight"))
+            return {
+                "pending": len(self._items),
+                "in_flight": in_flight,
+                "enqueued": self._total_enqueued,
+                "sent": self._total_sent,
+                "retries": self._total_retries,
+                "dropped": self._total_dropped,
+            }
+
+    def stop_and_flush(self, timeout: float = 3.5) -> None:
+        deadline = time.time() + max(0.0, float(timeout))
+        with self._cond:
+            while self._items and time.time() < deadline:
+                now = time.time()
+                has_ready_or_active = any(
+                    it.get("in_flight") or float(it.get("next_try_at") or 0.0) <= now
+                    for it in self._items.values()
+                )
+                if not has_ready_or_active:
+                    break
+                rem = deadline - now
+                if rem <= 0:
+                    break
+                self._cond.wait(timeout=min(0.25, rem))
+            self._stop = True
+            snapshot = self._snapshot_for_disk_locked()
+            self._dirty = False
+            self._cond.notify_all()
+        self._flush_disk_snapshot(snapshot)
+
+
+def _get_shopee_complete_queue() -> _ShopeeCompleteQueue:
+    global _SHOPEE_COMPLETE_QUEUE
+    if _SHOPEE_COMPLETE_QUEUE is None:
+        with _SHOPEE_COMPLETE_QUEUE_LOCK:
+            if _SHOPEE_COMPLETE_QUEUE is None:
+                q_path = os.path.join(CFG.data_dir, "pending_db_completes.json")
+                _SHOPEE_COMPLETE_QUEUE = _ShopeeCompleteQueue(q_path)
+    return _SHOPEE_COMPLETE_QUEUE
 
 
 def _get_db_complete_executor():
@@ -5421,6 +5712,25 @@ def _complete_shopee_job_sync(req: dict) -> dict:
     elif status == "completed":
         shopee_engine.forget_requeue(rq_key)
 
+    if not req.get("sync"):
+        q_len = _get_shopee_complete_queue().enqueue(
+            item_id=str(item_id),
+            status=status,
+            video_path=video_path,
+            video_round=video_round,
+            requeue_to_v2=(status == "pending"),
+            server_url=server_url,
+            api_key=api_key,
+        )
+        return {
+            "success": True,
+            "queued": True,
+            "pending_db_queue": q_len,
+            "requeued": requeued,
+            "auto_blacklisted": auto_blacklisted,
+            "video_round": video_round,
+        }
+
     if video_round >= 2:
         res = _complete_shopee_job_v2_pg(
             server_url,
@@ -5441,6 +5751,11 @@ def _complete_shopee_job_sync(req: dict) -> dict:
 async def complete_shopee_job(req: dict):
     loop = asyncio.get_running_loop()
     return await loop.run_in_executor(_get_db_complete_executor(), _complete_shopee_job_sync, req)
+
+
+@app.get("/api/shopee/complete-queue-status")
+def shopee_complete_queue_status():
+    return _get_shopee_complete_queue().stats()
 
 
 @app.get("/api/shopee/fail-stats")
@@ -8701,6 +9016,11 @@ async def _startup():
         store.fail_interrupted_tasks()
     except Exception as exc:  # noqa: BLE001
         log.warning("Không đóng được task cũ khi khởi động: %s", exc)
+    # Khởi động hàng đợi báo cáo DB nền (tự gửi nốt các SP còn dở từ phiên trước nếu có)
+    try:
+        _get_shopee_complete_queue().start()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Không khởi động được hàng đợi báo cáo DB nền: %s", exc)
     # Nếu máy này đã chọn chạy OpenVPN riêng + bật tự kết nối khi mở MuseAI -> tự nối nền
     try:
         import proxy_manager as _pm_boot
@@ -8793,6 +9113,15 @@ async def _maintenance_loop():
 @app.on_event("shutdown")
 def _shutdown():
     engine.stop()
+    try:
+        if _SHOPEE_COMPLETE_QUEUE is not None:
+            _SHOPEE_COMPLETE_QUEUE.stop_and_flush(timeout=3.5)
+    except Exception:
+        pass
+    try:
+        shopee_engine.close_seed_http_session()
+    except Exception:
+        pass
     try:
         store.flush()
     except Exception:

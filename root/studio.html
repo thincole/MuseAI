@@ -6176,11 +6176,14 @@
         video_round: prodRound
       });
       try {
-        await shopeeFetch("/api/shopee/complete", {
+        const compRes = await shopeeFetch("/api/shopee/complete", {
           method: "POST",
           headers: getHeaders(),
           body: reportBody
         }, { preferSameOrigin: true, retries: 1, timeoutMs: 12000 });
+        if (compRes && !compRes.ok) {
+          throw new Error(`HTTP ${compRes.status}`);
+        }
         appendShopeeLog(`✓ [Luồng ${workerId}] Đã báo cáo hoàn tất Job ID: ${prod.item_id} về Database Shopee.`);
       } catch (ce) {
         appendShopeeLog(`⚠️ [Luồng ${workerId}] Video SP ${prod.item_id} đã lưu xong tại ${finalSavedPath} nhưng báo DB chậm (${ce.message || ce}) -> tự gửi lại nền.`);
