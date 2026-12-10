@@ -178,18 +178,22 @@ def _format_proxy_url(p_str: str | None) -> str | None:
         return p_str if "://" in p_str else f"http://{p_str}"
 
 
-def _resolve_noise_proxy(cur_acc: dict, rotate: bool = False) -> str | None:
+def _resolve_noise_proxy(cur_acc: dict, rotate: bool = False, exclude_proxy: str | None = None) -> str | None:
     """Trả về URL proxy HTTP/SOCKS cho Noise (hoặc None khi tắt Proxy / dùng HMA toàn máy).
-    Khi `rotate=True` (nối lại sau khi proxy cũ rớt tunnel/407/56), xoay sang proxy khác trong pool."""
+    Tự động bỏ qua các cổng tunnel/proxy đang bị cách ly lỗi TLS (`filter_healthy_proxies`).
+    Khi `rotate=True` (nối lại sau khi proxy cũ rớt tunnel/407/56/SSL), xoay sang proxy sống khác trong pool."""
     try:
         import proxy_manager
         import random
         if not proxy_manager.is_proxy_enabled():
             return None
         acc_id = cur_acc.get("id") or ""
-        pool = proxy_manager.get_cached_proxy_pool() or proxy_manager.get_manual_proxies() or []
+        raw_pool = proxy_manager.get_cached_proxy_pool() or proxy_manager.get_manual_proxies() or []
+        pool = proxy_manager.filter_healthy_proxies(raw_pool, exclude=exclude_proxy if rotate else None) if raw_pool else []
         if rotate and len(pool) > 1:
             return _format_proxy_url(random.choice(pool))
+        if rotate and len(pool) == 1:
+            return _format_proxy_url(pool[0])
         p_str = None
         if cur_acc.get("_from_hub"):
             if pool:
@@ -200,6 +204,11 @@ def _resolve_noise_proxy(cur_acc: dict, rotate: bool = False) -> str | None:
         else:
             if acc_id:
                 p_str = proxy_manager.ensure_alive_proxy_for_account(acc_id)
+                if p_str and raw_pool and len(pool) > 0:
+                    if proxy_manager._norm_proxy_quarantine_key(p_str) not in {
+                        proxy_manager._norm_proxy_quarantine_key(x) for x in pool
+                    }:
+                        p_str = None
             if not p_str and pool:
                 idx = int(hashlib.md5(acc_id.encode("utf-8")).hexdigest()[:8], 16) % len(pool)
                 p_str = pool[idx]
@@ -245,7 +254,20 @@ def _run_noise_generation(
     if not cookie:
         raise MuseAuthError("Thiếu cookie hatch_sess — cần lấy lại cookie mới")
     proxy = _resolve_noise_proxy(cur_acc, rotate=False)
-    proxy_getter = lambda retry=False: _resolve_noise_proxy(cur_acc, rotate=bool(retry))
+    last_px = [proxy]
+
+    def proxy_getter(retry: bool = False) -> str | None:
+        nxt = _resolve_noise_proxy(cur_acc, rotate=bool(retry), exclude_proxy=last_px[0] if retry else None)
+        last_px[0] = nxt
+        return nxt
+
+    def on_proxy_bad(bad_px: str) -> None:
+        try:
+            import proxy_manager
+            proxy_manager.mark_proxy_unhealthy(bad_px, seconds=90.0)
+        except Exception:
+            pass
+
     ref_pair = _noise_mod.parse_reference_image(reference_image, proxy=proxy) if reference_image else None
     t_noise0 = time.monotonic()
     _prog_val = [25]
@@ -277,6 +299,7 @@ def _run_noise_generation(
                 timeout=noise_timeout,
                 proxy=proxy,
                 proxy_getter=proxy_getter,
+                on_proxy_bad=on_proxy_bad,
                 on_progress=_noise_prog if on_progress else None,
             )
             return {
@@ -298,6 +321,7 @@ def _run_noise_generation(
             timeout=min(150.0, max(30.0, float(timeout))),
             proxy=proxy,
             proxy_getter=proxy_getter,
+            on_proxy_bad=on_proxy_bad,
             on_progress=_noise_prog if on_progress else None,
         )
         ext_map = {"webp": ".webp", "png": ".png", "jpg": ".jpg", "jpeg": ".jpg"}
@@ -1348,6 +1372,8 @@ def _classify_fail(err_str: str, refusal: bool = False) -> str:
         return "Hết hạn mức/token"
     if "ProxyError" in s or "Khởi tạo trang" in s or "proxy" in s.lower():
         return "Proxy/khởi tạo trang"
+    if any(k in s for k in ("SSLError", "SSL_ERROR_SYSCALL", "Connection closed abruptly", "curl: (35)", "curl: (56)", "curl: (28)", "curl: (7)", "đứt kết nối WS", "ReadTimeout", "ConnectTimeout")):
+        return "Lỗi mạng/SSL/VPN"
     if "ngắt kết nối" in s or "disconnected" in s or "Something went wrong" in s or "xác thực" in s:
         return "Phiên/TK hỏng"
     if "Giới hạn tần suất IP" in s or "HTTP 429" in s or "-> 429" in s:
@@ -1683,6 +1709,26 @@ def _run_generation(prompt: str, kind: str, timeout: int,
                 is_text_only = "chỉ phản hồi văn bản" in err_str
                 is_service_outage = _is_muse_service_outage(err_str)
                 is_ip_ratelimit = ("Giới hạn tần suất IP" in err_str or "HTTP 429" in err_str or "-> 429" in err_str)
+                err_low_net = err_str.lower()
+                is_network_err = (not is_ip_ratelimit) and any(
+                    k in err_low_net
+                    for k in (
+                        "sslerror",
+                        "ssl_error_syscall",
+                        "connection closed abruptly",
+                        "proxyerror",
+                        "curl: (35)",
+                        "curl: (56)",
+                        "curl: (28)",
+                        "curl: (7)",
+                        "curl: (52)",
+                        "readtimeout",
+                        "connecttimeout",
+                        "connectionreset",
+                        "remotedisconnected",
+                        "đứt kết nối ws",
+                    )
+                )
                 if is_service_outage and "Dịch vụ tạo video Muse.ai đang lỗi" not in err_str:
                     err_str = f"Dịch vụ tạo video Muse.ai đang lỗi/quá tải tạm thời: {err_str[:140]}"
                     last_exc = MuseGenerationError(err_str)
@@ -1694,10 +1740,13 @@ def _run_generation(prompt: str, kind: str, timeout: int,
                 elif is_ip_ratelimit:
                     log.warning("⏳ [Muse 429] Giới hạn mở WebSocket theo IP (không phải lỗi TK %s): %s",
                                 cur_acc["id"], err_str[:140])
+                elif is_network_err:
+                    log.warning("🌐 [Mạng/SSL/VPN] Lỗi truyền tải qua tunnel/proxy (không phạt TK %s): %s",
+                                cur_acc["id"], err_str[:140])
                 else:
                     log.warning("✗ [Video Gen] Lỗi tạo video với TK %s: %s", cur_acc["id"], exc)
                 _record_gen_event(False, _classify_fail(err_str, refusal_stop))
-                if not fast_skip and not refusal_stop and not is_service_outage and not is_ip_ratelimit:
+                if not fast_skip and not refusal_stop and not is_service_outage and not is_ip_ratelimit and not is_network_err:
                     store.record_outcome(cur_acc["id"], False)
                 if is_text_only and not refusal_stop and not is_service_outage:
                     # TK trả lời bằng chữ (không rõ lý do) 3 lần liên tiếp: thường là TK đang bị Muse hạn chế ngầm -> nghỉ 30 phút
@@ -1744,8 +1793,8 @@ def _run_generation(prompt: str, kind: str, timeout: int,
                                 cur_acc["id"], cur_acc.get("label"),
                                 "báo Something went wrong" if wrong else ("hết hạn cookie" if relogin else "bị Muse khoá bảo vệ"),
                                 1 if wrong else 6)
-                elif not is_ip_ratelimit:
-                    # Lỗi 429 là giới hạn tốc độ mở WebSocket theo IP (không phải lỗi TK) -> không ghi đè cảnh báo vàng lên TK khoẻ
+                elif not is_ip_ratelimit and not is_network_err:
+                    # Lỗi 429 / mạng-SSL là lỗi đường truyền (không phải lỗi TK) -> không ghi đè cảnh báo vàng lên TK khoẻ
                     store.mark(cur_acc["id"], True, f"Tác vụ gián đoạn: {err_str[:75]}")
                 if is_token_out:
                     from datetime import date, timedelta
@@ -3269,6 +3318,14 @@ def reset_all_accounts_api(_=Depends(admin_auth)):
     return {"ok": True, "reset_count": count, "alive_count": store.get_alive_accounts_count()}
 
 
+@app.post("/admin/accounts/clear-quality")
+def clear_quality_penalties_api(_=Depends(admin_auth)):
+    """Xoá điểm phạt chất lượng tạm (_OUTCOMES) trong RAM mà giữ nguyên toàn bộ cooldown hạn mức 24h."""
+    cleared = store.clear_quality_penalties()
+    log.info("🧹 [Clear Quality] Đã giải phóng điểm phạt chất lượng cho %d tài khoản (giữ nguyên cooldown 24h)", cleared)
+    return {"ok": True, "cleared_count": cleared, "alive_count": store.get_alive_accounts_count()}
+
+
 # ---------- Reset Muse (Settings -> Data controls -> Reset Muse -> nhập 'Muse' -> Reset) ----------
 _RESET_MUSE_JOB: dict = {
     "running": False,
@@ -4601,10 +4658,13 @@ def _claim_shopee_jobs_pg(
     all_products: list[dict] = []
     total_bl = 0
     total_marked_failed = 0
-    try:
-        conn = _shopee_db_connect(server_url)
-    except Exception:
+    if _should_use_master_http_db(server_url):
         conn = None
+    else:
+        try:
+            conn = _shopee_db_connect(server_url)
+        except Exception:
+            conn = None
 
     if conn is None:
         # Máy trạm qua Cloudflare (https://db.aptm.io.vn) không mở TCP 5432 -> dùng HTTP API /api/thinaptm/claim-jobs-filtered
@@ -4749,6 +4809,77 @@ def _claim_shopee_jobs_pg(
     return all_products, total_bl
 
 
+def _should_use_master_http_db(server_url: str | None = None) -> bool:
+    """True nếu máy không đặt SHOPEE_DB_HOST cục bộ và server_url đi qua domain HTTP Cloudflare (vd https://db.aptm.io.vn).
+    Áp dụng cho MỌI máy (kể cả máy lẻ dùng acc Muse riêng lẫn máy trạm Hub) — không phụ thuộc IP LAN hay CT2A,
+    bỏ qua bước chờ timeout 2s vào 127.0.0.1:5432."""
+    if os.environ.get("SHOPEE_DB_HOST", "").strip():
+        return False
+    raw = str(server_url or "").strip()
+    if not raw:
+        return True
+    try:
+        import urllib.parse
+        parsed = urllib.parse.urlsplit(raw if "://" in raw else f"http://{raw}")
+        phost = (parsed.hostname or "").strip().lower()
+        return (not phost) or phost.endswith(".aptm.io.vn") or phost == "100.79.170.67"
+    except Exception:
+        return False
+
+
+def _master_shopee_v2_request(
+    server_url: str | None,
+    api_key: str | None,
+    path: str,
+    payload: dict | None = None,
+    method: str = "POST",
+    timeout: float = 25.0,
+) -> dict:
+    """Gọi thẳng HTTP API Vòng 2 trên máy chủ Database Master (https://db.aptm.io.vn/api/thinaptm/v2/*).
+    Hoạt động độc lập hoàn toàn ở mọi nơi qua Internet, không phụ thuộc IP LAN hay CT2A."""
+    import urllib.error
+    import urllib.request
+
+    cfg_s = _get_shopee_settings()
+    api_base = shopee_engine._normalize_db_server_url(
+        server_url or cfg_s.get("sv_server_url") or shopee_engine._env_server_url()
+    ).rstrip("/")
+    key = (api_key or cfg_s.get("sv_api_key") or shopee_engine._env_api_key() or "").strip()
+    headers = {
+        "User-Agent": "MuseAI/1.0",
+    }
+    if key:
+        headers["X-API-Key"] = key
+    data = None
+    if method.upper() != "GET":
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(payload or {}).encode("utf-8")
+
+    req_http = urllib.request.Request(
+        f"{api_base}{path}",
+        data=data,
+        headers=headers,
+        method=method.upper(),
+    )
+    try:
+        with urllib.request.urlopen(req_http, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="replace")) or {}
+    except urllib.error.HTTPError as he:
+        err_body = ""
+        try:
+            raw = he.read().decode("utf-8", errors="replace")
+            jd = json.loads(raw) if raw.strip().startswith("{") else {}
+            err_body = str(jd.get("error") or jd.get("detail") or raw[:200]).strip()
+        except Exception:
+            err_body = f"HTTP {he.code}"
+        if he.code == 404:
+            raise RuntimeError(
+                f"Máy chủ DB Master ({api_base}) chưa bật API Vòng 2 ({path} -> HTTP 404). "
+                f"Hãy gắn root/deploy/master_db_v2_routes.js vào server :3000 trên máy Master."
+            ) from he
+        raise RuntimeError(f"{api_base}{path} trả HTTP {he.code}: {err_body}") from he
+
+
 def _claim_shopee_jobs_v2_pg(
     server_url: str,
     client_id: str,
@@ -4760,12 +4891,98 @@ def _claim_shopee_jobs_v2_pg(
     min_price: float,
     max_price: float | None,
     target_round: int = 2,
+    api_key: str = "",
 ) -> tuple[list[dict], int]:
-    """Claim lô sản phẩm Vòng 2 (nhân bản SP ngon đã completed ở Vòng 1, hoa hồng > 0) trực tiếp trên PostgreSQL.
-    Tuyệt đối KHÔNG đụng vào hàng đợi pending/processing của Vòng 1."""
+    """Claim lô sản phẩm Vòng 2 (nhân bản SP ngon đã completed ở Vòng 1, hoa hồng > 0).
+    Ưu tiên gọi trực tiếp HTTP API máy chủ DB Master (https://db.aptm.io.vn/api/thinaptm/v2/claim) khi chạy qua Internet
+    (độc lập hoàn toàn với CT2A & IP LAN), hoặc nối PostgreSQL trực tiếp nếu máy có SHOPEE_DB_HOST cục bộ."""
+    rnd = max(2, int(target_round or 2))
+
+    def _row_to_prod(r: dict) -> dict:
+        return {
+            "item_id": int(r["item_id"]) if r.get("item_id") is not None else 0,
+            "shop_id": int(r["shop_id"]) if r.get("shop_id") is not None else 0,
+            "name": r.get("name") or "",
+            "price": float(r["price"]) if r.get("price") is not None else 0.0,
+            "sold": int(r["sold"] or 0),
+            "rating": float(r["rating"]) if r.get("rating") is not None else 0.0,
+            "image_url": r.get("image_url") or "",
+            "product_url": r.get("product_url") or "",
+            "commission_rate": float(r["commission_rate"]) if r.get("commission_rate") is not None else 0.0,
+            "market": r.get("market") or market,
+            "monthly_sold": int(r["monthly_sold"]) if r.get("monthly_sold") is not None else None,
+            "video_round": rnd,
+        }
+
+    def _claim_via_master_http() -> tuple[list[dict], int]:
+        out_products: list[dict] = []
+        out_bl = 0
+        for pass_idx in range(3):
+            remain = max(1, int(limit) - len(out_products))
+            body = _master_shopee_v2_request(
+                server_url,
+                api_key,
+                "/api/thinaptm/v2/claim",
+                {
+                    "client_id": client_id,
+                    "market": market,
+                    "limit": remain,
+                    "sort_by": sort_by,
+                    "min_item_id": int(min_item_id),
+                    "min_sold": int(min_sold),
+                    "min_price": float(min_price),
+                    "max_price": float(max_price) if max_price is not None else None,
+                    "target_round": rnd,
+                    "include_existing": (pass_idx == 0),
+                },
+                method="POST",
+                timeout=25.0,
+            )
+            rows = body.get("products") or []
+            picked_new = int(body.get("picked_new") or 0)
+            raw_batch = [_row_to_prod(r) for r in rows]
+            clean_batch, bl_cnt, rejected = shopee_engine.normalize_and_filter_products(
+                raw_batch,
+                min_item_id=min_item_id,
+                min_commission=0.0,
+                min_sold=min_sold,
+                min_monthly_sold=0,
+                min_price=min_price,
+                max_price=max_price,
+                return_rejected=True,
+            )
+            for p in clean_batch:
+                p["video_round"] = rnd
+            out_products.extend(clean_batch)
+            out_bl += bl_cnt
+            if rejected:
+                rej_ids = [int(rj["item_id"]) for rj in rejected if str(rj.get("item_id") or "").isdigit()]
+                if rej_ids:
+                    def _skip_bg(ids=rej_ids):
+                        try:
+                            _master_shopee_v2_request(
+                                server_url,
+                                api_key,
+                                "/api/thinaptm/v2/skip-blacklist",
+                                {"client_id": client_id, "item_ids": ids, "target_round": rnd},
+                                method="POST",
+                                timeout=12.0,
+                            )
+                        except Exception:
+                            pass
+                    threading.Thread(target=_skip_bg, daemon=True, name="bl-skip-v2-http").start()
+            if out_products or (picked_new == 0 and (pass_idx > 0 or not rows)):
+                break
+        return out_products, out_bl
+
+    if _should_use_master_http_db(server_url):
+        try:
+            return _claim_via_master_http()
+        except Exception as http_exc:
+            raise HTTPException(503, f"Lỗi nhận SP Vòng {rnd} (PH_V2) từ DB Master: {http_exc}")
+
     import psycopg2.extras
 
-    rnd = max(2, int(target_round or 2))
     prev_rnd = rnd - 1
     proc_status = f"processing_v{rnd}"
     cols = (
@@ -4797,29 +5014,16 @@ def _claim_shopee_jobs_v2_pg(
     else:
         order_sql = "monthly_sold DESC NULLS LAST, sold DESC, commission_rate DESC"
 
-    def _row_to_prod(r: dict) -> dict:
-        return {
-            "item_id": int(r["item_id"]) if r.get("item_id") is not None else 0,
-            "shop_id": int(r["shop_id"]) if r.get("shop_id") is not None else 0,
-            "name": r.get("name") or "",
-            "price": float(r["price"]) if r.get("price") is not None else 0.0,
-            "sold": int(r["sold"] or 0),
-            "rating": float(r["rating"]) if r.get("rating") is not None else 0.0,
-            "image_url": r.get("image_url") or "",
-            "product_url": r.get("product_url") or "",
-            "commission_rate": float(r["commission_rate"]) if r.get("commission_rate") is not None else 0.0,
-            "market": r.get("market") or market,
-            "monthly_sold": int(r["monthly_sold"]) if r.get("monthly_sold") is not None else None,
-            "video_round": rnd,
-        }
-
     try:
         conn = _shopee_db_connect(server_url)
     except Exception as exc:
-        raise HTTPException(
-            503,
-            f"Chế độ Vòng {rnd} (PH_V2) cần kết nối trực tiếp PostgreSQL ({os.environ.get('SHOPEE_DB_HOST', '192.168.1.81')}:5432): {exc}",
-        )
+        try:
+            return _claim_via_master_http()
+        except Exception as http_exc:
+            raise HTTPException(
+                503,
+                f"Chế độ Vòng {rnd} (PH_V2) lỗi cả DB Master HTTP ({http_exc}) lẫn PostgreSQL ({exc})",
+            )
 
     all_products: list[dict] = []
     total_bl = 0
@@ -4993,6 +5197,7 @@ def claim_shopee_jobs(req: dict):
                 min_price=min_price,
                 max_price=max_price,
                 target_round=2,
+                api_key=api_key,
             )
             return {
                 "success": True,
@@ -5017,6 +5222,7 @@ def claim_shopee_jobs(req: dict):
                 min_price=min_price,
                 max_price=max_price,
                 target_round=2,
+                api_key=api_key,
             )
             return {
                 "success": True,
@@ -5053,22 +5259,37 @@ def release_shopee_jobs(req: dict):
     try:
         released = shopee_engine.release_stuck_jobs(server_url, api_key, client_id)
         released_v2 = 0
-        try:
-            conn = _shopee_db_connect(server_url)
+        if _should_use_master_http_db(server_url):
             try:
-                cur = conn.cursor()
-                cur.execute(
-                    "UPDATE shopee_products "
-                    "SET video_status = 'completed', video_round = 1, claimed_by = NULL, claimed_at = NULL "
-                    "WHERE video_status = 'processing_v2' AND claimed_by = %s",
-                    (client_id,),
+                body_rel = _master_shopee_v2_request(
+                    server_url, api_key, "/api/thinaptm/v2/release", {"client_id": client_id}, method="POST", timeout=12.0
                 )
-                released_v2 = cur.rowcount or 0
-                conn.commit()
-            finally:
-                conn.close()
-        except Exception:
-            pass
+                released_v2 = int(body_rel.get("released_v2") or 0)
+            except Exception:
+                pass
+        else:
+            try:
+                conn = _shopee_db_connect(server_url)
+                try:
+                    cur = conn.cursor()
+                    cur.execute(
+                        "UPDATE shopee_products "
+                        "SET video_status = 'completed', video_round = 1, claimed_by = NULL, claimed_at = NULL "
+                        "WHERE video_status = 'processing_v2' AND claimed_by = %s",
+                        (client_id,),
+                    )
+                    released_v2 = cur.rowcount or 0
+                    conn.commit()
+                finally:
+                    conn.close()
+            except Exception:
+                try:
+                    body_rel = _master_shopee_v2_request(
+                        server_url, api_key, "/api/thinaptm/v2/release", {"client_id": client_id}, method="POST", timeout=12.0
+                    )
+                    released_v2 = int(body_rel.get("released_v2") or 0)
+                except Exception:
+                    pass
         return {"success": True, "released": released + released_v2, "released_v1": released, "released_v2": released_v2}
     except Exception as e:
         raise HTTPException(500, f"Lỗi giải phóng SP: {e}")
@@ -5092,12 +5313,39 @@ def _complete_shopee_job_v2_pg(
     video_path: str | None,
     video_round: int,
     requeue_to_v2: bool,
+    api_key: str = "",
 ) -> bool:
-    """Cập nhật trạng thái hoàn tất/thất bại cho SP Vòng 2+ trực tiếp trên PostgreSQL (giữ nguyên trạng thái V1)."""
+    """Cập nhật trạng thái hoàn tất/thất bại cho SP Vòng 2+ qua HTTP API máy chủ DB Master (https://db.aptm.io.vn)
+    hoặc trực tiếp trên PostgreSQL nếu máy có SHOPEE_DB_HOST cục bộ (giữ nguyên trạng thái V1)."""
     if not str(item_id or "").strip().isdigit():
         return False
     iid = int(str(item_id).strip())
     rnd = max(2, int(video_round or 2))
+
+    def _complete_via_master_http() -> bool:
+        body = _master_shopee_v2_request(
+            server_url,
+            api_key,
+            "/api/thinaptm/v2/complete",
+            {
+                "item_id": str(iid),
+                "status": status,
+                "video_path": video_path,
+                "video_round": rnd,
+                "requeue_to_v2": bool(requeue_to_v2),
+            },
+            method="POST",
+            timeout=15.0,
+        )
+        return bool(body.get("success"))
+
+    if _should_use_master_http_db(server_url):
+        try:
+            return _complete_via_master_http()
+        except Exception as http_exc:
+            log.warning("Báo cáo complete-job V%d qua DB Master HTTP thất bại (item_id=%s): %s", rnd, item_id, http_exc)
+            return False
+
     try:
         conn = _shopee_db_connect(server_url)
         try:
@@ -5134,8 +5382,11 @@ def _complete_shopee_job_v2_pg(
         finally:
             conn.close()
     except Exception as exc:
-        log.warning("Báo cáo complete-job V%d thất bại (item_id=%s, status=%s): %s", rnd, item_id, status, exc)
-        return False
+        try:
+            return _complete_via_master_http()
+        except Exception as http_exc:
+            log.warning("Báo cáo complete-job V%d thất bại cả PG (%s) lẫn DB Master HTTP (%s) cho item_id=%s", rnd, exc, http_exc, item_id)
+            return False
 
 
 def _complete_shopee_job_sync(req: dict) -> dict:
@@ -5178,6 +5429,7 @@ def _complete_shopee_job_sync(req: dict) -> dict:
             video_path,
             video_round=video_round,
             requeue_to_v2=(status == "pending"),
+            api_key=api_key,
         )
         return {"success": res, "requeued": requeued, "auto_blacklisted": auto_blacklisted, "video_round": video_round}
 
@@ -5568,14 +5820,18 @@ def shopee_capacity(mode: str = "manual", requested: int = 0, reset: bool = Fals
 def reclaim_stale_processing(hours: float = 24.0, market: str = "PH") -> int:
     """Trả về `pending` các SP kẹt ở `processing` quá `hours` giờ (máy đã tắt/hỏng không báo lại). Ghi danh sách vào
     data/backups/stale_processing_<giờ>.json trước khi sửa. Nhiều máy cùng chạy không sao (câu lệnh lặp lại được)."""
-    try:
-        conn = _shopee_db_connect()
-    except Exception:
+    cfg_s = _get_shopee_settings()
+    srv_url = cfg_s.get("sv_server_url") or shopee_engine._env_server_url()
+    if _should_use_master_http_db(srv_url):
         conn = None
+    else:
+        try:
+            conn = _shopee_db_connect(srv_url)
+        except Exception:
+            conn = None
     if conn is None:
         import urllib.request
-        cfg_s = _get_shopee_settings()
-        api_base = shopee_engine._normalize_db_server_url(cfg_s.get("sv_server_url") or shopee_engine._env_server_url()).rstrip("/")
+        api_base = shopee_engine._normalize_db_server_url(srv_url).rstrip("/")
         api_key = cfg_s.get("sv_api_key") or shopee_engine._env_api_key()
         req_http = urllib.request.Request(
             f"{api_base}/api/thinaptm/reclaim-stale",
@@ -5585,13 +5841,27 @@ def reclaim_stale_processing(hours: float = 24.0, market: str = "PH") -> int:
         )
         with urllib.request.urlopen(req_http, timeout=20) as resp:
             body = json.loads(resp.read().decode("utf-8", errors="replace"))
-        rows = body.get("rows") or []
+        rows = list(body.get("rows") or [])
+        reclaimed_total = int(body.get("reclaimed") or 0)
+        try:
+            v2_body = _master_shopee_v2_request(
+                srv_url,
+                api_key,
+                "/api/thinaptm/v2/reclaim-stale",
+                {"hours": float(hours), "market": str(market).upper()},
+                method="POST",
+                timeout=15.0,
+            )
+            reclaimed_total += int(v2_body.get("reclaimed_v2") or 0)
+            rows.extend(v2_body.get("rows") or [])
+        except Exception:
+            pass
         if rows:
             bdir = os.path.join(CFG.data_dir, "backups")
             os.makedirs(bdir, exist_ok=True)
             with open(os.path.join(bdir, f"stale_processing_{time.strftime('%Y%m%d-%H%M%S')}.json"), "w", encoding="utf-8") as f:
                 json.dump(rows, f)
-        return int(body.get("reclaimed") or 0)
+        return reclaimed_total
     try:
         cur = conn.cursor()
         cur.execute("SELECT item_id, claimed_by, claimed_at FROM shopee_products WHERE market = %s AND video_status = 'processing' "
@@ -5656,31 +5926,55 @@ def shopee_job_status(req: dict):
     if not item_id.isdigit():
         return {"skip": False, "reason": "item_id không phải số"}
     row = None
-    try:
-        conn = _shopee_db_connect()
+    srv_url = cfg.get("sv_server_url") or shopee_engine._env_server_url()
+    api_key = cfg.get("sv_api_key") or shopee_engine._env_api_key()
+    if target_round >= 2 and _should_use_master_http_db(srv_url):
         try:
-            cur = conn.cursor()
-            cur.execute("SELECT claimed_by, video_status, COALESCE(video_round, 1) FROM shopee_products WHERE item_id = %s", (int(item_id),))
-            row = cur.fetchone()
-        finally:
-            conn.close()
-    except Exception:
-        try:
-            import urllib.request
-            api_base = shopee_engine._normalize_db_server_url(cfg.get("sv_server_url") or shopee_engine._env_server_url()).rstrip("/")
-            api_key = cfg.get("sv_api_key") or shopee_engine._env_api_key()
-            req_http = urllib.request.Request(
-                f"{api_base}/api/thinaptm/job-status/{item_id}",
-                headers={"X-API-Key": api_key, "User-Agent": "MuseAI/1.0"},
-                method="GET",
-            )
-            with urllib.request.urlopen(req_http, timeout=6) as resp:
-                body = json.loads(resp.read().decode("utf-8", errors="replace"))
+            body = _master_shopee_v2_request(srv_url, api_key, f"/api/thinaptm/v2/job-status/{item_id}", method="GET", timeout=6.0)
             if body.get("found"):
                 row = (body.get("claimed_by") or "", body.get("video_status") or "", int(body.get("video_round") or 1))
-        except Exception as exc:
-            log.warning("Không kiểm tra được trạng thái SP %s trên Database: %s", item_id, exc)
-            return {"skip": False, "reason": f"không kiểm tra được Database: {exc}"}
+            else:
+                return {"skip": False, "reason": "SP không có trong Database"}
+        except Exception:
+            row = None
+    if row is None:
+        if not _should_use_master_http_db(srv_url):
+            try:
+                conn = _shopee_db_connect(srv_url)
+                try:
+                    cur = conn.cursor()
+                    cur.execute("SELECT claimed_by, video_status, COALESCE(video_round, 1) FROM shopee_products WHERE item_id = %s", (int(item_id),))
+                    row = cur.fetchone()
+                finally:
+                    conn.close()
+            except Exception:
+                row = None
+        if row is None:
+            master_v2_ok = False
+            if target_round >= 2:
+                try:
+                    body = _master_shopee_v2_request(srv_url, api_key, f"/api/thinaptm/v2/job-status/{item_id}", method="GET", timeout=6.0)
+                    master_v2_ok = True
+                    if body.get("found"):
+                        row = (body.get("claimed_by") or "", body.get("video_status") or "", int(body.get("video_round") or 1))
+                except Exception:
+                    master_v2_ok = False
+            if not master_v2_ok:
+                try:
+                    import urllib.request
+                    api_base = shopee_engine._normalize_db_server_url(srv_url).rstrip("/")
+                    req_http = urllib.request.Request(
+                        f"{api_base}/api/thinaptm/job-status/{item_id}",
+                        headers={"X-API-Key": api_key, "User-Agent": "MuseAI/1.0"},
+                        method="GET",
+                    )
+                    with urllib.request.urlopen(req_http, timeout=6) as resp:
+                        body = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    if body.get("found"):
+                        row = (body.get("claimed_by") or "", body.get("video_status") or "", int(body.get("video_round") or 1))
+                except Exception as exc:
+                    log.warning("Không kiểm tra được trạng thái SP %s trên Database: %s", item_id, exc)
+                    return {"skip": False, "reason": f"không kiểm tra được Database: {exc}"}
     if not row:
         return {"skip": False, "reason": "SP không có trong Database"}
     owner, status = str(row[0] or ""), str(row[1] or "")
@@ -6309,24 +6603,26 @@ def query_shopee_db_images(item_ids: list[str], market: str = "PH") -> dict[str,
             if clean_img:
                 results[iid] = clean_img
 
-    try:
-        import psycopg2.extras
-        conn = _shopee_db_connect()
+    cfg_s = _get_shopee_settings()
+    srv_url = cfg_s.get("sv_server_url") or shopee_engine._env_server_url()
+    if not _should_use_master_http_db(srv_url):
         try:
-            cur = conn.cursor(cursor_factory=psycopg2.extras.DictCursor)
-            cur.execute("SELECT item_id, image_url, market FROM shopee_products WHERE item_id = ANY(%s);", (num_ids,))
-            _collect_rows([dict(r) for r in cur.fetchall()])
-            cur.close()
-        finally:
-            conn.close()
-        return results
-    except Exception:
-        pass
+            import psycopg2.extras
+            conn = _shopee_db_connect(srv_url)
+            try:
+                cur = conn.cursor(cursor_factory=psycopg2.extras.DictCursor)
+                cur.execute("SELECT item_id, image_url, market FROM shopee_products WHERE item_id = ANY(%s);", (num_ids,))
+                _collect_rows([dict(r) for r in cur.fetchall()])
+                cur.close()
+            finally:
+                conn.close()
+            return results
+        except Exception:
+            pass
 
     try:
         import urllib.request
-        cfg_s = _get_shopee_settings()
-        api_base = shopee_engine._normalize_db_server_url(cfg_s.get("sv_server_url") or shopee_engine._env_server_url()).rstrip("/")
+        api_base = shopee_engine._normalize_db_server_url(srv_url).rstrip("/")
         api_key = cfg_s.get("sv_api_key") or shopee_engine._env_api_key()
         req_http = urllib.request.Request(
             f"{api_base}/api/products/images",
@@ -6818,33 +7114,38 @@ def filter_shopee_violations(req: dict):
         api_key = req.get("api_key") or cfg.get("sv_api_key") or shopee_engine.DEFAULT_API_KEY
         client_id = req.get("client_id") or cfg.get("sv_client_id") or shopee_engine.DEFAULT_CLIENT_ID
         if server_url:
-            try:
-                conn = _shopee_db_connect(server_url)
+            pg_done = False
+            if not _should_use_master_http_db(server_url):
                 try:
-                    cur = conn.cursor()
-                    if db_fail_ids:
-                        cur.execute(
-                            "UPDATE shopee_products "
-                            "SET video_status = 'failed', "
-                            "    created_by_tool = COALESCE(created_by_tool, 'museai'), "
-                            "    video_updated_at = NOW() "
-                            "WHERE item_id = ANY(%s) AND video_status = 'processing' AND claimed_by = %s",
-                            [db_fail_ids, client_id],
-                        )
-                        marked_db += cur.rowcount or 0
-                    if db_fail_v2_ids:
-                        cur.execute(
-                            "UPDATE shopee_products "
-                            "SET video_status = 'completed', video_round = -1, "
-                            "    claimed_by = NULL, claimed_at = NULL "
-                            "WHERE item_id = ANY(%s) AND video_status = 'processing_v2' AND claimed_by = %s",
-                            [db_fail_v2_ids, client_id],
-                        )
-                        marked_db += cur.rowcount or 0
-                    conn.commit()
-                finally:
-                    conn.close()
-            except Exception:
+                    conn = _shopee_db_connect(server_url)
+                    try:
+                        cur = conn.cursor()
+                        if db_fail_ids:
+                            cur.execute(
+                                "UPDATE shopee_products "
+                                "SET video_status = 'failed', "
+                                "    created_by_tool = COALESCE(created_by_tool, 'museai'), "
+                                "    video_updated_at = NOW() "
+                                "WHERE item_id = ANY(%s) AND video_status = 'processing' AND claimed_by = %s",
+                                [db_fail_ids, client_id],
+                            )
+                            marked_db += cur.rowcount or 0
+                        if db_fail_v2_ids:
+                            cur.execute(
+                                "UPDATE shopee_products "
+                                "SET video_status = 'completed', video_round = -1, "
+                                "    claimed_by = NULL, claimed_at = NULL "
+                                "WHERE item_id = ANY(%s) AND video_status = 'processing_v2' AND claimed_by = %s",
+                                [db_fail_v2_ids, client_id],
+                            )
+                            marked_db += cur.rowcount or 0
+                        conn.commit()
+                        pg_done = True
+                    finally:
+                        conn.close()
+                except Exception:
+                    pg_done = False
+            if not pg_done:
                 if api_key and db_fail_ids:
                     threading.Thread(
                         target=shopee_engine.mark_blacklisted_jobs_failed,
@@ -6852,6 +7153,20 @@ def filter_shopee_violations(req: dict):
                         daemon=True,
                         name="bl-filter-fail",
                     ).start()
+                if db_fail_v2_ids:
+                    def _relay_v2_bl(ids_v2=list(db_fail_v2_ids), cid=client_id, srv=server_url, key=api_key):
+                        try:
+                            _master_shopee_v2_request(
+                                srv,
+                                key,
+                                "/api/thinaptm/v2/skip-blacklist",
+                                {"item_ids": ids_v2, "client_id": cid, "target_round": 2},
+                                method="POST",
+                                timeout=12.0,
+                            )
+                        except Exception:
+                            pass
+                    threading.Thread(target=_relay_v2_bl, daemon=True, name="bl-filter-v2-http").start()
 
     return {
         "success": True,

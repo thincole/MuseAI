@@ -1373,6 +1373,7 @@ def start_managed_openvpn(
                 "started_at": first["started_at"],
                 "updated_at": int(time.time()),
             }
+        clear_unhealthy_proxies()
     finally:
         with _hma_lock:
             _ovpn_starting = False
@@ -1691,24 +1692,102 @@ def register_vpn_reconnect_callback(fn) -> None:
         _vpn_reconnect_callbacks.append(fn)
 
 
+_BAD_PROXIES_LOCK = threading.Lock()
+_BAD_PROXIES_UNTIL: dict[str, float] = {}
+
+
+def _norm_proxy_quarantine_key(proxy_str: str | None) -> str:
+    s = (proxy_str or "").strip()
+    if not s:
+        return ""
+    for pref in ("http://", "https://", "socks5://", "socks5h://"):
+        if s.lower().startswith(pref):
+            s = s[len(pref):]
+            break
+    return s.rstrip("/").lower()
+
+
+def mark_proxy_unhealthy(proxy_str: str | None, seconds: float = 90.0) -> None:
+    """Cách ly tạm cổng/proxy lỗi SSL hoặc đứt tunnel để _resolve_noise_proxy né ngay sang tunnel sống."""
+    key = _norm_proxy_quarantine_key(proxy_str)
+    if not key:
+        return
+    until = time.monotonic() + max(10.0, float(seconds or 90.0))
+    with _BAD_PROXIES_LOCK:
+        prev = _BAD_PROXIES_UNTIL.get(key, 0.0)
+        if until > prev:
+            _BAD_PROXIES_UNTIL[key] = until
+
+
+def mark_proxy_healthy(proxy_str: str | None) -> None:
+    key = _norm_proxy_quarantine_key(proxy_str)
+    if not key:
+        return
+    with _BAD_PROXIES_LOCK:
+        _BAD_PROXIES_UNTIL.pop(key, None)
+
+
+def clear_unhealthy_proxies() -> None:
+    with _BAD_PROXIES_LOCK:
+        _BAD_PROXIES_UNTIL.clear()
+
+
+def filter_healthy_proxies(proxies: list[str], exclude: str | None = None) -> list[str]:
+    """Lọc bỏ các proxy/tunnel đang bị cách ly lỗi TLS; chỉ fallback về đủ danh sách nếu tất cả đều đang bị đánh dấu."""
+    if not proxies:
+        return []
+    now_m = time.monotonic()
+    ex_key = _norm_proxy_quarantine_key(exclude)
+    with _BAD_PROXIES_LOCK:
+        expired = [k for k, u in _BAD_PROXIES_UNTIL.items() if u <= now_m]
+        for k in expired:
+            _BAD_PROXIES_UNTIL.pop(k, None)
+        bad_keys = set(_BAD_PROXIES_UNTIL.keys())
+    healthy = [
+        p for p in proxies
+        if _norm_proxy_quarantine_key(p) not in bad_keys
+        and (not ex_key or _norm_proxy_quarantine_key(p) != ex_key)
+    ]
+    if healthy:
+        return healthy
+    if ex_key:
+        non_ex = [p for p in proxies if _norm_proxy_quarantine_key(p) != ex_key]
+        if non_ex:
+            return non_ex
+    return list(proxies)
+
+
 def _probe_local_proxy_tunnel(port: int, timeout: float = 5.0) -> bool:
-    """Thử mở TCP CONNECT qua cầu nối 127.0.0.1:<port> tới 1.1.1.1:443 / 8.8.8.8:443 để phát hiện tunnel ovpn-dco kẹt ngầm."""
+    """Thử mở TCP CONNECT + bắt tay TLS thật qua cầu nối 127.0.0.1:<port> tới 1.1.1.1:443 / 8.8.8.8:443
+    để phát hiện cả tunnel ovpn-dco kẹt TCP lẫn chết TLS ngầm (SSL_ERROR_SYSCALL)."""
     import socket
-    for target in ("1.1.1.1:443", "8.8.8.8:443"):
+    import ssl
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    for host in ("1.1.1.1", "8.8.8.8"):
+        target = f"{host}:443"
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         s.settimeout(timeout)
+        tls_sock = None
         try:
             s.connect(("127.0.0.1", int(port)))
             req = f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode("ascii")
             s.sendall(req)
             resp = s.recv(128)
-            if resp.startswith((b"HTTP/1.1 200", b"HTTP/1.0 200")):
-                return True
-        except OSError:
+            if not resp.startswith((b"HTTP/1.1 200", b"HTTP/1.0 200")):
+                continue
+            tls_sock = ctx.wrap_socket(s, server_hostname=host)
+            tls_sock.do_handshake()
+            return True
+        except (OSError, ssl.SSLError):
             pass
         finally:
             try:
-                s.close()
+                if tls_sock is not None:
+                    tls_sock.close()
+                else:
+                    s.close()
             except OSError:
                 pass
     return False
@@ -1767,10 +1846,16 @@ def _ovpn_liveness_watchdog() -> None:
                 op = t["ovpn_proc"]
                 bp = t["bridge_proc"]
                 port = t["port"]
+                px_local = f"127.0.0.1:{port}" if port > 0 else ""
                 if op is None or op.poll() is not None or bp is None or bp.poll() is not None or port <= 0:
+                    if px_local:
+                        mark_proxy_unhealthy(px_local, seconds=120.0)
                     dead.append(f"{t['code']}:{port}(proc-dead)")
                 elif not _probe_local_proxy_tunnel(port, timeout=5.0):
-                    dead.append(f"{t['code']}:{port}(timeout)")
+                    mark_proxy_unhealthy(px_local, seconds=90.0)
+                    dead.append(f"{t['code']}:{port}(tls-fail)")
+                else:
+                    mark_proxy_healthy(px_local)
             if not dead:
                 fail_streak = 0
                 continue

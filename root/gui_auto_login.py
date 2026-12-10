@@ -447,25 +447,37 @@ def pick_worker_proxies(n: int, log=None, source: str = PROXY_SRC_FILE, proxy_fi
 
 
 # ============================================================================
-# NGUỒN ĐỌC OTP THỨ 2: hòm thư tạm https://mail.nguyenmaucole.io.vn/ (cho email @nguyenmaucole.io.vn)
-# Trang này chỉ là giao diện; dữ liệu lấy qua API JSON (không cần mở trình duyệt, không phụ thuộc DongVanFB):
-#   GET https://tempmail-backend.thincole.workers.dev/api/emails?address=<email>  ->  [{id, sender, subject, body_html, received_at}, ...]
+# NGUỒN ĐỌC OTP THỨ 2: hòm thư https://mail.nguyenmaucole.io.vn/
+# Hỗ trợ mọi email đuôi @nguyenmaucole.io.vn, @*.nguyenmaucole.io.vn, @aptm.io.vn, @*.aptm.io.vn
+# Đọc gom qua hòm chung admin@nguyenmaucole.io.vn (tag [email] ở đầu subject, cache 1.5s dùng chung cho đa luồng)
+# kèm dự phòng hòm trực tiếp ?address=<email> khi admin@ bị trôi thư.
+#   GET https://tempmail-backend.thincole.workers.dev/api/emails?address=<email>  ->  [{id, recipient, sender, subject, body_html, received_at}, ...]
 # ============================================================================
 MAILAPI_DOMAIN = "@nguyenmaucole.io.vn"
+MAILAPI_ROOT_DOMAINS = ("nguyenmaucole.io.vn", "aptm.io.vn")
+MAILAPI_ADMIN_INBOX = "admin@nguyenmaucole.io.vn"
 MAILAPI_URL = "https://tempmail-backend.thincole.workers.dev/api/emails?address="
-MAILAPI_ATTEMPTS = 12      # số lần hỏi API
-MAILAPI_INTERVAL = 5       # giây giữa 2 lần hỏi
+MAILAPI_ATTEMPTS = 15      # số lần hỏi API
+MAILAPI_INTERVAL = 3       # giây giữa 2 lần hỏi
+_MAILAPI_ADMIN_LOCK = threading.Lock()
+_MAILAPI_ADMIN_CACHE: tuple[float, list[dict] | None] = (0.0, None)
 
 
 def is_mailapi_email(email: str) -> bool:
-    return str(email or "").strip().lower().endswith(MAILAPI_DOMAIN)
+    em = str(email or "").strip().lower()
+    if "@" not in em:
+        return False
+    dom = em.rsplit("@", 1)[1].strip()
+    return any(dom == root or dom.endswith("." + root) for root in MAILAPI_ROOT_DOMAINS)
 
 
-def mailapi_fetch(email: str, timeout: float = 15.0) -> list[dict] | None:
-    """Danh sách thư của hòm thư (mới nhất trước) hoặc None nếu không gọi được API."""
+def _mailapi_fetch_raw(address: str, timeout: float = 15.0) -> list[dict] | None:
     import urllib.parse
     import urllib.request
-    url = MAILAPI_URL + urllib.parse.quote(email.strip().lower())
+    addr = str(address or "").strip().lower()
+    if not addr:
+        return None
+    url = MAILAPI_URL + urllib.parse.quote(addr)
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -475,15 +487,121 @@ def mailapi_fetch(email: str, timeout: float = 15.0) -> list[dict] | None:
         return None
 
 
+def _mailapi_fetch_admin_cached(timeout: float = 15.0, ttl: float = 1.5, force: bool = False) -> list[dict] | None:
+    """Đọc hòm chung admin@nguyenmaucole.io.vn có cache ngắn 1.5s để 30 luồng không spam trùng cùng 1 giây."""
+    global _MAILAPI_ADMIN_CACHE
+    now = time.monotonic()
+    with _MAILAPI_ADMIN_LOCK:
+        ts, cached = _MAILAPI_ADMIN_CACHE
+        if not force and cached is not None and (now - ts) < ttl:
+            return list(cached)
+    fresh = _mailapi_fetch_raw(MAILAPI_ADMIN_INBOX, timeout=timeout)
+    with _MAILAPI_ADMIN_LOCK:
+        if fresh is not None:
+            _MAILAPI_ADMIN_CACHE = (time.monotonic(), fresh)
+            return list(fresh)
+        ts, cached = _MAILAPI_ADMIN_CACHE
+        if cached is not None and (time.monotonic() - ts) < 15.0:
+            return list(cached)
+    return None
+
+
+def _mailapi_received_ts(mail: dict) -> float | None:
+    """Chuyển received_at (UTC: 'YYYY-MM-DD HH:MM:SS' hoặc ISO-8601) sang Unix epoch."""
+    from datetime import timezone
+    raw = str(mail.get("received_at") or mail.get("created_at") or "").strip()
+    if not raw:
+        return None
+    try:
+        s = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+        dt = datetime.fromisoformat(s.replace(" ", "T") if "T" not in s and len(s) >= 19 else s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _mailapi_belongs_to_email(mail: dict, target_email: str, from_admin: bool) -> bool:
+    """Lọc đúng thư Meta/Muse gửi tới `target_email` trong hòm chung admin@nguyenmaucole.io.vn (an toàn đa luồng)."""
+    if not isinstance(mail, dict):
+        return False
+    target = str(target_email or "").strip().lower()
+    if not target:
+        return False
+    subj = str(mail.get("subject") or "").strip()
+    subj_low = subj.lower()
+    snd_low = str(mail.get("sender") or "").strip().lower()
+    rec_low = str(mail.get("recipient") or "").strip().lower()
+
+    # Bỏ qua thư Shopee / báo lỗi gửi mail lẫn trong hòm admin@
+    if "shopee" in snd_low or "shopee" in subj_low or "delivery status notification" in subj_low:
+        return False
+
+    # Kiểm tra tag [email@domain] ở đầu subject (do tempmail-backend gắn khi gom về admin@)
+    m_tag = re.match(r"^\[([A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+)\]", subj)
+    if m_tag:
+        return m_tag.group(1).strip().lower() == target
+
+    if not from_admin:
+        return True
+
+    if rec_low == target:
+        return True
+    body_low = str(mail.get("body_html") or mail.get("body") or "").lower()
+    return target in subj_low or target in body_low
+
+
+def mailapi_fetch(email: str, timeout: float = 15.0, force_admin: bool = False) -> list[dict] | None:
+    """Lấy danh sách thư mới nhất của `email` từ hòm chung admin@nguyenmaucole.io.vn + dự phòng hòm trực tiếp."""
+    target = str(email or "").strip().lower()
+    if not target:
+        return None
+    admin_raw = _mailapi_fetch_admin_cached(timeout=timeout, force=force_admin)
+    direct_raw = None if target == MAILAPI_ADMIN_INBOX else _mailapi_fetch_raw(target, timeout=timeout)
+    if admin_raw is None and direct_raw is None:
+        return None
+
+    merged: list[dict] = []
+    seen_ids: set[str] = set()
+    for src_list, is_admin in ((admin_raw or [], True), (direct_raw or [], False)):
+        for m in src_list:
+            if not _mailapi_belongs_to_email(m, target, from_admin=is_admin):
+                continue
+            mid = str(m.get("id") or "")
+            if mid and mid in seen_ids:
+                continue
+            if mid:
+                seen_ids.add(mid)
+            merged.append(m)
+
+    def _sort_key(item: dict) -> tuple[float, int]:
+        ts = _mailapi_received_ts(item) or 0.0
+        try:
+            iid = int(item.get("id") or 0)
+        except Exception:  # noqa: BLE001
+            iid = 0
+        return (ts, iid)
+
+    merged.sort(key=_sort_key, reverse=True)
+    return merged
+
+
 def mailapi_extract_otp(mail: dict) -> str | None:
-    """Bóc mã 6 số từ 1 thư (tiêu đề + nội dung), bỏ qua mã màu CSS (#123456) và phần <style>."""
+    """Bóc mã 6 số từ 1 thư (tiêu đề + nội dung), bỏ qua tag [email], mã màu CSS (#123456) và phần <style>."""
     subject = str(mail.get("subject") or "")
+    # Bỏ tiền tố [email@domain] trước khi tìm 6 số để tránh nhận nhầm số trong tên email
+    subject = re.sub(r"^\s*\[[^\]]+\]\s*", "", subject)
     body = str(mail.get("body_html") or mail.get("body") or "")
     body = re.sub(r"(?is)<(style|script)\b.*?</\1>", " ", body)
     body = re.sub(r"(?s)<[^>]+>", " ", body)
     body = re.sub(r"&nbsp;|&#160;", " ", body)
     text = re.sub(r"#[0-9a-fA-F]{3,8}\b", " ", subject + " " + body)
-    m = re.search(r"(?:use\s+code|login\s+code|security\s+code|mã\s+xác\s+nhận|mã|code)\D{0,40}?(\d{6})\b", text, re.IGNORECASE)
+    m = re.search(
+        r"(?:use\s+code|login\s+code|security\s+code|dùng\s+mã|mã\s+xác\s+nhận|mã|code)\D{0,40}?(\d{6})\b",
+        text,
+        re.IGNORECASE,
+    )
     if not m:
         m = re.search(r"(?<!\d)(\d{6})(?!\d)", text)
     return m.group(1) if m else None
@@ -986,7 +1104,7 @@ class LoginWorker(threading.Thread):
                 fport = pm.start_local_forwarder(self.proxy_str)
                 co.set_argument(f"--proxy-server=http://127.0.0.1:{fport}")
                 # Trang đọc hòm thư đi thẳng, không qua proxy: nhanh và tránh proxy chặn làm không đọc được OTP
-                co.set_argument("--proxy-bypass-list=dongvanfb.net;*.dongvanfb.net;smail1s.com;*.smail1s.com;tempmail.plus;*.tempmail.plus;tuan89.site;*.tuan89.site;lay2fa.xyz;*.lay2fa.xyz;nguyenmaucole.io.vn;*.nguyenmaucole.io.vn;monteam.net;*.monteam.net;23.172.120.194;localhost;127.0.0.1")
+                co.set_argument("--proxy-bypass-list=dongvanfb.net;*.dongvanfb.net;smail1s.com;*.smail1s.com;tempmail.plus;*.tempmail.plus;tuan89.site;*.tuan89.site;lay2fa.xyz;*.lay2fa.xyz;nguyenmaucole.io.vn;*.nguyenmaucole.io.vn;aptm.io.vn;*.aptm.io.vn;tempmail-backend.thincole.workers.dev;monteam.net;*.monteam.net;23.172.120.194;localhost;127.0.0.1")
             except Exception as exc:  # noqa: BLE001
                 self.controller.log(f"[Luồng {self.worker_id}] Không bật được proxy ({exc}) -> chạy IP thật")
         if prof:
@@ -1655,22 +1773,35 @@ class LoginWorker(threading.Thread):
         return None
 
     def _otp_from_mailapi(self, row_idx: int, email: str, seen: set[str] | None) -> str | None:
-        """Hỏi API hòm thư tạm mỗi MAILAPI_INTERVAL giây (tối đa MAILAPI_ATTEMPTS lần), chỉ nhận thư MỚI có mã 6 số."""
-        self.controller.log(f"[Luồng {self.worker_id}] [{email}] Đọc OTP qua mail.nguyenmaucole.io.vn (API)...")
+        """Hỏi API mail.nguyenmaucole.io.vn (hòm chung admin@nguyenmaucole.io.vn + dự phòng hòm trực tiếp), chỉ nhận thư MỚI của đúng email."""
+        self.controller.log(f"[Luồng {self.worker_id}] [{email}] Đọc OTP từ admin@nguyenmaucole.io.vn (mail.nguyenmaucole.io.vn)...")
+        used = self.controller.used_otps(email)
+        not_before_dt = getattr(self, "_otp_not_before", None)
+        min_ts = (not_before_dt.timestamp() - 30.0) if not_before_dt is not None else (time.time() - 360.0)
         for attempt in range(1, MAILAPI_ATTEMPTS + 1):
             if not self.controller.is_running:
                 return None
             self.controller.update_status(row_idx, f"Đang lấy OTP mail.nguyenmaucole (lần {attempt}/{MAILAPI_ATTEMPTS})...", "#fbbf24")
             mails = mailapi_fetch(email)
             if mails is None:
-                self.controller.log(f"[Luồng {self.worker_id}] [{email}] Không gọi được API hòm thư (lần {attempt}), thử lại...")
+                self.controller.log(f"[Luồng {self.worker_id}] [{email}] Không gọi được API mail.nguyenmaucole (lần {attempt}), thử lại...")
             else:
                 for mail in mails:               # mới nhất trước
-                    if seen is not None and str(mail.get("id")) in seen:
+                    mid = str(mail.get("id") or "")
+                    if seen is not None and mid and mid in seen:
+                        continue
+                    mts = _mailapi_received_ts(mail)
+                    if mts is not None and mts < min_ts:
                         continue
                     code = mailapi_extract_otp(mail)
-                    if code:
-                        return code
+                    if not code:
+                        continue
+                    # Meta thường gửi lại ĐÚNG mã 6 số cũ trong cửa sổ 10-15 phút:
+                    # nếu đã có snapshot ID (`seen is not None`) và thư có ID mới thì nhận ngay;
+                    # chỉ lọc theo `used` khi không chụp được snapshot ID ban đầu.
+                    if seen is None and code in used:
+                        continue
+                    return code
             time.sleep(MAILAPI_INTERVAL)
         return None
 

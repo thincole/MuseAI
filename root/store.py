@@ -1090,7 +1090,19 @@ class Store:
             self._QUOTA_STREAK.pop(aid, None)
             self._COOLDOWN_UNTIL.pop(aid, None)
             self._LAST_FAIL_TS.pop(aid, None)
+            self._OUTCOMES.pop(aid, None)
+            self._OUTCOME_TS.pop(aid, None)
             self._COND.notify_all()
+
+    def clear_quality_penalties(self) -> int:
+        """Xoá điểm phạt chất lượng tạm trong RAM (_OUTCOMES) mà KHÔNG đụng vào cooldown hạn mức 24h (_COOLDOWN_UNTIL)."""
+        with self._COND:
+            cleared = len(self._OUTCOMES)
+            self._OUTCOMES.clear()
+            self._OUTCOME_TS.clear()
+            self._LAST_FAIL_TS.clear()
+            self._COND.notify_all()
+            return cleared
 
     def _acquire_from_hub(self, preferred_id: str | None = None, exclude_id: str | None = None,
                           timeout: float = 60.0) -> dict | None:

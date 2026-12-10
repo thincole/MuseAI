@@ -679,11 +679,33 @@ class AccountHubManager:
                 proxy_status=feedback.get("proxy_status")
             )
 
+        err_low_pre = err_msg.lower()
+        is_network_fb = (
+            bool(feedback.get("network_error"))
+            or any(
+                k in err_low_pre
+                for k in (
+                    "sslerror",
+                    "ssl_error_syscall",
+                    "connection closed abruptly",
+                    "proxyerror",
+                    "curl: (35)",
+                    "curl: (56)",
+                    "curl: (28)",
+                    "curl: (7)",
+                    "curl: (52)",
+                    "readtimeout",
+                    "connecttimeout",
+                    "đứt kết nối ws",
+                )
+            )
+        )
+
         if feedback.get("vm_ok"):
             ok_note = f"{prefix}{err_msg}" if ("Noise OK" in err_msg) else "Phiên hợp lệ · Sẵn sàng"
             self.store.touch_keepalive(aid, True, ok_note)
             self.store.record_vm_ok(aid)
-        elif not is_ip_429 and "outcome_ok" in feedback and feedback["outcome_ok"] is not None:
+        elif not is_ip_429 and not is_network_fb and "outcome_ok" in feedback and feedback["outcome_ok"] is not None:
             self.store.record_outcome(aid, bool(feedback["outcome_ok"]))
 
         if feedback.get("vm_stuck"):
@@ -1262,49 +1284,53 @@ def _query_machine_speeds_from_pg() -> dict:
 
 
 def _fetch_machine_speeds_payload() -> dict:
-    """Thử PostgreSQL trực tiếp trước (có c_today); fallback sang db.aptm.io.vn nếu không kết nối được PG."""
-    try:
-        return _query_machine_speeds_from_pg()
-    except Exception as pg_err:
-        import urllib.request
-
-        srv = (os.environ.get("SHOPEE_SERVER_URL", "") or "").strip() or "https://db.aptm.io.vn"
-        if not srv.startswith(("http://", "https://")):
-            srv = "https://" + srv
-        api_key = (os.environ.get("SHOPEE_API_KEY", "") or "").strip() or _DEFAULT_SHOPEE_KEY
+    """Thử PostgreSQL trực tiếp trước (trên Hub/máy có SHOPEE_DB_HOST); máy trạm qua Cloudflare gọi thẳng db.aptm.io.vn."""
+    pg_err = None
+    skip_pg = not (os.environ.get("SHOPEE_DB_HOST", "") or "").strip()
+    if not skip_pg:
         try:
-            req = urllib.request.Request(
-                f"{srv.rstrip('/')}/api/machine-speeds",
-                headers={"X-API-Key": api_key, "User-Agent": "MuseAI-HubSpeed/1.0"},
-                method="GET",
-            )
-            with urllib.request.urlopen(req, timeout=8) as resp:
-                data = json.loads(resp.read().decode("utf-8", errors="replace"))
-            if not data.get("success"):
-                raise RuntimeError(data.get("error") or "API /api/machine-speeds thất bại")
-            rows = []
-            for r in (data.get("rows") or []):
-                rows.append({
-                    "claimed_by": str(r.get("claimed_by") or ""),
-                    "c3": int(r.get("c3") or 0),
-                    "c5": int(r.get("c5") or 0),
-                    "c10": int(r.get("c10") or 0),
-                    "c60": int(r.get("c60") or 0),
-                    "c_today": int(r["c_today"]) if r.get("c_today") is not None else None,
-                    "sec_ago": int(r["sec_ago"]) if r.get("sec_ago") is not None else None,
-                })
-            has_today = any(x["c_today"] is not None for x in rows)
-            total_today = sum(x["c_today"] or 0 for x in rows) if has_today else None
-            return {
-                "success": True,
-                "has_today": has_today,
-                "total_today": total_today,
-                "source": "http_fallback",
-                "cached_at": int(time.time()),
-                "rows": rows,
-            }
-        except Exception as http_err:
-            raise HTTPException(502, f"Không truy vấn được số liệu tốc độ (PG: {pg_err}; HTTP: {http_err})")
+            return _query_machine_speeds_from_pg()
+        except Exception as exc:
+            pg_err = exc
+    import urllib.request
+
+    srv = (os.environ.get("SHOPEE_SERVER_URL", "") or "").strip() or "https://db.aptm.io.vn"
+    if not srv.startswith(("http://", "https://")):
+        srv = "https://" + srv
+    api_key = (os.environ.get("SHOPEE_API_KEY", "") or "").strip() or _DEFAULT_SHOPEE_KEY
+    try:
+        req = urllib.request.Request(
+            f"{srv.rstrip('/')}/api/machine-speeds",
+            headers={"X-API-Key": api_key, "User-Agent": "MuseAI-HubSpeed/1.0"},
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        if not data.get("success"):
+            raise RuntimeError(data.get("error") or "API /api/machine-speeds thất bại")
+        rows = []
+        for r in (data.get("rows") or []):
+            rows.append({
+                "claimed_by": str(r.get("claimed_by") or ""),
+                "c3": int(r.get("c3") or 0),
+                "c5": int(r.get("c5") or 0),
+                "c10": int(r.get("c10") or 0),
+                "c60": int(r.get("c60") or 0),
+                "c_today": int(r["c_today"]) if r.get("c_today") is not None else None,
+                "sec_ago": int(r["sec_ago"]) if r.get("sec_ago") is not None else None,
+            })
+        has_today = any(x["c_today"] is not None for x in rows)
+        total_today = sum(x["c_today"] or 0 for x in rows) if has_today else None
+        return {
+            "success": True,
+            "has_today": has_today,
+            "total_today": total_today,
+            "source": "http_fallback",
+            "cached_at": int(time.time()),
+            "rows": rows,
+        }
+    except Exception as http_err:
+        raise HTTPException(502, f"Không truy vấn được số liệu tốc độ (PG: {pg_err}; HTTP: {http_err})")
 
 
 def _refresh_speed_cache_sync() -> dict:
