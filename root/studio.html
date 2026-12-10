@@ -1292,8 +1292,11 @@
                 🔄 Làm mới trạng thái
               </button>
               <button type="button" class="btn-header" onclick="openHubConfigModal()" style="background:rgba(59,130,246,0.18);border:1px solid #3b82f6;color:#93c5fd;">
-                ⚙️ Cấu hình Kết Nối Máy Chủ
+                ⚙️ Cấu hình Master & Database
               </button>
+              <a class="btn-header" href="https://hub.aptm.io.vn/admin" target="_blank" style="background:rgba(168,85,247,0.18);border:1px solid #a855f7;color:#d8b4fe;text-decoration:none;display:inline-flex;align-items:center;" title="Mở trang quản trị kho 2,100+ tài khoản trên Samsung Master">
+                📱 Quản trị Kho Master
+              </a>
               <button type="button" class="btn-header" onclick="promptAdminUnlock()" style="background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.15);color:#cbd5e1;" title="Dành cho chủ hệ thống mở khóa xem danh sách tài khoản từ xa">
                 🔓 Mở khóa Quản trị (Admin)
               </button>
@@ -2057,53 +2060,69 @@
   </div>
 </div>
 
-<!-- Hub Account Server Config Modal -->
+<!-- Hub Account & Database Master Config Modal -->
 <div class="modal-overlay" id="hubConfigModal" onclick="closeHubConfigModal(event)">
-  <div class="modal-content" onclick="event.stopPropagation()" style="max-width: 580px;">
+  <div class="modal-content" onclick="event.stopPropagation()" style="max-width: 600px;">
     <div style="padding:14px 20px;display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid var(--border);">
       <div style="font-weight:700;font-size:16px;color:#38bdf8;display:flex;align-items:center;gap:8px;">
-        <span>🖧</span> Cài Đặt Kết Nối Kho Tài Khoản Muse (Cloudflare Hub)
+        <span>🖧</span> Cài Đặt Master Hub & Database (Cloudflare 24/7)
       </div>
       <button onclick="closeHubConfigModal()" style="background:none;border:none;color:#fff;font-size:20px;cursor:pointer;">✕</button>
     </div>
 
-    <div style="padding:20px;display:flex;flex-direction:column;gap:14px;">
+    <div style="padding:20px;display:flex;flex-direction:column;gap:14px;max-height:76vh;overflow-y:auto;">
       <div style="font-size:12.5px;color:var(--text-muted);line-height:1.5;background:rgba(56,189,248,0.08);border:1px solid rgba(56,189,248,0.25);padding:10px 14px;border-radius:8px;">
-        Cấu hình vai trò của máy tính này: <b>Máy Chủ</b> (quản lý & lưu trữ toàn bộ tài khoản Muse) hoặc <b>Máy Trạm</b> (không lưu tài khoản, tự động mượn tài khoản 1 luồng/TK từ Máy Chủ qua Cloudflare).
+        Chọn dùng <b>Samsung Master 24/7</b> (kho tài khoản chung <code>hub.aptm.io.vn</code> + Database sản phẩm <code>db.aptm.io.vn</code>) hoặc chạy <b>máy lẻ độc lập</b> dùng tài khoản cục bộ trên máy này.
       </div>
 
       <div>
         <label style="font-size:12px;font-weight:700;color:#cbd5e1;margin-bottom:6px;display:block;">
-          🎛️ Chế độ hoạt động của máy này:
+          🎛️ Chế độ Kho Tài Khoản Muse:
         </label>
-        <select class="shopee-select" id="hub_modal_mode" style="width:100%;padding:8px 12px;font-size:13px;font-weight:600;color:#38bdf8;">
-          <option value="auto">🤖 Tự động nhận diện (Máy XEON-CT2A = Máy Chủ · Máy khác = Máy Trạm)</option>
-          <option value="client">💻 Ép chạy Chế độ Máy Trạm (Ẩn DS tài khoản & Mượn TK từ Máy Chủ)</option>
-          <option value="server">🖥️ Ép chạy Chế độ Máy Chủ (Quản lý danh sách tài khoản cục bộ)</option>
+        <select class="shopee-select" id="hub_modal_mode" onchange="onHubModalModeChange()" style="width:100%;padding:8px 12px;font-size:13px;font-weight:600;color:#38bdf8;">
+          <option value="auto">📱 Dùng Master 24/7 (Mượn TK từ Samsung Master · https://hub.aptm.io.vn)</option>
+          <option value="client">💻 Máy Trạm Hub tùy chỉnh (Ẩn DS tài khoản & Mượn TK từ Hub URL bên dưới)</option>
+          <option value="server">🖥️ Chạy độc lập trên máy này (Dùng danh sách tài khoản cục bộ accounts.json)</option>
         </select>
       </div>
 
-      <div>
+      <div id="hub_modal_server_row">
         <label style="font-size:12px;font-weight:700;color:#cbd5e1;margin-bottom:6px;display:block;">
-          🌐 Địa chỉ Máy Chủ Kho Tài Khoản (Hub Server URL):
+          🌐 Địa chỉ Kho Tài Khoản Master (Hub Server URL):
         </label>
         <input type="text" class="shopee-input" id="hub_modal_server_url" placeholder="https://hub.aptm.io.vn" style="width:100%;padding:8px 12px;font-size:13px;font-family:monospace;">
-        <span style="font-size:11px;color:var(--text-dim);margin-top:4px;display:block;">Mặc định Cloudflare Tunnel của Máy Chủ: <code>https://hub.aptm.io.vn</code></span>
+        <span style="font-size:11px;color:var(--text-dim);margin-top:4px;display:block;">Mặc định Samsung Master 24/7: <code>https://hub.aptm.io.vn</code> · Quản trị kho acc: <a href="https://hub.aptm.io.vn/admin" target="_blank" style="color:#60a5fa;">hub.aptm.io.vn/admin</a></span>
+      </div>
+
+      <div style="border-top:1px solid var(--border);padding-top:12px;">
+        <label style="font-size:12px;font-weight:700;color:#cbd5e1;margin-bottom:6px;display:block;">
+          🗄️ Nguồn Database Sản Phẩm Shopee:
+        </label>
+        <select class="shopee-select" id="hub_modal_db_preset" onchange="onHubModalDbPresetChange()" style="width:100%;padding:8px 12px;font-size:13px;font-weight:600;color:#34d399;margin-bottom:8px;">
+          <option value="master">📱 Database Master 24/7 (https://db.aptm.io.vn — Hỗ trợ Vòng 1 & Vòng 2 mọi nơi)</option>
+          <option value="custom">⚙️ Database tùy chỉnh (Nhập URL Server DB khác)</option>
+        </select>
+        <input type="text" class="shopee-input" id="hub_modal_db_url" placeholder="https://db.aptm.io.vn" oninput="syncHubDbPresetFromInput()" style="width:100%;padding:8px 12px;font-size:13px;font-family:monospace;">
+        <span style="font-size:11px;color:var(--text-dim);margin-top:4px;display:block;">Áp dụng cho cả máy dùng Master lẫn máy lẻ dùng acc Muse riêng (không phụ thuộc IP LAN).</span>
       </div>
 
       <div>
         <label style="font-size:12px;font-weight:700;color:#cbd5e1;margin-bottom:6px;display:block;">
-          💻 Tên định danh Máy Trạm (Client ID):
+          💻 Tên định danh máy này (Client ID):
         </label>
-        <input type="text" class="shopee-input" id="hub_modal_client_id" placeholder="Tên máy trạm" style="width:100%;padding:8px 12px;font-size:13px;">
+        <input type="text" class="shopee-input" id="hub_modal_client_id" placeholder="Tên máy tính" style="width:100%;padding:8px 12px;font-size:13px;">
       </div>
 
+      <input type="hidden" id="hub_modal_db_api_key" value="">
       <div id="hub_modal_status" style="display:none;padding:8px 12px;border-radius:6px;font-size:12px;font-weight:600;"></div>
     </div>
 
-    <div style="padding:14px 20px;display:flex;justify-content:flex-end;gap:10px;border-top:1px solid var(--border);background:rgba(0,0,0,0.2);">
-      <button class="btn-action primary" onclick="saveHubConfigModal()" style="background:#2563eb;border-color:#3b82f6;">💾 Lưu & Áp Dụng Ngay</button>
-      <button class="btn-action" onclick="closeHubConfigModal()">Đóng</button>
+    <div style="padding:14px 20px;display:flex;justify-content:space-between;align-items:center;gap:10px;border-top:1px solid var(--border);background:rgba(0,0,0,0.2);">
+      <a href="https://hub.aptm.io.vn/admin" target="_blank" class="btn-action" style="text-decoration:none;color:#d8b4fe;border-color:rgba(168,85,247,0.45);background:rgba(168,85,247,0.14);">📱 Mở Web Quản Trị Master</a>
+      <div style="display:flex;gap:10px;">
+        <button class="btn-action primary" onclick="saveHubConfigModal()" style="background:#2563eb;border-color:#3b82f6;">💾 Lưu & Áp Dụng Ngay</button>
+        <button class="btn-action" onclick="closeHubConfigModal()">Đóng</button>
+      </div>
     </div>
   </div>
 </div>
@@ -2381,18 +2400,61 @@
     return h;
   }
 
+  function onHubModalModeChange() {
+    const mode = document.getElementById("hub_modal_mode")?.value || "auto";
+    const srvInp = document.getElementById("hub_modal_server_url");
+    const srvRow = document.getElementById("hub_modal_server_row");
+    if (mode === "auto" && srvInp && !srvInp.value.trim()) {
+      srvInp.value = "https://hub.aptm.io.vn";
+    }
+    if (srvRow) {
+      srvRow.style.opacity = mode === "server" ? "0.55" : "1";
+    }
+  }
+
+  function onHubModalDbPresetChange() {
+    const preset = document.getElementById("hub_modal_db_preset")?.value || "master";
+    const dbInp = document.getElementById("hub_modal_db_url");
+    if (preset === "master" && dbInp) {
+      dbInp.value = "https://db.aptm.io.vn";
+    } else if (preset === "custom" && dbInp) {
+      dbInp.focus();
+    }
+  }
+
+  function syncHubDbPresetFromInput() {
+    const dbInp = document.getElementById("hub_modal_db_url");
+    const presetEl = document.getElementById("hub_modal_db_preset");
+    if (!dbInp || !presetEl) return;
+    const v = dbInp.value.trim().replace(/\/+$/, "").toLowerCase();
+    presetEl.value = (!v || v === "https://db.aptm.io.vn") ? "master" : "custom";
+  }
+
   async function openHubConfigModal() {
     const modal = document.getElementById("hubConfigModal");
     const st = document.getElementById("hub_modal_status");
     if (st) st.style.display = "none";
     try {
-      const res = await fetch("/api/hub/config", { headers: getHeaders() });
-      if (res.ok) {
-        const d = await res.json();
+      const [resHub, resDb] = await Promise.all([
+        fetch("/api/hub/config", { headers: getHeaders() }),
+        fetch("/api/shopee/db-config", { headers: getHeaders() }).catch(() => null),
+      ]);
+      if (resHub && resHub.ok) {
+        const d = await resHub.json();
         document.getElementById("hub_modal_mode").value = d.mode || "auto";
         document.getElementById("hub_modal_server_url").value = d.hub_server || "https://hub.aptm.io.vn";
         document.getElementById("hub_modal_client_id").value = d.client_id || d.computer_name || "";
       }
+      if (resDb && resDb.ok) {
+        const db = await resDb.json();
+        const dbUrl = (db.server_url || "https://db.aptm.io.vn").trim();
+        const dbInp = document.getElementById("hub_modal_db_url");
+        const keyInp = document.getElementById("hub_modal_db_api_key");
+        if (dbInp) dbInp.value = dbUrl;
+        if (keyInp) keyInp.value = db.api_key || "";
+        syncHubDbPresetFromInput();
+      }
+      onHubModalModeChange();
     } catch (_) {}
     if (modal) modal.style.display = "flex";
   }
@@ -2406,16 +2468,28 @@
     const mode = document.getElementById("hub_modal_mode").value;
     const hub_server = document.getElementById("hub_modal_server_url").value.trim() || "https://hub.aptm.io.vn";
     const client_id = document.getElementById("hub_modal_client_id").value.trim();
+    const db_url = (document.getElementById("hub_modal_db_url")?.value || "").trim() || "https://db.aptm.io.vn";
+    const db_api_key = (document.getElementById("hub_modal_db_api_key")?.value || "").trim();
     try {
-      const res = await fetch("/api/hub/config", {
-        method: "POST",
-        headers: getHeaders(),
-        body: JSON.stringify({ mode, hub_server, client_id })
-      });
-      const d = await res.json();
-      if (res.ok && d.success) {
+      const [resHub, resDb] = await Promise.all([
+        fetch("/api/hub/config", {
+          method: "POST",
+          headers: getHeaders(),
+          body: JSON.stringify({ mode, hub_server, client_id })
+        }),
+        fetch("/api/shopee/save-db-config", {
+          method: "POST",
+          headers: getHeaders(),
+          body: JSON.stringify({ server_url: db_url, api_key: db_api_key, client_id })
+        }),
+      ]);
+      const d = await resHub.json();
+      if (resHub.ok && d.success) {
         ADMIN_UNLOCK_KEY = "";
-        showToast(d.message || "Đã lưu cấu hình Hub!", "success");
+        const dbDisp = document.getElementById("sp_db_display_url");
+        if (dbDisp) dbDisp.textContent = db_url;
+        const dbNote = resDb && resDb.ok ? ` · DB: ${db_url}` : "";
+        showToast((d.message || "Đã lưu cấu hình Master!") + dbNote, "success");
         closeHubConfigModal();
         await checkServerStatus();
         await loadAccounts();
