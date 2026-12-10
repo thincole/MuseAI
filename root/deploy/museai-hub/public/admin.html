@@ -1,0 +1,214 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MuseAI Account Hub — Samsung Master</title>
+<style>
+  :root { --bg:#0b1120; --card:#131c31; --bd:#24324c; --txt:#e2e8f0; --dim:#94a3b8; --pri:#38bdf8; --ok:#22c55e; --warn:#f59e0b; --err:#ef4444; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--txt); padding:14px; }
+  .wrap { max-width:1280px; margin:0 auto; }
+  header { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; margin-bottom:14px; }
+  h1 { margin:0; font-size:19px; display:flex; align-items:center; gap:8px; }
+  .badge { font-size:11px; padding:2px 8px; border-radius:999px; background:#1e293b; color:var(--pri); border:1px solid var(--bd); }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(140px,1fr)); gap:10px; margin-bottom:14px; }
+  .stat { background:var(--card); border:1px solid var(--bd); border-radius:10px; padding:12px; }
+  .stat .k { font-size:11.5px; color:var(--dim); }
+  .stat .v { font-size:22px; font-weight:700; margin-top:4px; }
+  .card { background:var(--card); border:1px solid var(--bd); border-radius:10px; padding:14px; margin-bottom:14px; }
+  .row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+  input, select, textarea { background:#0f172a; color:var(--txt); border:1px solid var(--bd); border-radius:7px; padding:7px 10px; font-size:13px; }
+  button { background:#1d4ed8; color:#fff; border:none; border-radius:7px; padding:7px 12px; font-size:12.5px; font-weight:600; cursor:pointer; }
+  button:hover { opacity:.9; }
+  button.sec { background:#1e293b; border:1px solid var(--bd); color:var(--txt); }
+  button.ok { background:#15803d; }
+  button.warn { background:#b45309; }
+  button.err { background:#b91c1c; }
+  table { width:100%; border-collapse:collapse; font-size:12.5px; }
+  th, td { text-align:left; padding:7px 8px; border-bottom:1px solid #1e293b; }
+  th { color:var(--dim); font-weight:600; white-space:nowrap; }
+  .pill { display:inline-block; padding:2px 7px; border-radius:999px; font-size:11px; font-weight:600; }
+  .p-ok { background:rgba(34,197,94,.18); color:#4ade80; }
+  .p-warn { background:rgba(245,158,11,.18); color:#fbbf24; }
+  .p-err { background:rgba(239,68,68,.18); color:#f87171; }
+  .p-dim { background:rgba(148,163,184,.16); color:#cbd5e1; }
+  .tbl-wrap { overflow-x:auto; }
+  #toast { position:fixed; bottom:18px; right:18px; background:#0f172a; border:1px solid var(--pri); padding:10px 14px; border-radius:8px; display:none; font-size:13px; z-index:99; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>MuseAI Account Hub <span class="badge">Samsung Master · 24/7</span></h1>
+    <div class="row">
+      <input id="apiKey" type="password" placeholder="Hub Key..." style="width:190px">
+      <button onclick="saveKey()">Lưu Key</button>
+      <button class="sec" onclick="refreshAll()">Tải lại</button>
+    </div>
+  </header>
+
+  <div class="grid" id="statsGrid"></div>
+
+  <div class="card">
+    <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+      <b>Máy trạm đang kết nối & Tốc độ</b>
+      <div class="row">
+        <label style="font-size:12px;color:var(--dim)">Slot/TK:
+          <select id="cfgSlots" onchange="saveSettings()"><option value="1">1</option><option value="2">2</option></select>
+        </label>
+        <label style="font-size:12px;color:var(--dim)">Chia TK:
+          <select id="cfgMode" onchange="saveSettings()"><option value="even">even</option><option value="smart">smart</option><option value="concentrate">concentrate</option></select>
+        </label>
+        <button class="warn" onclick="clearQuality()">Gỡ phạt Quality</button>
+        <button class="sec" onclick="resetAll()">Reset toàn bộ TK</button>
+      </div>
+    </div>
+    <div id="clientsBox" class="tbl-wrap" style="font-size:12.5px;color:var(--dim)">Đang tải...</div>
+  </div>
+
+  <div class="card">
+    <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+      <b>Nhập Cookie hàng loạt (email|cookie mỗi dòng)</b>
+      <div class="row">
+        <button class="sec" onclick="exportAccs('txt')">Xuất TXT</button>
+        <button class="sec" onclick="exportAccs('json')">Xuất JSON</button>
+      </div>
+    </div>
+    <textarea id="batchTxt" rows="3" style="width:100%" placeholder="user@domain.com|hatch_sess=...; hatch_vml=..."></textarea>
+    <div class="row" style="margin-top:8px">
+      <button class="ok" onclick="importBatch()">Nhập & Bật ngay</button>
+      <button class="sec" onclick="bulkEnable(true)">Bật tất cả</button>
+      <button class="sec" onclick="bulkEnable(false)">Tắt tất cả</button>
+      <button class="err" onclick="bulkDelete('locked')">Xóa TK bị khóa</button>
+      <button class="err" onclick="bulkDelete('exhausted')">Xóa TK hết token</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="row" style="margin-bottom:10px">
+      <input id="q" placeholder="Tìm email / ghi chú..." style="flex:1;min-width:180px" onkeydown="if(event.key==='Enter')loadAccounts(1)">
+      <select id="filter" onchange="loadAccounts(1)">
+        <option value="all">Tất cả</option>
+        <option value="alive">Sẵn sàng</option>
+        <option value="busy">Đang chạy</option>
+        <option value="cooldown">Đang nghỉ 24h</option>
+        <option value="locked">Bị khóa</option>
+        <option value="exhausted">Hết token</option>
+        <option value="disabled">Đang tắt</option>
+      </select>
+      <button onclick="loadAccounts(1)">Lọc</button>
+      <span id="pageInfo" style="font-size:12px;color:var(--dim)"></span>
+    </div>
+    <div class="tbl-wrap">
+      <table>
+        <thead><tr><th>Email / ID</th><th>Trạng thái</th><th>Video OK / Dùng</th><th>Nghỉ / Slot</th><th>Ghi chú</th><th>Thao tác</th></tr></thead>
+        <tbody id="accBody"></tbody>
+      </table>
+    </div>
+    <div class="row" style="margin-top:10px;justify-content:flex-end">
+      <button class="sec" onclick="loadAccounts(Math.max(1,curPage-1))">← Trước</button>
+      <button class="sec" onclick="loadAccounts(curPage+1)">Sau →</button>
+    </div>
+  </div>
+</div>
+<div id="toast"></div>
+<script>
+let curPage = 1;
+const keyEl = document.getElementById('apiKey');
+keyEl.value = localStorage.getItem('muse_hub_key') || '';
+function saveKey(){ localStorage.setItem('muse_hub_key', keyEl.value.trim()); toast('Đã lưu Key'); refreshAll(); }
+function hdrs(){ const k = keyEl.value.trim(); return k ? {'X-Hub-Key': k, 'Content-Type':'application/json'} : {'Content-Type':'application/json'}; }
+function toast(msg){ const t=document.getElementById('toast'); t.textContent=msg; t.style.display='block'; clearTimeout(t._tm); t._tm=setTimeout(()=>t.style.display='none',3000); }
+async function api(path, opt={}){
+  const r = await fetch(path, Object.assign({headers: hdrs()}, opt));
+  const d = await r.json().catch(()=>({}));
+  if(!r.ok) throw new Error(d.detail || d.error || ('HTTP ' + r.status));
+  return d;
+}
+function fmtSec(s){ if(!s||s<=0) return '-'; const h=Math.floor(s/3600), m=Math.floor((s%3600)/60); return h>0 ? `${h}h${m}p` : `${m}p${s%60}s`; }
+
+async function loadStatus(){
+  const d = await api('/api/hub/status');
+  document.getElementById('cfgSlots').value = String(d.max_slots_per_account || 1);
+  document.getElementById('cfgMode').value = d.account_dispatch_mode || 'even';
+  const cards = [
+    ['Tổng TK', d.total_accounts, '#e2e8f0'],
+    ['Sẵn sàng', d.alive_accounts, '#4ade80'],
+    ['Slots rảnh / Tổng', `${d.available_slots} / ${d.total_slots}`, '#38bdf8'],
+    ['Đang thuê', d.active_leases_count, '#a78bfa'],
+    ['Nghỉ cooldown', d.cooldown_accounts ?? 0, '#fbbf24'],
+    ['Bị khóa', d.locked_accounts, '#f87171'],
+  ];
+  document.getElementById('statsGrid').innerHTML = cards.map(([k,v,c]) =>
+    `<div class="stat"><div class="k">${k}</div><div class="v" style="color:${c}">${v}</div></div>`
+  ).join('');
+
+  const cls = Object.entries(d.connected_clients || {});
+  if (!cls.length) {
+    document.getElementById('clientsBox').textContent = 'Chưa có máy trạm nào kết nối.';
+  } else {
+    document.getElementById('clientsBox').innerHTML =
+      '<table><thead><tr><th>Máy trạm</th><th>IP</th><th>Lần cuối</th><th>Tổng thuê</th><th>OK / Lỗi</th></tr></thead><tbody>' +
+      cls.map(([id,c]) => `<tr><td><b>${id}</b></td><td>${c.ip||'-'}</td><td>${c.active_seconds_ago}s trước</td><td>${c.total_leases}</td><td><span style="color:#4ade80">${c.success_count}</span> / <span style="color:#f87171">${c.error_count}</span></td></tr>`).join('') +
+      '</tbody></table>';
+  }
+}
+
+async function loadAccounts(page=1){
+  curPage = page;
+  const q = encodeURIComponent(document.getElementById('q').value.trim());
+  const flt = encodeURIComponent(document.getElementById('filter').value);
+  const d = await api(`/admin/accounts?page=${page}&page_size=60&filter=${flt}&q=${q}`);
+  document.getElementById('pageInfo').textContent = `Trang ${d.page} · ${d.total} TK`;
+  document.getElementById('accBody').innerHTML = (d.accounts||[]).map(a => {
+    let badge = '<span class="pill p-ok">Sẵn sàng</span>';
+    if (!a.enabled) badge = '<span class="pill p-dim">Tắt</span>';
+    else if (a.muse_locked) badge = '<span class="pill p-err">Khóa</span>';
+    else if (a.cooldown_remaining > 0) badge = '<span class="pill p-warn">Nghỉ</span>';
+    else if (a.quota_exhausted) badge = '<span class="pill p-err">Hết token</span>';
+    return `<tr>
+      <td><b>${a.label}</b><div style="font-size:11px;color:var(--dim)">${a.id} · ${a.cookie_count} ck</div></td>
+      <td>${badge}</td>
+      <td><b>${a.success_count}</b> / ${a.use_count}${a.quality_rate!==null ? ` <span style="color:var(--dim)">(${a.quality_rate}%)</span>`:''}</td>
+      <td>${fmtSec(a.cooldown_remaining)} · slot ${a.busy_slots}</td>
+      <td style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${(a.note||'').replace(/"/g,'&quot;')}">${a.note||'-'}</td>
+      <td class="row">
+        <button class="sec" onclick="patchAcc('${a.id}',{enabled:${!a.enabled}})">${a.enabled?'Tắt':'Bật'}</button>
+        ${a.muse_locked ? `<button class="ok" onclick="patchAcc('${a.id}',{muse_locked:false,clear_cooldown:true})">Mở</button>` : ''}
+        <button class="err" onclick="delAcc('${a.id}')">Xóa</button>
+      </td>
+    </tr>`;
+  }).join('');
+}
+
+async function patchAcc(id, body){ await api(`/admin/accounts/${id}`, {method:'PATCH', body:JSON.stringify(body)}); toast('Đã cập nhật'); refreshAll(); }
+async function delAcc(id){ if(!confirm('Xóa tài khoản này?')) return; await api(`/admin/accounts/${id}`, {method:'DELETE'}); toast('Đã xóa'); refreshAll(); }
+async function clearQuality(){ const r=await api('/admin/accounts/clear-quality',{method:'POST'}); toast(`Đã gỡ phạt ${r.cleared} TK`); refreshAll(); }
+async function resetAll(){ if(!confirm('Reset toàn bộ TK về sẵn sàng?')) return; const r=await api('/admin/accounts/reset-all',{method:'POST'}); toast(`Đã reset ${r.reset_count} TK`); refreshAll(); }
+async function bulkEnable(flag){ const r=await api('/admin/accounts/bulk-enable',{method:'POST', body:JSON.stringify({enabled:flag})}); toast(`${flag?'Bật':'Tắt'} ${r.count} TK`); refreshAll(); }
+async function bulkDelete(mode){ if(!confirm(`Xóa toàn bộ TK nhóm '${mode}'?`)) return; const r=await api('/admin/accounts/bulk-delete',{method:'POST', body:JSON.stringify({mode})}); toast(`Đã xóa ${r.deleted_count} TK`); refreshAll(); }
+async function saveSettings(){
+  await api('/admin/settings',{method:'POST', body:JSON.stringify({max_jobs_per_account:+document.getElementById('cfgSlots').value, dispatch_mode:document.getElementById('cfgMode').value})});
+  toast('Đã lưu cấu hình Hub'); loadStatus();
+}
+async function importBatch(){
+  const txt = document.getElementById('batchTxt').value.trim();
+  if(!txt) return toast('Chưa dán danh sách cookie');
+  const r = await api('/api/hub/import',{method:'POST', body:JSON.stringify({batch:txt, enabled:true})});
+  document.getElementById('batchTxt').value = '';
+  toast(`Đã nhập ${r.added_count} TK`); refreshAll();
+}
+function exportAccs(fmt){
+  const k = encodeURIComponent(keyEl.value.trim());
+  window.open(`/api/hub/export?format=${fmt}&alive_only=false&key=${k}`, '_blank');
+}
+async function refreshAll(){
+  try { await Promise.all([loadStatus(), loadAccounts(curPage)]); }
+  catch(e){ toast(e.message); }
+}
+refreshAll();
+setInterval(() => { loadStatus().catch(()=>{}); }, 10000);
+</script>
+</body>
+</html>

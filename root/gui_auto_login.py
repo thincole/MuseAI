@@ -2536,12 +2536,28 @@ class WorkerController(QThread):
         synced_studio = False
         fallback_pool = self._fallback_proxy_pool()
 
-        # 1. Đồng bộ trực tiếp vào máy chủ MuseAI Studio đang chạy (Live API)
+        # 1. Đồng bộ trực tiếp vào Hub trung tâm (Samsung Master: https://hub.aptm.io.vn) nếu máy đang ở chế độ Hub Client,
+        # hoặc vào MuseAI Studio cục bộ (127.0.0.1:18610) nếu máy chạy kho TK độc lập.
         if self.save_to_store and CFG:
             try:
                 import requests
-                url = f"http://127.0.0.1:{CFG.port}/admin/accounts"
-                headers = {"Authorization": f"Bearer {CFG.api_key}"} if CFG.api_key else {}
+                target_url = f"http://127.0.0.1:{CFG.port}/admin/accounts"
+                target_label = "MuseAI Studio"
+                api_key_use = CFG.api_key or ""
+                try:
+                    import hub_manager
+                    hcfg = hub_manager.get_hub_node_config()
+                    if hcfg.get("is_client") and hcfg.get("hub_server"):
+                        target_url = f"{str(hcfg['hub_server']).rstrip('/')}/admin/accounts"
+                        target_label = f"Hub Master ({hcfg['hub_server']})"
+                        api_key_use = str(hcfg.get("api_key") or api_key_use or hub_manager.DEFAULT_HUB_KEY)
+                except Exception:
+                    pass
+
+                headers = {}
+                if api_key_use:
+                    headers["Authorization"] = f"Bearer {api_key_use}"
+                    headers["X-Hub-Key"] = api_key_use
 
                 payload = {
                     "label": email,
@@ -2555,7 +2571,7 @@ class WorkerController(QThread):
                     payload["proxy_pool"] = fallback_pool
                 for _sync_try in range(3):
                     try:
-                        r = requests.post(url, json=payload, headers=headers, timeout=15)
+                        r = requests.post(target_url, json=payload, headers=headers, timeout=15)
                         if r.status_code == 200:
                             synced_studio = True
                             assigned_px = None
@@ -2568,7 +2584,7 @@ class WorkerController(QThread):
                                 pass
                             px_note = f", Proxy: {assigned_px}" if assigned_px else ""
                             st_lbl = "BẬT" if self.auto_enable else "TẮT"
-                            self.log(f"[✓] [{email}] Đã đồng bộ vào MuseAI Studio (trạng thái {st_lbl}{px_note})!")
+                            self.log(f"[✓] [{email}] Đã đồng bộ vào {target_label} (trạng thái {st_lbl}{px_note})!")
                             break
                     except Exception:
                         if _sync_try < 2:

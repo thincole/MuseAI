@@ -74,12 +74,11 @@ def _normalize_hub_server_url(raw_url: str) -> str:
 
 
 def is_local_ip_owned(url_or_host: str) -> bool:
-    """Kiểm tra nhanh (<0.1ms) xem địa chỉ Hub Server có thuộc về chính máy tính này không."""
+    """Kiểm tra nhanh (<0.1ms) xem địa chỉ Hub Server có thuộc về chính máy tính này không.
+    Hub trung tâm (`hub.aptm.io.vn`) hiện chạy 24/7 trên điện thoại Samsung Master, nên mọi máy PC
+    (kể cả XEON-CT2A) ở chế độ auto đều là Máy Trạm thuê TK từ Hub Master."""
     host = _extract_host(url_or_host)
     if host in ("127.0.0.1", "localhost", "::1", "0.0.0.0"):
-        return True
-    comp_name = (socket.gethostname() or os.environ.get("COMPUTERNAME") or "").strip().upper()
-    if comp_name == "XEON-CT2A" and host in ("100.79.170.67", "hub.aptm.io.vn"):
         return True
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
