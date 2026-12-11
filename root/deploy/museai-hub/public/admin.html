@@ -52,6 +52,25 @@
 
   <div class="card">
     <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+      <div>
+        <b>🖥️ Điều Khiển Máy Trạm Từ Xa (Fleet Control)</b>
+        <span id="remoteFleetBadge" class="pill p-dim" style="margin-left:8px">Đang tải...</span>
+      </div>
+      <div class="row">
+        <label style="font-size:12px;color:var(--dim);display:flex;align-items:center;gap:5px;cursor:pointer">
+          <input type="checkbox" id="remoteAutoStartChk" checked> Tự tải SP &amp; chạy lại sau Restart/Update
+        </label>
+        <button class="ok" onclick="sendFleetCmd('ALL','start_batch')">▶ Chạy tất cả</button>
+        <button class="warn" onclick="sendFleetCmd('ALL','stop_batch')">⏹ Dừng tất cả</button>
+        <button onclick="sendFleetCmd('ALL','upgrade_and_restart')">⬆ Update &amp; Restart tất cả</button>
+      </div>
+    </div>
+    <div id="remoteNodesBox" class="tbl-wrap" style="font-size:12.5px;color:var(--dim)">Đang tải danh sách máy trạm...</div>
+    <div id="remoteLogBox" style="margin-top:8px;font-size:11.5px;color:var(--dim);font-family:ui-monospace,Consolas,monospace;background:#0b1120;border:1px solid #1e293b;border-radius:7px;padding:7px 9px;max-height:110px;overflow-y:auto;display:none"></div>
+  </div>
+
+  <div class="card">
+    <div class="row" style="justify-content:space-between;margin-bottom:8px;">
       <b>Máy trạm đang kết nối & Tốc độ</b>
       <div class="row">
         <label style="font-size:12px;color:var(--dim)">Slot/TK:
@@ -240,12 +259,126 @@ async function saveHubProxies(){
   toast(`Đã lưu ${r.count} proxy (${r.enabled ? 'ĐANG BẬT' : 'ĐANG TẮT'})`);
   await Promise.all([loadHubProxies(), loadStatus()]);
 }
+
+const remoteThreadDrafts = new Map();
+function escHtml(s){ return String(s==null?'':s).replace(/[&<>"']/g, m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m])); }
+function fmtTs(ts){ if(!ts) return '-'; const d=new Date(ts*1000); return d.toTimeString().slice(0,8); }
+function getNodeThreadVal(cid, fallback){
+  if (remoteThreadDrafts.has(cid)) return remoteThreadDrafts.get(cid);
+  const el = document.getElementById('rthr_' + cid);
+  if (el && el.value) return parseInt(el.value, 10) || fallback || 300;
+  return fallback || 300;
+}
+
+async function loadRemoteNodes(){
+  try {
+    const d = await api('/admin/remote/nodes');
+    const nodes = d.nodes || [];
+    const readyCnt = nodes.filter(n => n.remote_ready).length;
+    const badge = document.getElementById('remoteFleetBadge');
+    badge.textContent = `${readyCnt}/${nodes.length} máy sẵn sàng điều khiển`;
+    badge.className = 'pill ' + (readyCnt > 0 ? 'p-ok' : 'p-warn');
+
+    const box = document.getElementById('remoteNodesBox');
+    if (!nodes.length) {
+      box.textContent = 'Chưa có máy trạm nào kết nối Hub.';
+    } else {
+      const activeId = document.activeElement ? document.activeElement.id : '';
+      if (activeId && activeId.startsWith('rthr_')) return; // không ghi đè khi đang gõ số luồng
+      box.innerHTML = '<table><thead><tr><th>Máy trạm</th><th>Trạng thái</th><th>Hiệu suất / Tài nguyên</th><th>Luồng</th><th>Điều khiển nhanh</th></tr></thead><tbody>' +
+        nodes.map(n => {
+          const cid = n.client_id;
+          const u = n.ui_state || {};
+          const c = n.capacity || {};
+          const curThr = Number(u.threads) || Number(c.in_flight) || 300;
+          const thrVal = remoteThreadDrafts.has(cid) ? remoteThreadDrafts.get(cid) : curThr;
+          const stPill = !n.online
+            ? `<span class="pill p-dim">Offline (${n.last_seen_ago_s}s)</span>`
+            : (!n.remote_ready
+                ? `<span class="pill p-warn">Cần lên v1.3.16</span>`
+                : (u.running
+                    ? `<span class="pill p-ok">Đang chạy</span>`
+                    : `<span class="pill p-dim">Đang dừng</span>`));
+          const uiSub = n.remote_ready
+            ? `<div style="font-size:11px;color:var(--dim)">UI: ${n.ui_connected?'Kết nối':'Chưa mở'} · SP: ${u.completed||0}/${u.claimed_count||0} (lỗi ${u.failed||0})</div>`
+            : `<div style="font-size:11px;color:var(--dim)">Lease Hub: ${n.active_leases} · chạy update.bat 1 lần</div>`;
+          const perf = n.remote_ready
+            ? `<b>${c.goodput_vpm ?? 0} vid/p</b> · ${c.in_flight ?? n.active_leases} luồng<div style="font-size:11px;color:var(--dim)">CPU ${c.cpu_pct ?? '-'}% · RAM trống ${c.ram_available_gb ?? '-'}GB · FF ${c.ffmpeg_active ?? 0}/${c.ffmpeg_limit ?? '-'}</div>`
+            : `Lease: ${n.active_leases}`;
+          const dis = n.remote_ready ? '' : 'disabled style="opacity:.4;cursor:not-allowed"';
+          return `<tr>
+            <td><b>${escHtml(cid)}</b> <span class="badge">${escHtml(n.version || '?')}</span><div style="font-size:11px;color:var(--dim)">${escHtml(n.ip || '-')} · ${n.last_seen_ago_s}s trước</div></td>
+            <td>${stPill}${uiSub}</td>
+            <td>${perf}</td>
+            <td><input id="rthr_${escHtml(cid)}" type="number" min="1" max="1500" value="${thrVal}" oninput="remoteThreadDrafts.set('${escHtml(cid)}', parseInt(this.value,10)||100)" style="width:74px;padding:5px 7px"></td>
+            <td class="row" style="gap:5px">
+              <button class="sec" ${dis} onclick="sendFleetCmd('${escHtml(cid)}','load_products')">📥 Tải SP</button>
+              <button class="ok" ${dis} onclick="sendFleetCmd('${escHtml(cid)}','start_batch')">▶ Chạy</button>
+              <button class="warn" ${dis} onclick="sendFleetCmd('${escHtml(cid)}','stop_batch')">⏹ Dừng</button>
+              <button class="err" ${dis} onclick="sendFleetCmd('${escHtml(cid)}','stop_batch',{force:true})">⚡ Gấp</button>
+              <button class="sec" ${dis} onclick="sendFleetCmd('${escHtml(cid)}','set_threads')">⚙ Luồng</button>
+              <button class="sec" ${dis} onclick="sendFleetCmd('${escHtml(cid)}','restart_app')">🔄 Restart</button>
+              <button ${dis} onclick="sendFleetCmd('${escHtml(cid)}','upgrade_and_restart')">⬆ Update</button>
+              <button class="err" ${dis} onclick="sendFleetCmd('${escHtml(cid)}','shutdown_app')">⏻</button>
+            </td>
+          </tr>`;
+        }).join('') + '</tbody></table>';
+    }
+
+    const logBox = document.getElementById('remoteLogBox');
+    const logs = d.recent_results || [];
+    if (logs.length) {
+      logBox.style.display = 'block';
+      logBox.innerHTML = logs.slice(0, 8).map(r => {
+        const col = r.ok ? '#4ade80' : '#f87171';
+        return `<div>[${fmtTs(r.acked_at)}] <b>${escHtml(r.client_id)}</b> · ${escHtml(r.action)} · <span style="color:${col}">${r.ok?'OK':'LỖI'}</span> — ${escHtml(r.message||'-')}</div>`;
+      }).join('');
+    }
+  } catch (e) {
+    document.getElementById('remoteNodesBox').textContent = 'Lỗi tải trạng thái máy trạm: ' + e.message;
+  }
+}
+
+async function sendFleetCmd(cid, action, extra={}){
+  if (action === 'shutdown_app' && !confirm(`Tắt hẳn MuseAI trên ${cid}? (Cần mở lại thủ công hoặc qua SSH)`)) return;
+  if (action === 'upgrade_and_restart' && cid === 'ALL' && !confirm('Cập nhật GitHub và khởi động lại TẤT CẢ máy trạm đang online?')) return;
+  const autoRestart = !!document.getElementById('remoteAutoStartChk')?.checked;
+  const thr = cid === 'ALL' ? undefined : getNodeThreadVal(cid, 300);
+  const body = { client_id: cid, action, params: Object.assign({}, extra), wait_ms: 12000 };
+  if (action === 'start_batch') {
+    body.params.auto_load = true;
+    body.params.skip_check_clips = true;
+    if (thr) body.params.threads = thr;
+  } else if (action === 'set_threads' && thr) {
+    body.params.threads = thr;
+  } else if (action === 'restart_app' || action === 'upgrade_and_restart') {
+    body.wait_ms = action === 'upgrade_and_restart' ? 16000 : 8000;
+    if (autoRestart) {
+      body.auto_start = { auto_load: true, skip_check_clips: true };
+      if (thr) body.auto_start.threads = thr;
+    }
+  }
+  toast(`Đang gửi lệnh ${action} → ${cid}...`);
+  try {
+    const r = await api('/admin/remote/command', {method:'POST', body:JSON.stringify(body)});
+    const ackVals = Object.values(r.acks || {});
+    if (ackVals.length) {
+      toast(ackVals.map(a => `${a.client_id}: ${a.message || (a.ok?'OK':'Lỗi')}`).join(' | '));
+    } else {
+      toast(`Đã gửi lệnh ${action} tới ${(r.targets||[cid]).join(', ')}`);
+    }
+    setTimeout(() => { loadRemoteNodes().catch(()=>{}); loadStatus().catch(()=>{}); }, 1200);
+  } catch (e) {
+    toast('Lỗi: ' + e.message);
+  }
+}
+
 async function refreshAll(){
-  try { await Promise.all([loadStatus(), loadAccounts(curPage), loadHubProxies()]); }
+  try { await Promise.all([loadStatus(), loadRemoteNodes(), loadAccounts(curPage), loadHubProxies()]); }
   catch(e){ toast(e.message); }
 }
 refreshAll();
-setInterval(() => { loadStatus().catch(()=>{}); }, 10000);
+setInterval(() => { loadStatus().catch(()=>{}); loadRemoteNodes().catch(()=>{}); }, 5000);
 </script>
 </body>
 </html>

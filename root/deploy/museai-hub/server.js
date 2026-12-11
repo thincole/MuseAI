@@ -262,6 +262,11 @@ const state = {
   proxyPool: [],            // string[] normalized proxies
   proxyPoolUpdatedAt: 0,
   proxySeq: 0,
+
+  // Remote Fleet Control Relay (worker PCs check-in over HTTPS -> zero LAN IP dependency)
+  remoteNodes: new Map(),      // client_id -> telemetry snapshot
+  remoteCmdQueues: new Map(),  // client_id -> Array<RemoteCmd>
+  remoteHistory: [],           // recent command acks (max 100)
 };
 
 function normalizeProxyList(raw) {
@@ -1847,6 +1852,209 @@ app.post('/admin/migrate-raw', hubAuth, async (req, res) => {
     client.release();
   }
   return res.json({ success: true, imported: inserted, total_accounts: state.accounts.size });
+});
+
+// ==================== REMOTE FLEET CONTROL RELAY ====================
+const REMOTE_ALLOWED_ACTIONS = new Set([
+  'load_products',
+  'start_batch',
+  'stop_batch',
+  'set_threads',
+  'reload_ui',
+  'restart_app',
+  'upgrade_and_restart',
+  'shutdown_app',
+]);
+
+app.post('/api/hub/remote/checkin', hubAuth, (req, res) => {
+  const b = req.body || {};
+  const cid = String(b.client_id || req.headers['x-client-id'] || '').trim();
+  if (!cid) return res.status(400).json({ detail: 'Thiếu client_id' });
+  const now = nowSec();
+  const ip = getRealClientIp(req);
+  const prev = state.remoteNodes.get(cid) || {};
+  state.remoteNodes.set(cid, {
+    client_id: cid,
+    computer_name: String(b.computer_name || prev.computer_name || cid),
+    version: String(b.version || prev.version || ''),
+    pid: Number(b.pid || prev.pid || 0),
+    uptime_s: Number(b.uptime_s || 0),
+    ip,
+    last_seen: now,
+    ui_connected: Boolean(b.ui_connected),
+    ui_state: b.ui_state && typeof b.ui_state === 'object' ? b.ui_state : (prev.ui_state || {}),
+    capacity: b.capacity && typeof b.capacity === 'object' ? b.capacity : (prev.capacity || {}),
+  });
+  registerClientActivity(cid, ip, 'remote_checkin');
+
+  const q = state.remoteCmdQueues.get(cid) || [];
+  let cmds = [];
+  if (q.length > 0) {
+    cmds = q.filter((c) => now - (c.created_at || 0) <= 180);
+    state.remoteCmdQueues.delete(cid);
+  }
+  return res.json({ ok: true, commands: cmds, server_time: now });
+});
+
+app.post('/api/hub/remote/ack', hubAuth, (req, res) => {
+  const b = req.body || {};
+  const cid = String(b.client_id || req.headers['x-client-id'] || '').trim();
+  const now = nowSec();
+  if (cid) {
+    const node = state.remoteNodes.get(cid);
+    if (node) {
+      node.last_seen = now;
+      if (b.ui_state && typeof b.ui_state === 'object') node.ui_state = b.ui_state;
+    }
+  }
+  if (b.cmd_id) {
+    state.remoteHistory.push({
+      cmd_id: String(b.cmd_id),
+      client_id: cid || 'unknown',
+      action: String(b.action || ''),
+      ok: Boolean(b.ok),
+      message: String(b.message || ''),
+      result: b.result ?? null,
+      acked_at: now,
+    });
+    if (state.remoteHistory.length > 100) {
+      state.remoteHistory.splice(0, state.remoteHistory.length - 100);
+    }
+  }
+  return res.json({ ok: true });
+});
+
+app.get('/admin/remote/nodes', hubAuth, (_req, res) => {
+  const now = nowSec();
+  cleanupExpiredLeases(now);
+  const leaseCounts = new Map();
+  for (const list of state.activeLeases.values()) {
+    for (const l of list) {
+      const cid = l.client_id || '';
+      if (cid) leaseCounts.set(cid, (leaseCounts.get(cid) || 0) + 1);
+    }
+  }
+  const seen = new Set();
+  const nodes = [];
+  for (const [cid, n] of state.remoteNodes.entries()) {
+    seen.add(cid);
+    const age = Math.max(0, Math.round(now - (n.last_seen || 0)));
+    const online = age <= 18;
+    nodes.push({
+      client_id: cid,
+      computer_name: n.computer_name || cid,
+      version: n.version || '',
+      ip: n.ip || '',
+      pid: n.pid || 0,
+      uptime_s: n.uptime_s || 0,
+      last_seen_ago_s: age,
+      online,
+      remote_ready: online,
+      ui_connected: online && Boolean(n.ui_connected),
+      ui_state: n.ui_state || {},
+      capacity: n.capacity || {},
+      active_leases: leaseCounts.get(cid) || 0,
+      pending_commands: (state.remoteCmdQueues.get(cid) || []).length,
+    });
+  }
+  // Include legacy clients (e.g. v1.3.13) that are leasing accounts but haven't checked in via remote relay yet
+  for (const [cid, c] of state.clients.entries()) {
+    if (seen.has(cid)) continue;
+    const age = Math.max(0, Math.round(now - (c.last_seen || 0)));
+    if (age > 900) continue;
+    nodes.push({
+      client_id: cid,
+      computer_name: cid,
+      version: '<1.3.16',
+      ip: c.ip || '',
+      pid: 0,
+      uptime_s: 0,
+      last_seen_ago_s: age,
+      online: age <= 90,
+      remote_ready: false,
+      ui_connected: false,
+      ui_state: {},
+      capacity: {},
+      active_leases: leaseCounts.get(cid) || 0,
+      pending_commands: 0,
+    });
+  }
+  nodes.sort((a, b) => Number(b.remote_ready) - Number(a.remote_ready) || Number(b.online) - Number(a.online) || a.client_id.localeCompare(b.client_id));
+  return res.json({
+    ok: true,
+    server_time: now,
+    nodes,
+    recent_results: state.remoteHistory.slice(-20).reverse(),
+  });
+});
+
+app.post('/admin/remote/command', hubAuth, async (req, res) => {
+  const b = req.body || {};
+  const action = String(b.action || '').trim().toLowerCase();
+  if (!REMOTE_ALLOWED_ACTIONS.has(action)) {
+    return res.status(400).json({ detail: `Lệnh không hợp lệ: '${action}'` });
+  }
+  const targetRaw = String(b.client_id || '').trim();
+  if (!targetRaw) return res.status(400).json({ detail: 'Thiếu client_id (hoặc "ALL")' });
+
+  const now = nowSec();
+  let targets = [];
+  if (targetRaw.toUpperCase() === 'ALL') {
+    for (const [cid, n] of state.remoteNodes.entries()) {
+      if (now - (n.last_seen || 0) <= 18) targets.push(cid);
+    }
+    if (targets.length === 0) {
+      return res.status(400).json({ detail: 'Không có máy trạm v1.3.16+ nào đang online để gửi lệnh' });
+    }
+  } else {
+    targets = [targetRaw];
+  }
+
+  const params = b.params && typeof b.params === 'object' ? b.params : {};
+  const autoStart = b.auto_start && typeof b.auto_start === 'object' ? b.auto_start : null;
+  const issued = [];
+  for (const cid of targets) {
+    const cmd = {
+      id: 'rcmd_' + crypto.randomBytes(6).toString('hex'),
+      client_id: cid,
+      action,
+      params,
+      auto_start: autoStart,
+      stop_first: Boolean(b.stop_first),
+      force: Boolean(b.force),
+      created_at: now,
+    };
+    const q = state.remoteCmdQueues.get(cid) || [];
+    q.push(cmd);
+    if (q.length > 30) q.splice(0, q.length - 30);
+    state.remoteCmdQueues.set(cid, q);
+    issued.push(cmd);
+  }
+
+  const waitMs = Math.max(0, Math.min(18000, parseInt(b.wait_ms || '0', 10) || 0));
+  const acks = {};
+  if (waitMs > 0) {
+    const deadline = Date.now() + waitMs;
+    const wantedIds = new Set(issued.map((c) => c.id));
+    while (Date.now() < deadline && Object.keys(acks).length < wantedIds.size) {
+      for (let i = state.remoteHistory.length - 1; i >= 0; i--) {
+        const h = state.remoteHistory[i];
+        if (wantedIds.has(h.cmd_id) && !acks[h.client_id]) {
+          acks[h.client_id] = h;
+        }
+      }
+      if (Object.keys(acks).length >= wantedIds.size) break;
+      await new Promise((r) => setTimeout(r, 250));
+    }
+  }
+
+  return res.json({
+    ok: true,
+    action,
+    targets,
+    commands: issued,
+    acks,
+  });
 });
 
 // Graceful flush on stop so recent cooldowns/counters survive restart

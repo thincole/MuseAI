@@ -9176,6 +9176,11 @@ async def _startup():
         _get_shopee_complete_queue().start()
     except Exception as exc:  # noqa: BLE001
         log.warning("Không khởi động được hàng đợi báo cáo DB nền: %s", exc)
+    # Khởi động luồng nhận lệnh điều khiển từ xa từ Master Hub (hub.aptm.io.vn)
+    try:
+        _start_hub_remote_relay()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Không khởi động được Hub Remote Relay: %s", exc)
     # Nếu máy này đã chọn chạy OpenVPN riêng + bật tự kết nối khi mở MuseAI -> tự nối nền
     try:
         import proxy_manager as _pm_boot
@@ -9608,6 +9613,170 @@ async def api_remote_command(payload: dict = Body(default={}), _=Depends(admin_a
         "ui_connected": ui_connected,
         "ack": ack,
     }
+
+
+# ==================== HUB REMOTE CONTROL RELAY (v1.3.16) ====================
+_HUB_RELAY_STARTED = False
+_HUB_RELAY_LOCK = threading.Lock()
+
+
+def _hub_relay_brief_capacity() -> dict:
+    try:
+        cap = _SMART_SCHED.evaluate(mode="manual", requested=0, reset=False)
+        return {
+            "cpu_pct": cap.get("cpu_pct"),
+            "ram_available_gb": cap.get("ram_available_gb"),
+            "in_flight": cap.get("in_flight"),
+            "goodput_vpm": cap.get("goodput_vpm"),
+            "avg_duration_s": cap.get("avg_duration_s"),
+            "timeout_rate_5m": cap.get("timeout_rate_5m"),
+            "ffmpeg_active": cap.get("ffmpeg_active"),
+            "ffmpeg_limit": cap.get("ffmpeg_limit"),
+        }
+    except Exception:
+        return {}
+
+
+def _hub_relay_exec_command(cmd: dict, post_ack) -> None:
+    """Thực thi 1 lệnh từ Master Hub (hub.aptm.io.vn) và gửi kết quả ack ngược về Hub."""
+    cmd_id = str(cmd.get("id") or "")
+    action = str(cmd.get("action") or "").strip().lower()
+    params = cmd.get("params") if isinstance(cmd.get("params"), dict) else {}
+    auto_start = cmd.get("auto_start") if isinstance(cmd.get("auto_start"), dict) else None
+    try:
+        if action == "shutdown_app":
+            post_ack(cmd_id, action, True, "Đang tắt hẳn MuseAI...")
+            _schedule_self_restart(delay_s=0.6, shutdown_only=True)
+            return
+
+        if action == "restart_app":
+            armed = _save_remote_autostart(auto_start) if auto_start else False
+            if bool(cmd.get("stop_first")):
+                _enqueue_remote_ui_command("stop_batch", {"force": bool(cmd.get("force", True))})
+                time.sleep(1.5)
+            post_ack(cmd_id, action, True, f"Đang khởi động lại MuseAI{' (tự chạy sau restart)' if armed else ''}...")
+            _schedule_self_restart(delay_s=0.6, shutdown_only=False)
+            return
+
+        if action == "upgrade_and_restart":
+            upd = _run_museai_updater_sync()
+            if not upd.get("ok"):
+                post_ack(cmd_id, action, False, f"Cập nhật thất bại (code={upd.get('returncode')}): {upd.get('stderr_tail') or upd.get('stdout_tail')}", result=upd)
+                return
+            armed = _save_remote_autostart(auto_start) if auto_start else False
+            msg = f"Đã cập nhật {upd.get('old_version')} -> {upd.get('new_version')}, đang khởi động lại{' & tự chạy' if armed else ''}..."
+            post_ack(cmd_id, action, True, msg, result=upd)
+            _schedule_self_restart(delay_s=0.8, shutdown_only=False)
+            return
+
+        if action not in _REMOTE_UI_ACTIONS:
+            post_ack(cmd_id, action, False, f"Lệnh không hỗ trợ: {action}")
+            return
+
+        with _REMOTE_LOCK:
+            ui_up = _REMOTE_UI_LAST_SEEN > 0 and (time.time() - _REMOTE_UI_LAST_SEEN) <= 15.0
+        if not ui_up:
+            post_ack(cmd_id, action, False, "Cửa sổ Studio chưa mở hoặc chưa kết nối UI")
+            return
+
+        local_cmd = _enqueue_remote_ui_command(action, params)
+        deadline = time.monotonic() + 14.0
+        ack = None
+        while time.monotonic() < deadline:
+            ack = _find_remote_ack(local_cmd["id"])
+            if ack is not None:
+                break
+            time.sleep(0.25)
+        if ack is not None:
+            post_ack(cmd_id, action, bool(ack.get("ok")), str(ack.get("message") or "OK"), result=ack.get("result"))
+        else:
+            post_ack(cmd_id, action, True, f"Đã chuyển lệnh {action} tới giao diện Studio (đang xử lý)")
+    except Exception as exc:
+        post_ack(cmd_id, action, False, f"Lỗi thực thi {action}: {exc}")
+
+
+def _hub_remote_relay_loop() -> None:
+    """Luồng nền nhẹ giữ kết nối outbound HTTPS với hub.aptm.io.vn để nhận lệnh điều khiển từ xa."""
+    import requests as _req_lib
+
+    sess = _req_lib.Session()
+    time.sleep(2.0)
+    while True:
+        try:
+            hcfg = store._hub_cfg() if hasattr(store, "_hub_cfg") else {}
+            hub_url = str(hcfg.get("hub_server") or "").strip().rstrip("/")
+            if not hub_url or not bool(hcfg.get("is_client")):
+                time.sleep(6.0)
+                continue
+            cid = str(hcfg.get("client_id") or os.environ.get("COMPUTERNAME") or socket.gethostname()).strip()
+            api_key = str(hcfg.get("api_key") or getattr(CFG, "api_key", "") or "m2a_museai_video_studio_2026").strip()
+            headers = {
+                "Content-Type": "application/json",
+                "X-Client-Id": cid,
+                "Authorization": f"Bearer {api_key}",
+                "X-Hub-Key": api_key,
+            }
+            now = time.time()
+            with _REMOTE_LOCK:
+                ui_connected = _REMOTE_UI_LAST_SEEN > 0 and (now - _REMOTE_UI_LAST_SEEN) <= 12.0
+                ui_state = dict(_REMOTE_UI_STATE)
+            payload = {
+                "client_id": cid,
+                "computer_name": os.environ.get("COMPUTERNAME") or socket.gethostname(),
+                "version": _read_local_version(),
+                "pid": os.getpid(),
+                "uptime_s": round(now - _REMOTE_START_TS, 1),
+                "ui_connected": ui_connected,
+                "ui_state": ui_state,
+                "capacity": _hub_relay_brief_capacity(),
+            }
+
+            def _post_ack(cmd_id: str, action: str, ok: bool, message: str, result=None):
+                try:
+                    with _REMOTE_LOCK:
+                        cur_ui = dict(_REMOTE_UI_STATE)
+                    sess.post(
+                        f"{hub_url}/api/hub/remote/ack",
+                        json={
+                            "client_id": cid,
+                            "cmd_id": cmd_id,
+                            "action": action,
+                            "ok": ok,
+                            "message": message,
+                            "result": result,
+                            "ui_state": cur_ui,
+                        },
+                        headers=headers,
+                        timeout=8,
+                    )
+                except Exception:
+                    pass
+
+            resp = sess.post(f"{hub_url}/api/hub/remote/checkin", json=payload, headers=headers, timeout=8)
+            if resp.status_code == 200:
+                data = resp.json()
+                cmds = data.get("commands") if isinstance(data, dict) else None
+                if isinstance(cmds, list):
+                    for cmd in cmds:
+                        if isinstance(cmd, dict):
+                            threading.Thread(
+                                target=_hub_relay_exec_command,
+                                args=(cmd, _post_ack),
+                                daemon=True,
+                                name=f"hub_rcmd_{cmd.get('action', '')}",
+                            ).start()
+        except Exception:
+            pass
+        time.sleep(3.5)
+
+
+def _start_hub_remote_relay() -> None:
+    global _HUB_RELAY_STARTED
+    with _HUB_RELAY_LOCK:
+        if _HUB_RELAY_STARTED:
+            return
+        _HUB_RELAY_STARTED = True
+    threading.Thread(target=_hub_remote_relay_loop, daemon=True, name="hub_remote_relay").start()
 
 
 @app.on_event("shutdown")
