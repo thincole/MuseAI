@@ -2876,6 +2876,11 @@ ACCOUNT_FAULT_MARKERS = (
     "hệ thống tạo video đang", "hệ thống làm video đang lỗi", "hệ thống video đang lỗi", "hệ thống video báo lỗi",
     "công cụ tạo video đang không khả dụng", "bên tạo video đang không khả dụng",
     "lỗi hệ thống video", "lỗi hệ thống 502", "video service returned an error", "temporarily unavailable",
+    # Lỗi lưu/ghép/ổ đĩa phía máy trạm (không phải lỗi SP) -> trả SP về hàng chờ, KHÔNG đánh failed / video_round=-1
+    "Hết thời gian chờ lưu/ghép video", "Lỗi lưu/ghép video",
+    "Lỗi lưu file video", "Không thể chuyển file video",
+    "No space left on device", "Errno 28",
+    "tạm chặn nhận render mới", "không đốt tài khoản",
 )
 MAX_REQUEUE = 3                      # 1 SP bị trả về hàng chờ tối đa chừng này lần, quá thì đánh `failed`
 REQUEUE_FILE = os.path.join(CFG.data_dir, "requeue_counts.json")

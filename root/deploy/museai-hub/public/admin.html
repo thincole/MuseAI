@@ -69,6 +69,25 @@
 
   <div class="card">
     <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+      <div>
+        <b>🌐 Kho Proxy Trung Tâm (Fake IP tự động cho toàn bộ máy trạm)</b>
+        <span id="hubProxyBadge" class="pill p-dim" style="margin-left:8px">Đang tải...</span>
+      </div>
+      <div class="row">
+        <label style="font-size:12.5px;display:flex;align-items:center;gap:6px;cursor:pointer">
+          <input type="checkbox" id="hubProxyEnabled"> Bật phát Proxy cho toàn dàn
+        </label>
+        <button class="ok" onclick="saveHubProxies()">Lưu & Áp dụng ngay</button>
+      </div>
+    </div>
+    <div style="font-size:12px;color:var(--dim);margin-bottom:6px">
+      Dán danh sách proxy US/EU mỗi dòng 1 con (<code>host:port:user:pass</code> hoặc <code>http://...</code> / <code>socks5://...</code>). Khi bật, mọi máy trạm nối Hub tự động dùng kho proxy này (không cần bật HMA/VPN trên máy trạm); tắt đi thì máy trạm quay lại dùng mạng/VPN riêng.
+    </div>
+    <textarea id="hubProxyTxt" rows="4" style="width:100%" placeholder="phoenix.tunproxy.net:46719:user:pass"></textarea>
+  </div>
+
+  <div class="card">
+    <div class="row" style="justify-content:space-between;margin-bottom:8px;">
       <b>Nhập Cookie hàng loạt (email|cookie mỗi dòng)</b>
       <div class="row">
         <button class="sec" onclick="exportAccs('txt')">Xuất TXT</button>
@@ -139,6 +158,7 @@ async function loadStatus(){
     ['Đang thuê', d.active_leases_count, '#a78bfa'],
     ['Nghỉ cooldown', d.cooldown_accounts ?? 0, '#fbbf24'],
     ['Bị khóa', d.locked_accounts, '#f87171'],
+    ['Proxy Trung Tâm', d.hub_proxy_enabled ? `BẬT (${d.hub_proxy_count||0})` : `TẮT (${d.hub_proxy_count||0})`, d.hub_proxy_enabled ? '#34d399' : '#94a3b8'],
   ];
   document.getElementById('statsGrid').innerHTML = cards.map(([k,v,c]) =>
     `<div class="stat"><div class="k">${k}</div><div class="v" style="color:${c}">${v}</div></div>`
@@ -203,8 +223,25 @@ function exportAccs(fmt){
   const k = encodeURIComponent(keyEl.value.trim());
   window.open(`/api/hub/export?format=${fmt}&alive_only=false&key=${k}`, '_blank');
 }
+async function loadHubProxies(){
+  const d = await api('/admin/proxies');
+  const en = !!d.enabled;
+  const cnt = d.count || 0;
+  document.getElementById('hubProxyEnabled').checked = en;
+  document.getElementById('hubProxyTxt').value = (d.proxies || []).join('\n');
+  const b = document.getElementById('hubProxyBadge');
+  b.textContent = en ? `ĐANG BẬT · ${cnt} proxy` : `ĐANG TẮT · ${cnt} proxy`;
+  b.className = 'pill ' + (en && cnt > 0 ? 'p-ok' : 'p-dim');
+}
+async function saveHubProxies(){
+  const enabled = document.getElementById('hubProxyEnabled').checked;
+  const proxies = document.getElementById('hubProxyTxt').value;
+  const r = await api('/admin/proxies', {method:'POST', body:JSON.stringify({enabled, proxies})});
+  toast(`Đã lưu ${r.count} proxy (${r.enabled ? 'ĐANG BẬT' : 'ĐANG TẮT'})`);
+  await Promise.all([loadHubProxies(), loadStatus()]);
+}
 async function refreshAll(){
-  try { await Promise.all([loadStatus(), loadAccounts(curPage)]); }
+  try { await Promise.all([loadStatus(), loadAccounts(curPage), loadHubProxies()]); }
   catch(e){ toast(e.message); }
 }
 refreshAll();

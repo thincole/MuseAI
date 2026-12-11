@@ -161,11 +161,16 @@ def set_engine_mode(mode: str) -> str:
 def _format_proxy_url(p_str: str | None) -> str | None:
     if not p_str:
         return None
+    raw = str(p_str).strip()
+    if not raw:
+        return None
+    if "://" in raw:
+        return raw
     try:
         import proxy_manager
-        parsed = proxy_manager.parse_proxy_str(p_str)
+        parsed = proxy_manager.parse_proxy_str(raw)
         if not parsed:
-            return p_str if "://" in p_str else f"http://{p_str}"
+            return f"http://{raw}"
         host, port = parsed["host"], int(parsed["port"])
         user, pwd = parsed.get("user") or "", parsed.get("pass") or ""
         if host in ("127.0.0.1", "localhost") and not user:
@@ -175,19 +180,43 @@ def _format_proxy_url(p_str: str | None) -> str | None:
             return f"http://{quote(user, safe='')}:{quote(pwd, safe='')}@{host}:{port}"
         return f"http://{host}:{port}"
     except Exception:
-        return p_str if "://" in p_str else f"http://{p_str}"
+        return f"http://{raw}"
 
 
 def _resolve_noise_proxy(cur_acc: dict, rotate: bool = False, exclude_proxy: str | None = None) -> str | None:
-    """Trả về URL proxy HTTP/SOCKS cho Noise (hoặc None khi tắt Proxy / dùng HMA toàn máy).
-    Tự động bỏ qua các cổng tunnel/proxy đang bị cách ly lỗi TLS (`filter_healthy_proxies`).
-    Khi `rotate=True` (nối lại sau khi proxy cũ rớt tunnel/407/56/SSL), xoay sang proxy sống khác trong pool."""
+    """Trả về URL proxy HTTP/SOCKS cho Noise (hoặc None khi tắt Proxy / dùng VPN toàn máy).
+    Ưu tiên #1: Kho Proxy Trung Tâm trên Master Hub (hub.aptm.io.vn) — tự chạy kể cả khi máy trạm tắt Proxy/VPN cục bộ.
+    Tự động bỏ qua các proxy đang bị cách ly lỗi TLS/429 (`filter_healthy_proxies`) và xoay sang con sống khi `rotate=True`."""
     try:
         import proxy_manager
         import random
+        acc_id = cur_acc.get("id") or ""
+
+        # 1) Kho Proxy Trung Tâm từ Master Hub (máy trạm không cần cài VPN hay nhập proxy riêng)
+        if cur_acc.get("_from_hub") or store.is_hub_client():
+            hub_enabled, hub_pool = store.get_hub_proxy_pool()
+            if hub_enabled and hub_pool:
+                healthy_hub = proxy_manager.filter_healthy_proxies(
+                    hub_pool, exclude=exclude_proxy if rotate else None
+                )
+                if not healthy_hub:
+                    healthy_hub = hub_pool
+                if rotate:
+                    return _format_proxy_url(random.choice(healthy_hub))
+                # Ưu tiên proxy Hub vừa cấp chia đều theo vòng tròn lúc lease nếu còn khỏe
+                leased_px = cur_acc.get("proxy") if cur_acc.get("_hub_proxy") else None
+                if leased_px:
+                    leased_key = proxy_manager._norm_proxy_quarantine_key(leased_px)
+                    if any(proxy_manager._norm_proxy_quarantine_key(x) == leased_key for x in healthy_hub):
+                        return _format_proxy_url(leased_px)
+                idx = int(hashlib.md5(acc_id.encode("utf-8")).hexdigest()[:8], 16) % len(healthy_hub)
+                return _format_proxy_url(healthy_hub[idx])
+            if cur_acc.get("_hub_proxy") and cur_acc.get("proxy") and not rotate:
+                return _format_proxy_url(cur_acc.get("proxy"))
+
+        # 2) Fallback: cấu hình Proxy cục bộ của riêng máy này (khi Hub tắt Kho Proxy hoặc chạy độc lập)
         if not proxy_manager.is_proxy_enabled():
             return None
-        acc_id = cur_acc.get("id") or ""
         raw_pool = proxy_manager.get_cached_proxy_pool() or proxy_manager.get_manual_proxies() or []
         pool = proxy_manager.filter_healthy_proxies(raw_pool, exclude=exclude_proxy if rotate else None) if raw_pool else []
         if rotate and len(pool) > 1:
@@ -2153,10 +2182,79 @@ async def images_edits(request: Request, _=Depends(auth)):
     return _image_response(req_obj, res)
 
 
+_DISK_GUARD_LOCK = threading.Lock()
+_DISK_GUARD_CACHE: dict[str, Any] = {"ts": 0.0, "err": None}
+
+
+def _check_disk_space_for_render(min_free_gb: float | None = None) -> str | None:
+    """Chốt bảo vệ đầy ổ đĩa (< 2 GB mặc định): chặn sớm trước khi mượn TK & gọi Muse render
+    để tránh đốt hàng chục nghìn lượt quota vào ổ 0.0 GB."""
+    try:
+        thr = float(
+            min_free_gb
+            if min_free_gb is not None
+            else (os.environ.get("MUSE2API_MIN_DISK_FREE_GB", "2.0") or "2.0")
+        )
+    except (TypeError, ValueError):
+        thr = 2.0
+    if thr <= 0:
+        return None
+    now = time.monotonic()
+    if min_free_gb is None and (now - _DISK_GUARD_CACHE["ts"]) < 5.0:
+        return _DISK_GUARD_CACHE["err"]
+    with _DISK_GUARD_LOCK:
+        now = time.monotonic()
+        if min_free_gb is None and (now - _DISK_GUARD_CACHE["ts"]) < 5.0:
+            return _DISK_GUARD_CACHE["err"]
+        err_msg = None
+        checked_roots: set[str] = set()
+        paths_to_check = [CFG.media_dir, CFG.data_dir]
+        try:
+            sp_cfg = _get_shopee_settings()
+            for k in ("out_dir", "out_dir_v2"):
+                p = str(sp_cfg.get(k) or "").strip()
+                if p:
+                    paths_to_check.append(p)
+        except Exception:
+            pass
+        for p in paths_to_check:
+            if not p:
+                continue
+            probe_p = p
+            while probe_p and not os.path.exists(probe_p):
+                parent = os.path.dirname(probe_p)
+                if parent == probe_p:
+                    break
+                probe_p = parent
+            if not probe_p or not os.path.exists(probe_p):
+                continue
+            drv = os.path.splitdrive(os.path.abspath(probe_p))[0].upper() or probe_p
+            if drv in checked_roots:
+                continue
+            checked_roots.add(drv)
+            try:
+                free_gb = shutil.disk_usage(probe_p).free / (1024 ** 3)
+                if free_gb < thr:
+                    err_msg = (
+                        f"Ổ đĩa {drv} sắp đầy (còn {free_gb:.2f} GB < {thr:.1f} GB) — "
+                        f"tạm chặn nhận render mới để không đốt tài khoản!"
+                    )
+                    break
+            except OSError:
+                continue
+        if min_free_gb is None:
+            _DISK_GUARD_CACHE["ts"] = now
+            _DISK_GUARD_CACHE["err"] = err_msg
+        return err_msg
+
+
 # ------------------------- 生视频（异步任务） -------------------------
 @app.post("/v1/videos")
 @app.post("/v1/videos/generations")
 async def create_video(req: VideoRequest, _=Depends(auth)):
+    disk_err = _check_disk_space_for_render()
+    if disk_err:
+        raise HTTPException(507, disk_err)
     ref_img = None
     if req.reference_image:
         ref_img = req.reference_image
@@ -7506,9 +7604,16 @@ def get_proxy_status(request: Request):
         hma_running = proxy_manager._hma_is_running_unlocked()
         hma_port = proxy_manager._hma_port if hma_running else None
         hma_ad = (proxy_manager._hma_meta.get("adapter") or {}) if hma_running else None
+    hub_px_en, hub_px_pool = (False, [])
+    try:
+        hub_px_en, hub_px_pool = store.get_hub_proxy_pool()
+    except Exception:
+        pass
     return {
         "success": True,
         "enabled": proxy_manager.is_proxy_enabled(),
+        "hub_proxy_enabled": bool(hub_px_en),
+        "hub_proxy_count": len(hub_px_pool),
         "provider": proxy_manager.get_provider(),
         "webshare_key_set": bool(proxy_manager.get_webshare_key()),
         "manual_proxies": proxy_manager.get_manual_proxies(),
@@ -8035,6 +8140,53 @@ import concurrent.futures
 _SAVE_VIDEO_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=128, thread_name_prefix="shopee_save")
 _SAVE_JOBS: dict[str, dict[str, Any]] = {}
 _SAVE_JOBS_LOCK = threading.Lock()
+_PENDING_SAVE_PAYLOADS: dict[str, dict[str, Any]] = {}
+_PENDING_SAVE_FLUSH_TIMER: threading.Timer | None = None
+_PENDING_SAVE_FILE = os.path.join(CFG.data_dir, "pending_save_jobs.json")
+
+
+def _compact_pending_save_payload(req: dict) -> dict:
+    return {
+        "filename": str(req.get("filename") or "").strip(),
+        "item_id": str(req.get("item_id") or "").strip(),
+        "target_name": str(req.get("target_name") or "").strip(),
+        "out_dir": str(req.get("out_dir") or "").strip(),
+        "ghep_anh": bool(req.get("ghep_anh", False)),
+        "image_url": str(req.get("image_url") or "").strip(),
+        "duration": req.get("duration"),
+        "video_round": int(req.get("video_round") or 1) if str(req.get("video_round") or "").isdigit() else 1,
+        "outro_variant": str(req.get("outro_variant") or "").strip(),
+        "daily_out_subdir": req.get("daily_out_subdir"),
+        "queued_at": time.time(),
+    }
+
+
+def _flush_pending_save_payloads_sync() -> None:
+    global _PENDING_SAVE_FLUSH_TIMER
+    with _SAVE_JOBS_LOCK:
+        _PENDING_SAVE_FLUSH_TIMER = None
+        snapshot = list(_PENDING_SAVE_PAYLOADS.values())
+    try:
+        if not snapshot:
+            if os.path.exists(_PENDING_SAVE_FILE):
+                try:
+                    os.remove(_PENDING_SAVE_FILE)
+                except OSError:
+                    shopee_engine._atomic_write_json(_PENDING_SAVE_FILE, [], compact=True)
+        else:
+            shopee_engine._atomic_write_json(_PENDING_SAVE_FILE, snapshot, compact=True)
+    except Exception:
+        pass
+
+
+def _schedule_pending_save_flush_locked() -> None:
+    global _PENDING_SAVE_FLUSH_TIMER
+    if _PENDING_SAVE_FLUSH_TIMER is not None:
+        return
+    t = threading.Timer(1.0, _flush_pending_save_payloads_sync)
+    t.daemon = True
+    _PENDING_SAVE_FLUSH_TIMER = t
+    t.start()
 
 
 def _save_rendered_video_sync(req: dict) -> dict:
@@ -8357,6 +8509,8 @@ def _run_async_save_job(job_id: str, payload: dict) -> None:
                 "result": res,
                 "status_code": 200,
             }
+            if _PENDING_SAVE_PAYLOADS.pop(job_id, None) is not None:
+                _schedule_pending_save_flush_locked()
     except HTTPException as he:
         with _SAVE_JOBS_LOCK:
             _SAVE_JOBS[job_id] = {
@@ -8365,6 +8519,10 @@ def _run_async_save_job(job_id: str, payload: dict) -> None:
                 "error": str(he.detail),
                 "status_code": he.status_code,
             }
+            # Chỉ xóa khỏi pending nếu lỗi 400 (thiếu nguồn) hoặc clip đã được cứu sang temp (502);
+            # lỗi 500 (treo/lỗi ghi ổ đích) giữ lại mapping để Cuu_Video_SSD_Stage.bat ghép/lưu lại.
+            if he.status_code != 500 and _PENDING_SAVE_PAYLOADS.pop(job_id, None) is not None:
+                _schedule_pending_save_flush_locked()
     except Exception as exc:
         with _SAVE_JOBS_LOCK:
             _SAVE_JOBS[job_id] = {
@@ -8382,6 +8540,7 @@ async def save_rendered_video(req: dict):
     if req.get("async_mode"):
         job_id = "sv_" + uuid.uuid4().hex[:12]
         now = time.time()
+        compact_meta = _compact_pending_save_payload(req)
         with _SAVE_JOBS_LOCK:
             if len(_SAVE_JOBS) > 200:
                 stale = [k for k, v in _SAVE_JOBS.items() if now - v.get("ts", 0) > 600]
@@ -8390,8 +8549,11 @@ async def save_rendered_video(req: dict):
             _SAVE_JOBS[job_id] = {
                 "status": "running",
                 "ts": now,
-                "item_id": str(req.get("item_id") or ""),
+                "item_id": compact_meta["item_id"],
             }
+            if compact_meta["item_id"] and compact_meta["filename"]:
+                _PENDING_SAVE_PAYLOADS[job_id] = compact_meta
+                _schedule_pending_save_flush_locked()
         _SAVE_VIDEO_EXECUTOR.submit(_run_async_save_job, job_id, dict(req))
         return {"success": True, "async_job_id": job_id, "queued": True}
     return await asyncio.to_thread(_save_rendered_video_sync, req)
@@ -9113,6 +9275,10 @@ async def _maintenance_loop():
 @app.on_event("shutdown")
 def _shutdown():
     engine.stop()
+    try:
+        _flush_pending_save_payloads_sync()
+    except Exception:
+        pass
     try:
         if _SHOPEE_COMPLETE_QUEUE is not None:
             _SHOPEE_COMPLETE_QUEUE.stop_and_flush(timeout=3.5)

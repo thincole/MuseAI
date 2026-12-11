@@ -529,6 +529,37 @@ class Store:
             return data
         return cache.get("data") if cache else None
 
+    def get_hub_proxy_pool(self, force: bool = False) -> tuple[bool, list[str]]:
+        """Đồng bộ kho Proxy Trung Tâm từ Master Hub (cache 60s, không gây bão request khi 300 luồng chạy).
+        Trả về (enabled, proxies). Nếu Hub tắt kho proxy hoặc không phải máy trạm Hub -> (False, [])."""
+        if not self.is_hub_client():
+            return False, []
+        now = time.time()
+        cache = getattr(self, "_HUB_PROXY_CACHE", None)
+        if cache and not force and (now - cache.get("ts", 0.0)) < 60.0:
+            return bool(cache.get("enabled")), list(cache.get("proxies") or [])
+        lock = getattr(self, "_HUB_PROXY_LOCK", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._HUB_PROXY_LOCK = lock
+        with lock:
+            now = time.time()
+            cache = getattr(self, "_HUB_PROXY_CACHE", None)
+            if cache and not force and (now - cache.get("ts", 0.0)) < 60.0:
+                return bool(cache.get("enabled")), list(cache.get("proxies") or [])
+            code, data = self._send_hub_req("GET", "/api/hub/proxies", timeout=5.0)
+            if code == 200 and isinstance(data, dict):
+                enabled = bool(data.get("enabled"))
+                proxies = [str(x).strip() for x in (data.get("proxies") or []) if str(x or "").strip()]
+                self._HUB_PROXY_CACHE = {"ts": now, "ok_ts": now, "enabled": enabled and bool(proxies), "proxies": proxies}
+                return bool(self._HUB_PROXY_CACHE["enabled"]), list(proxies)
+            # Lỗi mạng thoáng qua -> giữ lại danh sách cũ thêm tối đa 10 phút, thử cập nhật lại sau 15s
+            if cache and (now - cache.get("ok_ts", 0.0)) < 600.0:
+                cache["ts"] = now - 45.0
+                return bool(cache.get("enabled")), list(cache.get("proxies") or [])
+            self._HUB_PROXY_CACHE = {"ts": now - 45.0, "ok_ts": 0.0, "enabled": False, "proxies": []}
+            return False, []
+
     def _ensure_hub_heartbeat(self):
         if getattr(self, "_hub_hb_started", False):
             return

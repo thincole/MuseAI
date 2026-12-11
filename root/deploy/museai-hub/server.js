@@ -256,7 +256,41 @@ const state = {
   timeoutStreak: new Map(),
   outcomes: new Map(),      // aid -> boolean[] (max QUALITY_WINDOW)
   outcomeTs: new Map(),
+
+  // Centralized Proxy Pool distributed to all worker PCs
+  proxyPoolEnabled: false,
+  proxyPool: [],            // string[] normalized proxies
+  proxyPoolUpdatedAt: 0,
+  proxySeq: 0,
 };
+
+function normalizeProxyList(raw) {
+  let lines = [];
+  if (Array.isArray(raw)) {
+    lines = raw.map((x) => String(x || ''));
+  } else if (typeof raw === 'string') {
+    lines = raw.split(/\r?\n/);
+  }
+  const seen = new Set();
+  const out = [];
+  for (const line of lines) {
+    const s = line.trim();
+    if (!s || s.startsWith('#') || s.startsWith('//')) continue;
+    // Accept ip:port, ip:port:user:pass, user:pass@ip:port, or scheme://...
+    if (!s.includes(':')) continue;
+    if (seen.has(s)) continue;
+    seen.add(s);
+    out.push(s);
+  }
+  return out;
+}
+
+function pickHubProxy() {
+  if (!state.proxyPoolEnabled || state.proxyPool.length === 0) return null;
+  const idx = state.proxySeq % state.proxyPool.length;
+  state.proxySeq = (state.proxySeq + 1) % 1000000000;
+  return state.proxyPool[idx];
+}
 
 function rowToAccount(r) {
   const acc = {
@@ -357,6 +391,16 @@ async function initDatabase() {
     if (r.key === 'max_jobs_per_account') state.maxJobsPerAccount = parseInt(r.value, 10) >= 2 ? 2 : 1;
     else if (r.key === 'dispatch_mode' && ['even', 'smart', 'concentrate'].includes(r.value)) state.dispatchMode = r.value;
     else if (r.key === 'skip_exhausted') state.skipExhausted = r.value !== 'false' && r.value !== '0';
+    else if (r.key === 'hub_proxy_pool') {
+      try {
+        const parsed = JSON.parse(r.value);
+        if (parsed && typeof parsed === 'object') {
+          state.proxyPoolEnabled = Boolean(parsed.enabled);
+          state.proxyPool = normalizeProxyList(parsed.proxies);
+          state.proxyPoolUpdatedAt = Number(parsed.updated_at) || 0;
+        }
+      } catch (_) {}
+    }
   }
 
   const accRows = await hubPool.query('SELECT * FROM muse_accounts ORDER BY created_at ASC, id ASC');
@@ -964,6 +1008,9 @@ function getPoolSummary() {
     available_for_lease: availableSlots,
     active_leases: leasesList,
     connected_clients: clientsDict,
+    hub_proxy_enabled: state.proxyPoolEnabled,
+    hub_proxy_count: state.proxyPool.length,
+    hub_proxy_updated_at: state.proxyPoolUpdatedAt,
   };
 }
 
@@ -1272,6 +1319,9 @@ app.post('/api/hub/lease', hubAuth, (req, res) => {
   acc.use_count = (acc.use_count || 0) + 1;
   markDirty(acc.id);
 
+  const assignedProxy = pickHubProxy();
+  const leasedAcc = assignedProxy ? Object.assign({}, acc, { proxy: assignedProxy, _hub_proxy: true }) : acc;
+
   return res.json({
     success: true,
     message: 'Thành công',
@@ -1280,7 +1330,61 @@ app.post('/api/hub/lease', hubAuth, (req, res) => {
     slot_label: `Slot ${slotNumber}/${maxPerAcc}`,
     expires_at: lease.expires_at,
     timeout_sec: lease.timeout_sec,
-    account: acc,
+    hub_proxy: assignedProxy,
+    hub_proxy_enabled: state.proxyPoolEnabled && state.proxyPool.length > 0,
+    account: leasedAcc,
+  });
+});
+
+// Centralized Proxy Pool endpoints (read by workers, managed from Web Admin)
+app.get('/api/hub/proxies', hubAuth, (req, res) => {
+  const ip = getRealClientIp(req);
+  const cid = String(req.headers['x-client-id'] || '').trim();
+  if (cid) registerClientActivity(cid, ip, 'proxies');
+  const active = state.proxyPoolEnabled && state.proxyPool.length > 0;
+  return res.json({
+    success: true,
+    enabled: active,
+    configured_enabled: state.proxyPoolEnabled,
+    count: active ? state.proxyPool.length : 0,
+    total_stored: state.proxyPool.length,
+    updated_at: state.proxyPoolUpdatedAt,
+    proxies: active ? state.proxyPool : [],
+  });
+});
+
+app.get('/admin/proxies', hubAuth, (_req, res) => {
+  return res.json({
+    success: true,
+    enabled: state.proxyPoolEnabled,
+    count: state.proxyPool.length,
+    updated_at: state.proxyPoolUpdatedAt,
+    proxies: state.proxyPool,
+  });
+});
+
+app.post('/admin/proxies', hubAuth, async (req, res) => {
+  const b = req.body || {};
+  let nextList = state.proxyPool;
+  if (b.proxies !== undefined) {
+    const parsed = normalizeProxyList(b.proxies);
+    nextList = b.append ? normalizeProxyList([...state.proxyPool, ...parsed]) : parsed;
+  }
+  const nextEnabled = b.enabled !== undefined ? Boolean(b.enabled) : state.proxyPoolEnabled;
+  const nowTs = nowInt();
+  state.proxyPool = nextList;
+  state.proxyPoolEnabled = nextEnabled;
+  state.proxyPoolUpdatedAt = nowTs;
+  state.proxySeq = 0;
+  await saveSetting(
+    'hub_proxy_pool',
+    JSON.stringify({ enabled: state.proxyPoolEnabled, proxies: state.proxyPool, updated_at: nowTs })
+  );
+  return res.json({
+    success: true,
+    enabled: state.proxyPoolEnabled,
+    count: state.proxyPool.length,
+    updated_at: nowTs,
   });
 });
 
