@@ -49,21 +49,38 @@ from noise.connection import Keypair, NoiseConnection
 # 1) Vá muse-cli: CHIA NHỎ khung gửi đi (Noise max 65.535 B/message)
 # ─────────────────────────────────────────────────────────────────────────────
 SEND_CHUNK = 60000
+WS_SEND_TIMEOUT = max(3.0, float(os.environ.get("MUSE_WS_SEND_TIMEOUT", "15.0") or 15.0))
+WS_ENVELOPE_TIMEOUT = max(WS_SEND_TIMEOUT, float(os.environ.get("MUSE_WS_ENVELOPE_TIMEOUT", "25.0") or 25.0))
 
 
 def _send_envelope_chunked(self, service_id, frame_bytes):
     outer = ServiceRequest(service=service_id, payload=frame_bytes).SerializeToString()
     chunk_id = struct.unpack("<q", os.urandom(8))[0]
     parts = [outer[i:i + SEND_CHUNK] for i in range(0, len(outer), SEND_CHUNK)] or [b""]
+    per_chunk = float(getattr(self, "_send_timeout", None) or WS_SEND_TIMEOUT)
+    total_budget = max(per_chunk, WS_ENVELOPE_TIMEOUT if len(parts) > 1 else per_chunk)
+    deadline = time.monotonic() + total_budget
     with self._send_lock:
         for i, p in enumerate(parts):
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                self._ws_broken = True
+                raise TimeoutError("gateway send timed out")
             fr = NoiseTransportFrame(
                 chunk_id=chunk_id,
                 chunk_index=i,
                 total_chunks=len(parts),
                 payload=p,
             )
-            self.ws.send_bytes(bytes(self.noise.encrypt(fr.SerializeToString())))
+            payload = bytes(self.noise.encrypt(fr.SerializeToString()))
+            try:
+                self.ws.send_bytes(payload, timeout=min(per_chunk, rem))
+            except (WebSocketTimeout, rq.exceptions.Timeout):
+                self._ws_broken = True
+                raise TimeoutError("gateway send timed out") from None
+            except BaseException:
+                self._ws_broken = True
+                raise
 
 
 Gateway._send_envelope = _send_envelope_chunked
@@ -254,6 +271,9 @@ def _is_proxy_transport_err(exc: Exception) -> bool:
             "brokenpipe",
             "eof occurred",
             "failed to perform",
+            "gateway send timed out",
+            "websockettimeout",
+            "socket write timeout",
         )
     )
 
@@ -537,6 +557,8 @@ class ProxiedGateway(Gateway):
         self._send_lock = threading.Lock()
         self._recv_lock = threading.Lock()
         self._chunks = {}
+        self._ws_broken = False
+        self._send_timeout = WS_SEND_TIMEOUT
 
 
 def mo_gateway(
@@ -616,11 +638,20 @@ def mo_gateway(
             _ws_sem.release()
 
 
-def _dong(gw):
+def _dong(gw, force: bool = False):
     try:
-        gw.close()
+        ws = getattr(gw, "ws", None)
+        if ws is None:
+            return
+        if force or getattr(gw, "_ws_broken", False) or getattr(ws, "closed", False):
+            ws.terminate()
+        else:
+            ws.close(timeout=1.5)
     except Exception:
-        pass
+        try:
+            gw.ws.terminate()
+        except Exception:
+            pass
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -638,20 +669,27 @@ def _mo_phien(gw) -> str:
     return sid
 
 
-def _dong_phien(gw, sid):
-    if sid:
-        for m in ("chat.cancel", "session.delete"):
-            try:
-                gw.call_json(
-                    m,
-                    body={"method": "/api/session/delete", "session_id": sid}
-                    if m == "session.delete"
-                    else {"session_id": sid},
-                    timeout=8,
-                )
-            except Exception:
-                pass
-    _dong(gw)
+def _dong_phien(gw, sid, skip_rpc: bool = False):
+    broken = skip_rpc or getattr(gw, "_ws_broken", False) or getattr(getattr(gw, "ws", None), "closed", False)
+    if sid and not broken:
+        prev_send_to = getattr(gw, "_send_timeout", WS_SEND_TIMEOUT)
+        gw._send_timeout = 4.0
+        try:
+            for m in ("chat.cancel", "session.delete"):
+                try:
+                    gw.call_json(
+                        m,
+                        body={"method": "/api/session/delete", "session_id": sid}
+                        if m == "session.delete"
+                        else {"session_id": sid},
+                        timeout=4.0,
+                    )
+                except Exception:
+                    gw._ws_broken = True
+                    break
+        finally:
+            gw._send_timeout = prev_send_to
+    _dong(gw, force=bool(broken or getattr(gw, "_ws_broken", False)))
 
 
 def muc_chu(t: str) -> dict:
@@ -730,8 +768,10 @@ def hoi_chu(
     except MuseLoi:
         raise
     except GatewayError as e:
+        gw._ws_broken = True
         raise MuseLoi("tam", f"gateway status={e.status}", e.status) from None
     except Exception as e:
+        gw._ws_broken = True
         raise MuseLoi("tam", f"{type(e).__name__}: {str(e)[:150]}") from None
     finally:
         _dong_phien(gw, sid)
@@ -791,7 +831,7 @@ def _cho_tep(
                     raise MuseLoi("tam", f"đứt kết nối WS khi chờ kết quả ({type(exc).__name__}: {str(exc)[:100]})") from None
                 reconnects += 1
                 consec_err = 0
-                _dong(gw)
+                _dong(gw, force=True)
                 time.sleep(0.6 + 0.8 * random.random())
                 gw = mo_gateway(cookie, min(han, time.time() + 30.0), proxy=proxy, proxy_getter=proxy_getter, on_proxy_bad=on_proxy_bad)
             continue
@@ -905,7 +945,7 @@ def tao_anh(
                 break
             except Exception:
                 if dl_try == 0 and time.time() + 12.0 < han:
-                    _dong(gw)
+                    _dong(gw, force=True)
                     gw = mo_gateway(cookie, min(han, time.time() + 25.0), proxy=proxy, proxy_getter=proxy_getter, on_proxy_bad=on_proxy_bad)
                     continue
                 raise
@@ -918,12 +958,18 @@ def tao_anh(
         return KetQuaAnh(b, fmt, w, h, wall_s, cpu_s)
     except MuseLoi as e:
         err_msg = f"{e.loai}: {e}"
+        if e.loai == "tam" and gw is not None:
+            gw._ws_broken = True
         raise
     except GatewayError as e:
         err_msg = f"gateway status={e.status}"
+        if gw is not None:
+            gw._ws_broken = True
         raise MuseLoi("tam", err_msg, e.status) from None
     except Exception as e:
         err_msg = f"{type(e).__name__}: {str(e)[:150]}"
+        if gw is not None:
+            gw._ws_broken = True
         raise MuseLoi("tam", err_msg) from None
     finally:
         if gw is not None:
@@ -978,7 +1024,7 @@ def tao_video(
             except Exception:
                 tam.unlink(missing_ok=True)
                 if dl_try == 0:
-                    _dong(gw)
+                    _dong(gw, force=True)
                     gw = mo_gateway(cookie, time.time() + 30.0, proxy=proxy, proxy_getter=proxy_getter, on_proxy_bad=on_proxy_bad)
                     continue
                 raise
@@ -995,12 +1041,18 @@ def tao_video(
         return KetQuaVideo(dich, size, wall_s, cpu_s, gw.vm_id)
     except MuseLoi as e:
         err_msg = f"{e.loai}: {e}"
+        if e.loai == "tam" and gw is not None:
+            gw._ws_broken = True
         raise
     except GatewayError as e:
         err_msg = f"gateway status={e.status}"
+        if gw is not None:
+            gw._ws_broken = True
         raise MuseLoi("tam", err_msg, e.status) from None
     except Exception as e:
         err_msg = f"{type(e).__name__}: {str(e)[:150]}"
+        if gw is not None:
+            gw._ws_broken = True
         raise MuseLoi("tam", err_msg) from None
     finally:
         if gw is not None:
