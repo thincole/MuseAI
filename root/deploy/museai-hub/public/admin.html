@@ -100,7 +100,7 @@
       </div>
     </div>
     <div style="font-size:12px;color:var(--dim);margin-bottom:6px">
-      Dán danh sách proxy US/EU mỗi dòng 1 con (<code>host:port:user:pass</code> hoặc <code>http://...</code> / <code>socks5://...</code>). Khi bật, mọi máy trạm nối Hub tự động dùng kho proxy này (không cần bật HMA/VPN trên máy trạm); tắt đi thì máy trạm quay lại dùng mạng/VPN riêng.
+      <b>Chế độ Hybrid (v1.3.17+):</b> Máy trạm nào <b>đang bật ProtonVPN / Proxy cục bộ</b> sẽ ưu tiên dùng VPN/Proxy riêng tốc độ cao của máy đó; máy lẻ ở xa <b>tắt Proxy cục bộ</b> (hoặc khi VPN rớt) sẽ tự động ăn kho proxy US trung tâm này. Dán mỗi dòng 1 proxy (<code>host:port:user:pass</code> hoặc <code>http://...</code> / <code>socks5://...</code>).
     </div>
     <textarea id="hubProxyTxt" rows="4" style="width:100%" placeholder="phoenix.tunproxy.net:46719:user:pass"></textarea>
   </div>
@@ -302,8 +302,15 @@ async function loadRemoteNodes(){
           const uiSub = n.remote_ready
             ? `<div style="font-size:11px;color:var(--dim)">UI: ${n.ui_connected?'Kết nối':'Chưa mở'} · SP: ${u.completed||0}/${u.claimed_count||0} (lỗi ${u.failed||0})</div>`
             : `<div style="font-size:11px;color:var(--dim)">Lease Hub: ${n.active_leases} · chạy update.bat 1 lần</div>`;
+          const pxTag = c.proxy_mode
+            ? (c.proxy_mode === 'local_vpn'
+                ? ` · <span style="color:#38bdf8">VPN riêng (${c.proxy_count||0})</span>`
+                : (c.proxy_mode === 'hub_proxy'
+                    ? ` · <span style="color:#34d399">Hub Proxy (${c.proxy_count||0})</span>`
+                    : ` · ${escHtml(c.proxy_mode)} (${c.proxy_count||0})`))
+            : '';
           const perf = n.remote_ready
-            ? `<b>${c.goodput_vpm ?? 0} vid/p</b> · ${c.in_flight ?? n.active_leases} luồng<div style="font-size:11px;color:var(--dim)">CPU ${c.cpu_pct ?? '-'}% · RAM trống ${c.ram_available_gb ?? '-'}GB · FF ${c.ffmpeg_active ?? 0}/${c.ffmpeg_limit ?? '-'}</div>`
+            ? `<b>${c.goodput_vpm ?? 0} vid/p</b> · ${c.in_flight ?? n.active_leases} luồng${pxTag}<div style="font-size:11px;color:var(--dim)">CPU ${c.cpu_pct ?? '-'}% · RAM trống ${c.ram_available_gb ?? '-'}GB · FF ${c.ffmpeg_active ?? 0}/${c.ffmpeg_limit ?? '-'}</div>`
             : `Lease: ${n.active_leases}`;
           const dis = n.remote_ready ? '' : 'disabled style="opacity:.4;cursor:not-allowed"';
           return `<tr>

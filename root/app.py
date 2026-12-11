@@ -183,16 +183,77 @@ def _format_proxy_url(p_str: str | None) -> str | None:
         return f"http://{raw}"
 
 
+def _get_effective_proxy_mode() -> dict:
+    """Xác định nguồn proxy thực tế máy này đang chạy theo chế độ Hybrid:
+    1) Proxy/VPN cục bộ đang BẬT và có tunnel/proxy sống (vd: ProtonVPN 8 tunnel) -> ưu tiên cao nhất.
+    2) Kho Proxy Trung Tâm từ Master Hub (97 proxy US) -> tự động gánh cho máy lẻ tắt VPN/Proxy hoặc khi VPN cục bộ rớt.
+    3) Direct (không fake IP)."""
+    try:
+        import proxy_manager
+        local_on = bool(proxy_manager.is_proxy_enabled())
+        prov = str(proxy_manager.get_provider() or "").strip().lower()
+        if local_on:
+            if prov == getattr(proxy_manager, "PROVIDER_HMA", "hma"):
+                local_pool = proxy_manager.get_cached_proxy_pool() or []
+            else:
+                local_pool = proxy_manager.get_cached_proxy_pool() or proxy_manager.get_manual_proxies() or []
+            if local_pool:
+                mode = "local_vpn" if prov == getattr(proxy_manager, "PROVIDER_HMA", "hma") else f"local_{prov or 'proxy'}"
+                return {"mode": mode, "count": len(local_pool), "provider": prov}
+        if store.is_hub_client():
+            hub_enabled, hub_pool = store.get_hub_proxy_pool()
+            if hub_enabled and hub_pool:
+                return {"mode": "hub_proxy", "count": len(hub_pool), "provider": "hub"}
+        return {"mode": "direct", "count": 0, "provider": prov}
+    except Exception:
+        return {"mode": "unknown", "count": 0, "provider": ""}
+
+
 def _resolve_noise_proxy(cur_acc: dict, rotate: bool = False, exclude_proxy: str | None = None) -> str | None:
-    """Trả về URL proxy HTTP/SOCKS cho Noise (hoặc None khi tắt Proxy / dùng VPN toàn máy).
-    Ưu tiên #1: Kho Proxy Trung Tâm trên Master Hub (hub.aptm.io.vn) — tự chạy kể cả khi máy trạm tắt Proxy/VPN cục bộ.
+    """Trả về URL proxy HTTP/SOCKS cho Noise theo chế độ Hybrid (v1.3.17):
+    - Ưu tiên #1: VPN/Proxy cục bộ của máy này nếu đang BẬT và có tunnel/proxy sống (vd: ProtonVPN Multi-Tunnel 8 kết nối tốc độ cao).
+    - Ưu tiên #2 (Fallback tự động): Kho Proxy Trung Tâm trên Master Hub (hub.aptm.io.vn) — dùng cho máy lẻ tắt Proxy/VPN hoặc khi toàn bộ tunnel cục bộ tạm lỗi/rớt.
     Tự động bỏ qua các proxy đang bị cách ly lỗi TLS/429 (`filter_healthy_proxies`) và xoay sang con sống khi `rotate=True`."""
     try:
         import proxy_manager
         import random
         acc_id = cur_acc.get("id") or ""
 
-        # 1) Kho Proxy Trung Tâm từ Master Hub (máy trạm không cần cài VPN hay nhập proxy riêng)
+        # 1) Ưu tiên Proxy/VPN cục bộ nếu máy này đang BẬT và có tunnel/proxy sống (ProtonVPN 8 tunnel -> max tốc độ)
+        if proxy_manager.is_proxy_enabled():
+            prov = str(proxy_manager.get_provider() or "").strip().lower()
+            if prov == getattr(proxy_manager, "PROVIDER_HMA", "hma"):
+                # Khi chọn HMA/ProtonVPN: chỉ lấy các tunnel VPN đang sống, không rơi nhầm về danh sách manual cũ
+                raw_pool = proxy_manager.get_cached_proxy_pool() or []
+            else:
+                raw_pool = proxy_manager.get_cached_proxy_pool() or proxy_manager.get_manual_proxies() or []
+
+            if raw_pool:
+                pool = proxy_manager.filter_healthy_proxies(raw_pool, exclude=exclude_proxy if rotate else None)
+                if pool:
+                    if rotate:
+                        return _format_proxy_url(random.choice(pool))
+                    p_str = None
+                    if cur_acc.get("_from_hub"):
+                        idx = int(hashlib.md5(acc_id.encode("utf-8")).hexdigest()[:8], 16) % len(pool)
+                        p_str = pool[idx]
+                    else:
+                        if acc_id:
+                            p_str = proxy_manager.ensure_alive_proxy_for_account(acc_id)
+                            if p_str and proxy_manager._norm_proxy_quarantine_key(p_str) not in {
+                                proxy_manager._norm_proxy_quarantine_key(x) for x in pool
+                            }:
+                                p_str = None
+                        if not p_str:
+                            idx = int(hashlib.md5(acc_id.encode("utf-8")).hexdigest()[:8], 16) % len(pool)
+                            p_str = pool[idx]
+                    if p_str:
+                        return _format_proxy_url(p_str)
+                elif not (cur_acc.get("_from_hub") or store.is_hub_client()):
+                    # Máy độc lập (không nối Hub) nhưng toàn bộ local proxy đang bị quarantine -> vẫn lấy 1 con từ raw_pool
+                    return _format_proxy_url(random.choice(raw_pool))
+
+        # 2) Hybrid Fallback: Kho Proxy Trung Tâm từ Master Hub (máy lẻ không cài VPN, hoặc VPN cục bộ tạm rớt/hết tunnel khỏe)
         if cur_acc.get("_from_hub") or store.is_hub_client():
             hub_enabled, hub_pool = store.get_hub_proxy_pool()
             if hub_enabled and hub_pool:
@@ -203,7 +264,6 @@ def _resolve_noise_proxy(cur_acc: dict, rotate: bool = False, exclude_proxy: str
                     healthy_hub = hub_pool
                 if rotate:
                     return _format_proxy_url(random.choice(healthy_hub))
-                # Ưu tiên proxy Hub vừa cấp chia đều theo vòng tròn lúc lease nếu còn khỏe
                 leased_px = cur_acc.get("proxy") if cur_acc.get("_hub_proxy") else None
                 if leased_px:
                     leased_key = proxy_manager._norm_proxy_quarantine_key(leased_px)
@@ -214,34 +274,10 @@ def _resolve_noise_proxy(cur_acc: dict, rotate: bool = False, exclude_proxy: str
             if cur_acc.get("_hub_proxy") and cur_acc.get("proxy") and not rotate:
                 return _format_proxy_url(cur_acc.get("proxy"))
 
-        # 2) Fallback: cấu hình Proxy cục bộ của riêng máy này (khi Hub tắt Kho Proxy hoặc chạy độc lập)
-        if not proxy_manager.is_proxy_enabled():
-            return None
-        raw_pool = proxy_manager.get_cached_proxy_pool() or proxy_manager.get_manual_proxies() or []
-        pool = proxy_manager.filter_healthy_proxies(raw_pool, exclude=exclude_proxy if rotate else None) if raw_pool else []
-        if rotate and len(pool) > 1:
-            return _format_proxy_url(random.choice(pool))
-        if rotate and len(pool) == 1:
-            return _format_proxy_url(pool[0])
-        p_str = None
-        if cur_acc.get("_from_hub"):
-            if pool:
-                idx = int(hashlib.md5(acc_id.encode("utf-8")).hexdigest()[:8], 16) % len(pool)
-                p_str = pool[idx]
-            elif cur_acc.get("proxy"):
-                p_str = cur_acc.get("proxy")
-        else:
-            if acc_id:
-                p_str = proxy_manager.ensure_alive_proxy_for_account(acc_id)
-                if p_str and raw_pool and len(pool) > 0:
-                    if proxy_manager._norm_proxy_quarantine_key(p_str) not in {
-                        proxy_manager._norm_proxy_quarantine_key(x) for x in pool
-                    }:
-                        p_str = None
-            if not p_str and pool:
-                idx = int(hashlib.md5(acc_id.encode("utf-8")).hexdigest()[:8], 16) % len(pool)
-                p_str = pool[idx]
-        return _format_proxy_url(p_str)
+        # 3) Cuối cùng: nếu local bật mà Hub không có proxy fallback, giữ nguyên hành vi cũ cho acc local
+        if proxy_manager.is_proxy_enabled() and cur_acc.get("proxy") and not cur_acc.get("_hub_proxy"):
+            return _format_proxy_url(cur_acc.get("proxy"))
+        return None
     except Exception as exc:
         log.warning("⚠️ [Noise Proxy] Không xác định được proxy cho TK %s: %s", cur_acc.get("id"), exc)
         return None
@@ -9623,6 +9659,7 @@ _HUB_RELAY_LOCK = threading.Lock()
 def _hub_relay_brief_capacity() -> dict:
     try:
         cap = _SMART_SCHED.evaluate(mode="manual", requested=0, reset=False)
+        px_mode = _get_effective_proxy_mode()
         return {
             "cpu_pct": cap.get("cpu_pct"),
             "ram_available_gb": cap.get("ram_available_gb"),
@@ -9632,6 +9669,8 @@ def _hub_relay_brief_capacity() -> dict:
             "timeout_rate_5m": cap.get("timeout_rate_5m"),
             "ffmpeg_active": cap.get("ffmpeg_active"),
             "ffmpeg_limit": cap.get("ffmpeg_limit"),
+            "proxy_mode": px_mode.get("mode"),
+            "proxy_count": px_mode.get("count"),
         }
     except Exception:
         return {}
