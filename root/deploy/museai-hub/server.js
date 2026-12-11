@@ -384,6 +384,8 @@ async function initDatabase() {
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
     );
+    ALTER TABLE muse_accounts ADD COLUMN IF NOT EXISTS cooldown_until DOUBLE PRECISION;
+    ALTER TABLE muse_accounts ADD COLUMN IF NOT EXISTS quota_streak INTEGER NOT NULL DEFAULT 0;
   `);
 
   const setRows = await hubPool.query('SELECT key, value FROM hub_settings');
@@ -406,28 +408,42 @@ async function initDatabase() {
   const accRows = await hubPool.query('SELECT * FROM muse_accounts ORDER BY created_at ASC, id ASC');
   state.accounts.clear();
   state.labelIndex.clear();
+  state.cooldownUntil.clear();
+  state.quotaStreak.clear();
+  const bootNow = nowSec();
+  let restoredCd = 0;
   for (const r of accRows.rows) {
     const acc = rowToAccount(r);
     state.accounts.set(acc.id, acc);
     if (acc.label) state.labelIndex.set(acc.label.trim().toLowerCase(), acc.id);
+    const cdU = Number(r.cooldown_until || 0);
+    if (Number.isFinite(cdU) && cdU > bootNow) {
+      state.cooldownUntil.set(acc.id, cdU);
+      restoredCd++;
+    }
+    const qs = parseInt(r.quota_streak || 0, 10) || 0;
+    if (qs > 0) state.quotaStreak.set(acc.id, qs);
   }
-  console.log(`[Hub DB] Loaded ${state.accounts.size} accounts from PostgreSQL (${HUB_DB_NAME})`);
+  console.log(`[Hub DB] Loaded ${state.accounts.size} accounts (${restoredCd} active cooldowns) from PostgreSQL (${HUB_DB_NAME})`);
 }
 
 async function upsertAccountRow(client, a) {
+  const curCd = state.cooldownUntil.get(a.id) || 0;
+  const cdVal = curCd > nowSec() ? curCd : null;
+  const qsVal = Math.max(0, parseInt(state.quotaStreak.get(a.id) || 0, 10) || 0);
   await client.query(
     `INSERT INTO muse_accounts (
       id, label, cookies, cookies_exp, expires_at, expiry_anchor, enabled,
       created_at, last_used, last_keepalive, use_count, success_count,
       success_since_use, last_success_at, ok, note, synced_at,
       proxy, proxy_ip, proxy_status, proxy_error, proxy_assigned_at,
-      checked_at, muse_locked, quota, updated_at
+      checked_at, muse_locked, quota, cooldown_until, quota_streak, updated_at
     ) VALUES (
       $1,$2,$3::jsonb,$4::jsonb,$5,$6,$7,
       $8,$9,$10,$11,$12,
       $13,$14,$15,$16,$17,
       $18,$19,$20,$21,$22,
-      $23,$24,$25::jsonb,NOW()
+      $23,$24,$25::jsonb,$26,$27,NOW()
     )
     ON CONFLICT (id) DO UPDATE SET
       label = EXCLUDED.label,
@@ -453,6 +469,8 @@ async function upsertAccountRow(client, a) {
       checked_at = EXCLUDED.checked_at,
       muse_locked = EXCLUDED.muse_locked,
       quota = EXCLUDED.quota,
+      cooldown_until = EXCLUDED.cooldown_until,
+      quota_streak = EXCLUDED.quota_streak,
       updated_at = NOW()`,
     [
       a.id,
@@ -480,6 +498,8 @@ async function upsertAccountRow(client, a) {
       a.checked_at ? Math.floor(Number(a.checked_at)) : null,
       Boolean(a.muse_locked),
       a.quota ? JSON.stringify(a.quota) : null,
+      cdVal,
+      qsVal,
     ]
   );
 }
@@ -595,8 +615,9 @@ function recordVmOk(aid, durationS) {
   state.timeoutStreak.delete(aid);
   state.attachStreak.delete(aid);
   state.stuckStreak.delete(aid);
-  state.quotaStreak.delete(aid);
-  state.cooldownUntil.delete(aid);
+  const hadCd = state.cooldownUntil.delete(aid);
+  const hadQs = state.quotaStreak.delete(aid);
+  if (hadCd || hadQs) markDirty(aid);
   state.lastFailTs.delete(aid);
 }
 
@@ -606,6 +627,7 @@ function recordQuotaExhausted(aid) {
   const sec = QUOTA_COOLDOWN_TIERS[Math.min(n - 1, QUOTA_COOLDOWN_TIERS.length - 1)];
   const until = nowSec() + sec;
   state.cooldownUntil.set(aid, Math.max(state.cooldownUntil.get(aid) || 0, until));
+  markDirty(aid);
   return sec;
 }
 
@@ -614,6 +636,7 @@ function recordVmStuck(aid) {
   state.stuckStreak.set(aid, n);
   if (n >= STUCK_COOLDOWN_AFTER) {
     state.cooldownUntil.set(aid, Math.max(state.cooldownUntil.get(aid) || 0, nowSec() + STUCK_COOLDOWN_SECONDS));
+    markDirty(aid);
   }
 }
 
@@ -625,6 +648,7 @@ function recordTimeout(aid) {
     const neverOk = !acc || !acc.success_count;
     const sec = neverOk ? 3 * 3600 : 3600;
     state.cooldownUntil.set(aid, Math.max(state.cooldownUntil.get(aid) || 0, nowSec() + sec));
+    markDirty(aid);
   }
 }
 
@@ -793,6 +817,7 @@ function applyAccountFeedback(aid, clientId, fb) {
     const cd = Number(fb.cooldown_seconds);
     if (Number.isFinite(cd) && cd > 0) {
       state.cooldownUntil.set(aid, Math.max(state.cooldownUntil.get(aid) || 0, nowSec() + cd));
+      markDirty(aid);
     }
   }
 
@@ -1823,6 +1848,19 @@ app.post('/admin/migrate-raw', hubAuth, async (req, res) => {
   }
   return res.json({ success: true, imported: inserted, total_accounts: state.accounts.size });
 });
+
+// Graceful flush on stop so recent cooldowns/counters survive restart
+async function gracefulShutdown(sig) {
+  try {
+    console.log(`[MuseAI Hub] Received ${sig}, flushing ${state.dirtyIds.size} dirty accounts...`);
+    await flushDirtyAccounts();
+  } catch (err) {
+    console.error('[MuseAI Hub] Flush error on shutdown:', err && err.message ? err.message : err);
+  }
+  process.exit(0);
+}
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 
 // ==================== STARTUP ====================
 (async () => {
