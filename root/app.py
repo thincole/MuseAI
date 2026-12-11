@@ -9093,14 +9093,7 @@ async def admin_upgrade_now(payload: dict = Body(default={}), _=Depends(admin_au
     res = await asyncio.to_thread(_upgrade_from_github_sync)
     restart = payload.get("restart", True) if isinstance(payload, dict) else True
     if restart:
-        def _delayed_restart():
-            time.sleep(0.5)
-            try:
-                engine.stop()
-            except Exception:
-                pass
-            os._exit(0)
-        threading.Thread(target=_delayed_restart, daemon=True).start()
+        _schedule_self_restart(delay_s=0.6)
     return res
 
 
@@ -9270,6 +9263,351 @@ async def _maintenance_loop():
         except Exception as exc:  # noqa: BLE001
             log.warning("🧹 Dọn temp định kỳ lỗi (bỏ qua): %s", exc)
         await asyncio.sleep(600)
+
+
+# ==================== REMOTE CONTROL BRIDGE (v1.3.15) ====================
+_REMOTE_LOCK = threading.Lock()
+_REMOTE_QUEUE: list[dict] = []
+_REMOTE_HISTORY: list[dict] = []
+_REMOTE_UI_STATE: dict = {}
+_REMOTE_UI_LAST_SEEN: float = 0.0
+_REMOTE_START_TS: float = time.time()
+REMOTE_AUTOSTART_FILE = os.path.join(CFG.data_dir, "remote_autostart.json")
+_REMOTE_UI_ACTIONS = {"load_products", "start_batch", "stop_batch", "set_threads", "reload_ui"}
+
+
+def _read_local_version() -> str:
+    vf = os.path.join(BASE_DIR, "version.txt")
+    try:
+        if os.path.isfile(vf):
+            return open(vf, "r", encoding="utf-8").read().strip() or "unknown"
+    except Exception:
+        pass
+    return "unknown"
+
+
+def _save_remote_autostart(auto_start: dict | None, ttl_s: float = 300.0) -> bool:
+    if not isinstance(auto_start, dict) or not auto_start:
+        return False
+    os.makedirs(CFG.data_dir, exist_ok=True)
+    payload = {
+        "id": f"autostart_{uuid.uuid4().hex[:10]}",
+        "action": "start_batch",
+        "params": dict(auto_start),
+        "created_at": time.time(),
+        "expires_at": time.time() + max(30.0, min(900.0, float(ttl_s or 300.0))),
+    }
+    tmp = REMOTE_AUTOSTART_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, REMOTE_AUTOSTART_FILE)
+    return True
+
+
+def _consume_remote_autostart() -> dict | None:
+    if not os.path.isfile(REMOTE_AUTOSTART_FILE):
+        return None
+    try:
+        with open(REMOTE_AUTOSTART_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        data = None
+    try:
+        os.unlink(REMOTE_AUTOSTART_FILE)
+    except OSError:
+        pass
+    if not isinstance(data, dict):
+        return None
+    exp = float(data.get("expires_at") or 0)
+    if exp > 0 and time.time() > exp:
+        return None
+    return data
+
+
+def _has_fresh_remote_autostart() -> bool:
+    if not os.path.isfile(REMOTE_AUTOSTART_FILE):
+        return False
+    try:
+        with open(REMOTE_AUTOSTART_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return isinstance(data, dict) and time.time() <= float(data.get("expires_at") or 0)
+    except Exception:
+        return False
+
+
+def _flush_before_exit() -> None:
+    for fn in (
+        lambda: engine.stop(),
+        lambda: _flush_pending_save_payloads_sync(),
+        lambda: _SHOPEE_COMPLETE_QUEUE.stop_and_flush(timeout=3.5) if _SHOPEE_COMPLETE_QUEUE is not None else None,
+        lambda: shopee_engine.close_seed_http_session(),
+        lambda: store.flush(),
+        lambda: shopee_engine.flush_clip_cache(force=True),
+    ):
+        try:
+            fn()
+        except Exception:
+            pass
+
+
+def _spawn_relaunch_helper() -> bool:
+    """Spawn tiến trình tách biệt chờ PID cũ thoát + nhả port rồi mở lại desktop_app.py (hoặc app.py)."""
+    import subprocess
+    desktop_script = os.path.join(BASE_DIR, "desktop_app.py")
+    app_script = os.path.join(BASE_DIR, "app.py")
+    argv0 = os.path.basename(sys.argv[0] or "").lower()
+    if argv0 == "app.py" and os.path.isfile(app_script):
+        target_script = app_script
+    elif os.path.isfile(desktop_script):
+        target_script = desktop_script
+    else:
+        target_script = app_script
+
+    old_pid = os.getpid()
+    port = int(CFG.port or 18610)
+    shim = (
+        "import os, socket, subprocess, sys, time\n"
+        f"old_pid, port = {old_pid}, {port}\n"
+        f"base_dir, target = {BASE_DIR!r}, {target_script!r}\n"
+        "def _port_open(p):\n"
+        "    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+        "    s.settimeout(0.3)\n"
+        "    try:\n"
+        "        return s.connect_ex(('127.0.0.1', p)) == 0\n"
+        "    finally:\n"
+        "        s.close()\n"
+        "deadline = time.time() + 15.0\n"
+        "time.sleep(1.5)\n"
+        "while time.time() < deadline:\n"
+        "    if not _port_open(port):\n"
+        "        break\n"
+        "    time.sleep(0.4)\n"
+        "time.sleep(0.5)\n"
+        "env = os.environ.copy()\n"
+        "env.setdefault('MUSE2API_HIDE_CONSOLE', '1')\n"
+        "kw = {'cwd': base_dir, 'env': env, 'stdin': subprocess.DEVNULL, 'stdout': subprocess.DEVNULL, 'stderr': subprocess.DEVNULL}\n"
+        "if os.name == 'nt':\n"
+        "    kw['creationflags'] = subprocess.CREATE_NEW_PROCESS_GROUP\n"
+        "else:\n"
+        "    kw['start_new_session'] = True\n"
+        "subprocess.Popen([sys.executable, target], **kw)\n"
+    )
+    kw: dict = {
+        "cwd": BASE_DIR,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if os.name == "nt":
+        kw["creationflags"] = (
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        )
+    else:
+        kw["start_new_session"] = True
+    subprocess.Popen([sys.executable, "-c", shim], **kw)
+    return True
+
+
+def _schedule_self_restart(delay_s: float = 0.8, shutdown_only: bool = False) -> None:
+    def _do():
+        time.sleep(max(0.2, float(delay_s)))
+        _flush_before_exit()
+        if not shutdown_only:
+            try:
+                _spawn_relaunch_helper()
+            except Exception as exc:
+                log.error("Không thể spawn tiến trình khởi động lại MuseAI: %s", exc)
+                return
+        os._exit(0)
+
+    threading.Thread(target=_do, daemon=True, name="remote_restart").start()
+
+
+def _run_museai_updater_sync() -> dict:
+    """Chạy root/tools/update_app.py (Git hoặc ZIP chính chủ thincole/MuseAI, bảo vệ .env & data/)."""
+    import subprocess
+    updater = os.path.join(BASE_DIR, "tools", "update_app.py")
+    if not os.path.isfile(updater):
+        raise HTTPException(404, f"Không tìm thấy trình cập nhật: {updater}")
+    old_ver = _read_local_version()
+    kw: dict = {
+        "cwd": BASE_DIR,
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": 180,
+    }
+    if os.name == "nt":
+        kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    proc = subprocess.run([sys.executable, updater], **kw)
+    new_ver = _read_local_version()
+    tail_out = "\n".join((proc.stdout or "").splitlines()[-12:])
+    tail_err = "\n".join((proc.stderr or "").splitlines()[-8:])
+    return {
+        "ok": proc.returncode == 0,
+        "returncode": proc.returncode,
+        "old_version": old_ver,
+        "new_version": new_ver,
+        "changed": new_ver != old_ver,
+        "stdout_tail": tail_out,
+        "stderr_tail": tail_err,
+    }
+
+
+def _enqueue_remote_ui_command(action: str, params: dict | None = None) -> dict:
+    cmd = {
+        "id": f"cmd_{uuid.uuid4().hex[:10]}",
+        "action": action,
+        "params": dict(params or {}),
+        "created_at": time.time(),
+    }
+    with _REMOTE_LOCK:
+        _REMOTE_QUEUE.append(cmd)
+        if len(_REMOTE_QUEUE) > 50:
+            del _REMOTE_QUEUE[:-50]
+    return cmd
+
+
+def _find_remote_ack(cmd_id: str) -> dict | None:
+    with _REMOTE_LOCK:
+        for item in reversed(_REMOTE_HISTORY):
+            if item.get("cmd_id") == cmd_id:
+                return dict(item)
+    return None
+
+
+@app.get("/api/remote/state")
+def api_remote_state(_=Depends(admin_auth)):
+    """Đọc trạng thái thực tế của cửa sổ Studio và hàng đợi điều khiển từ xa."""
+    now = time.time()
+    with _REMOTE_LOCK:
+        ui_age = round(now - _REMOTE_UI_LAST_SEEN, 1) if _REMOTE_UI_LAST_SEEN > 0 else None
+        ui_connected = bool(ui_age is not None and ui_age <= 12.0)
+        ui_state = dict(_REMOTE_UI_STATE)
+        pending = list(_REMOTE_QUEUE)
+        recent = list(_REMOTE_HISTORY[-10:])
+    return {
+        "ok": True,
+        "version": _read_local_version(),
+        "computer_name": os.environ.get("COMPUTERNAME") or socket.gethostname(),
+        "client_id": store.get_hub_client_id() if hasattr(store, "get_hub_client_id") else (os.environ.get("COMPUTERNAME") or socket.gethostname()),
+        "pid": os.getpid(),
+        "uptime_s": round(now - _REMOTE_START_TS, 1),
+        "ui_connected": ui_connected,
+        "ui_age_s": ui_age,
+        "ui_state": ui_state,
+        "pending_commands": pending,
+        "recent_results": recent,
+        "autostart_armed": _has_fresh_remote_autostart(),
+    }
+
+
+@app.get("/api/remote/poll")
+def api_remote_poll(ready: int = 0, _=Depends(admin_auth)):
+    """Studio UI gọi định kỳ 2s để nhận lệnh từ xa (và lệnh auto_start 1 lần sau khi restart)."""
+    global _REMOTE_UI_LAST_SEEN
+    now = time.time()
+    cmds: list[dict] = []
+    with _REMOTE_LOCK:
+        _REMOTE_UI_LAST_SEEN = now
+        if ready and _REMOTE_QUEUE:
+            cmds = list(_REMOTE_QUEUE)
+            _REMOTE_QUEUE.clear()
+    if ready:
+        auto_cmd = _consume_remote_autostart()
+        if auto_cmd:
+            cmds.insert(0, auto_cmd)
+    return {"ok": True, "commands": cmds, "server_time": now}
+
+
+@app.post("/api/remote/ack")
+def api_remote_ack(payload: dict = Body(default={}), _=Depends(admin_auth)):
+    """Studio UI báo cáo trạng thái batch hiện tại và kết quả thực thi lệnh từ xa."""
+    global _REMOTE_UI_LAST_SEEN
+    now = time.time()
+    body = payload if isinstance(payload, dict) else {}
+    state_obj = body.get("ui_state")
+    cmd_id = str(body.get("cmd_id") or "").strip()
+    with _REMOTE_LOCK:
+        _REMOTE_UI_LAST_SEEN = now
+        if isinstance(state_obj, dict):
+            _REMOTE_UI_STATE.clear()
+            _REMOTE_UI_STATE.update(state_obj)
+            _REMOTE_UI_STATE["updated_at"] = now
+        if cmd_id:
+            rec = {
+                "cmd_id": cmd_id,
+                "action": str(body.get("action") or ""),
+                "ok": bool(body.get("ok", True)),
+                "message": str(body.get("message") or ""),
+                "result": body.get("result"),
+                "acked_at": now,
+            }
+            _REMOTE_HISTORY.append(rec)
+            if len(_REMOTE_HISTORY) > 30:
+                del _REMOTE_HISTORY[:-30]
+    return {"ok": True}
+
+
+@app.post("/api/remote/command")
+async def api_remote_command(payload: dict = Body(default={}), _=Depends(admin_auth)):
+    """Gửi lệnh điều khiển máy trạm từ xa: load_products, start_batch, stop_batch, set_threads, reload_ui, restart_app, upgrade_and_restart, shutdown_app."""
+    body = payload if isinstance(payload, dict) else {}
+    action = str(body.get("action") or "").strip().lower()
+    params = body.get("params") if isinstance(body.get("params"), dict) else {}
+    wait_ms = max(0, min(25000, int(body.get("wait_ms") or 0)))
+
+    if action == "shutdown_app":
+        _schedule_self_restart(delay_s=0.6, shutdown_only=True)
+        return {"ok": True, "action": action, "shutting_down": True}
+
+    if action == "restart_app":
+        auto_start = body.get("auto_start") or params.get("auto_start")
+        armed = _save_remote_autostart(auto_start) if isinstance(auto_start, dict) else False
+        if bool(body.get("stop_first") or params.get("stop_first")):
+            _enqueue_remote_ui_command("stop_batch", {"force": bool(body.get("force", True))})
+            await asyncio.sleep(min(5.0, max(0.5, float(body.get("stop_wait_s") or 1.5))))
+        _schedule_self_restart(delay_s=0.6, shutdown_only=False)
+        return {"ok": True, "action": action, "restarting": True, "autostart_armed": armed}
+
+    if action == "upgrade_and_restart":
+        upd = await asyncio.to_thread(_run_museai_updater_sync)
+        if not upd.get("ok"):
+            return {"ok": False, "action": action, "restarting": False, "update": upd}
+        auto_start = body.get("auto_start") or params.get("auto_start")
+        armed = _save_remote_autostart(auto_start) if isinstance(auto_start, dict) else False
+        restart = bool(body.get("restart", True))
+        if restart:
+            _schedule_self_restart(delay_s=0.8, shutdown_only=False)
+        return {"ok": True, "action": action, "restarting": restart, "autostart_armed": armed, "update": upd}
+
+    if action not in _REMOTE_UI_ACTIONS:
+        raise HTTPException(
+            400,
+            f"Lệnh không hợp lệ: '{action}'. Hỗ trợ: {sorted(_REMOTE_UI_ACTIONS | {'restart_app', 'upgrade_and_restart', 'shutdown_app'})}",
+        )
+
+    cmd = _enqueue_remote_ui_command(action, params)
+    ack = None
+    if wait_ms > 0:
+        deadline = time.monotonic() + wait_ms / 1000.0
+        while time.monotonic() < deadline:
+            ack = _find_remote_ack(cmd["id"])
+            if ack is not None:
+                break
+            await asyncio.sleep(0.25)
+
+    with _REMOTE_LOCK:
+        ui_connected = _REMOTE_UI_LAST_SEEN > 0 and (time.time() - _REMOTE_UI_LAST_SEEN) <= 12.0
+    return {
+        "ok": True if ack is None else bool(ack.get("ok")),
+        "command": cmd,
+        "ui_connected": ui_connected,
+        "ack": ack,
+    }
 
 
 @app.on_event("shutdown")

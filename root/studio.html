@@ -2298,6 +2298,7 @@
     syncResetMuseStatusOnLoad(); // khôi phục tiến độ Reset Muse nếu đang chạy nền
     fetchMachineCapacity(); // cảnh báo số luồng vượt sức máy
     setInterval(fetchMachineCapacity, 60000); // cập nhật % RAM đang dùng
+    _startRemoteControlLoop(); // cầu nối điều khiển từ xa (/api/remote/*)
 
     // Setup paste listener for clipboard image
     window.addEventListener("paste", handlePasteEvent);
@@ -6208,7 +6209,7 @@
     };
   }
 
-  async function startShopeeBatch() {
+  async function startShopeeBatch(opts = {}) {
     if (!shopeeClaimedProducts || shopeeClaimedProducts.length === 0) {
       showToast("Chưa có sản phẩm nào trong hàng đợi. Vui lòng bấm [📥 Nhận SP] trước!", "warning");
       return;
@@ -6216,11 +6217,12 @@
 
     if (isShopeeBatchRunning) return;
 
+    const skipConfirm = !!(opts && opts.skipConfirm);
     let autoThreadsMode = isAutoThreadsSelected();
 
     // Chọn quá sức máy (chế độ nhập tay) -> hỏi lại trước khi chạy (tránh lag/đơ cả máy)
     const cap = await fetchMachineCapacity();
-    if (cap && !autoThreadsMode) {
+    if (cap && !autoThreadsMode && !skipConfirm) {
       const wanted = Math.max(1, parseInt(document.getElementById("sp_threads").value) || 2);
       const effective = cachedAliveCount > 0 ? Math.min(wanted, cachedAliveCount * getShopeeJobsPerAccount()) : wanted;
       if (effective > cap.max_threads && !confirm(
@@ -8165,6 +8167,232 @@
     } catch (e) {
       showToast(`Lỗi lưu cấu hình Database: ${e.message}`, "danger");
     }
+  }
+
+  // ==================== REMOTE CONTROL BRIDGE (v1.3.15) ====================
+  let _remoteLoopStarted = false;
+  let _remoteCmdBusy = false;
+
+  function _buildRemoteUiState() {
+    const prods = Array.isArray(shopeeClaimedProducts) ? shopeeClaimedProducts : [];
+    let completed = 0, failed = 0, processing = 0, skipped = 0, pending = 0;
+    for (const p of prods) {
+      const st = p && p._status;
+      if (st === "completed") completed++;
+      else if (st === "failed") failed++;
+      else if (st === "processing") processing++;
+      else if (st === "skipped") skipped++;
+      else pending++;
+    }
+    const autoT = (typeof isAutoThreadsSelected === "function") ? isAutoThreadsSelected() : false;
+    const threadsVal = autoT ? "auto" : (parseInt(document.getElementById("sp_threads")?.value) || 0);
+    const speedTxt = document.getElementById("shopeeSpeedText")?.innerText || "";
+    return {
+      running: !!isShopeeBatchRunning,
+      stop_requested: !!shopeeStopRequested,
+      force_stop_requested: !!shopeeForceStopRequested,
+      claimed_count: prods.length,
+      completed,
+      failed,
+      processing,
+      skipped,
+      pending,
+      threads: threadsVal,
+      skip_check_clips: !!document.getElementById("sp_skip_check_clips")?.checked,
+      auto_claim: !!document.getElementById("sp_auto_claim")?.checked,
+      ffmpeg_concurrency: parseInt(document.getElementById("sp_ffmpeg_threads")?.value) || 16,
+      market: document.getElementById("sp_market")?.value || "",
+      round_mode: document.getElementById("sp_round_mode")?.value || "v1",
+      out_dir: document.getElementById("sp_out_dir")?.value || "",
+      speed_text: speedTxt,
+      batch_elapsed_s: isShopeeBatchRunning && shopeeBatchStartTime ? Math.round((Date.now() - shopeeBatchStartTime) / 1000) : 0,
+    };
+  }
+
+  async function _sendRemoteAck(extra = {}) {
+    try {
+      await fetch("/api/remote/ack", {
+        method: "POST",
+        headers: getHeaders(),
+        body: JSON.stringify(Object.assign({ ui_state: _buildRemoteUiState() }, extra)),
+      });
+    } catch (_) {}
+  }
+
+  async function _applyRemoteShopeeParams(params) {
+    if (!params || typeof params !== "object") return;
+    let threadsChanged = false;
+    if (params.threads !== undefined && params.threads !== null) {
+      const sel = document.getElementById("sp_threads_select");
+      const inp = document.getElementById("sp_threads");
+      if (String(params.threads).toLowerCase() === "auto") {
+        if (sel) sel.value = "auto";
+        if (inp) inp.style.display = "none";
+      } else {
+        const n = Math.max(1, Math.min(2000, parseInt(params.threads, 10) || 100));
+        if (sel) {
+          const hasOpt = Array.from(sel.options || []).some(o => o.value === String(n));
+          sel.value = hasOpt ? String(n) : "custom";
+        }
+        if (inp) {
+          inp.style.display = (sel && sel.value === "custom") ? "inline-block" : "none";
+          inp.value = String(n);
+        }
+      }
+      threadsChanged = true;
+    }
+    const setVal = (id, v) => {
+      if (v === undefined || v === null) return;
+      const el = document.getElementById(id);
+      if (el) el.value = String(v);
+    };
+    const setChk = (id, v) => {
+      if (v === undefined || v === null) return;
+      const el = document.getElementById(id);
+      if (el) el.checked = !!v;
+    };
+    setChk("sp_skip_check_clips", params.skip_check_clips);
+    setChk("sp_auto_claim", params.auto_claim);
+    setVal("sp_ffmpeg_threads", params.ffmpeg_concurrency);
+    setVal("sp_limit", params.limit);
+    setVal("sp_market", params.market || params.country);
+    setVal("sp_round_mode", params.round_mode);
+    setVal("sp_min_monthly_sold", params.min_monthly_sold);
+    setVal("sp_min_commission", params.min_commission);
+    setVal("sp_min_sold", params.min_sold);
+    setVal("sp_min_price", params.min_price);
+    if (params.max_price !== undefined) {
+      setVal("sp_max_price", params.max_price === null ? "" : params.max_price);
+    }
+    if (threadsChanged && typeof onShopeeThreadsChange === "function") {
+      onShopeeThreadsChange();
+    } else if (typeof saveShopeeSettings === "function") {
+      await saveShopeeSettings();
+    }
+  }
+
+  async function _execRemoteCommand(cmd) {
+    if (!cmd || !cmd.action) return;
+    const action = String(cmd.action).toLowerCase();
+    const params = cmd.params || {};
+    const cmdId = cmd.id || "";
+    try {
+      if (action === "reload_ui") {
+        await _sendRemoteAck({ cmd_id: cmdId, action, ok: true, message: "Đang tải lại giao diện Studio..." });
+        setTimeout(() => location.reload(), 200);
+        return;
+      }
+      if (action === "stop_batch") {
+        const force = !!params.force;
+        if (!isShopeeBatchRunning) {
+          await _sendRemoteAck({ cmd_id: cmdId, action, ok: true, message: "Batch không chạy" });
+          return;
+        }
+        stopShopeeBatch();
+        if (force && !shopeeForceStopRequested) {
+          stopShopeeBatch();
+        }
+        await _sendRemoteAck({
+          cmd_id: cmdId,
+          action,
+          ok: true,
+          message: force ? "Đã kích hoạt dừng khẩn cấp" : "Đã kích hoạt dừng lịch sự",
+        });
+        return;
+      }
+      if (action === "set_threads") {
+        await _applyRemoteShopeeParams(params);
+        await _sendRemoteAck({ cmd_id: cmdId, action, ok: true, message: `Đã cập nhật cấu hình luồng (${params.threads ?? "giữ nguyên"})` });
+        return;
+      }
+      if (action === "load_products") {
+        if (isShopeeBatchRunning) {
+          await _sendRemoteAck({ cmd_id: cmdId, action, ok: false, message: "Batch đang chạy — hãy dừng trước khi tải lô SP mới" });
+          return;
+        }
+        await _applyRemoteShopeeParams(params);
+        if (params.clear_first && typeof clearShopeeProductsList === "function") {
+          clearShopeeProductsList();
+        }
+        await claimShopeeProducts();
+        const cnt = Array.isArray(shopeeClaimedProducts) ? shopeeClaimedProducts.length : 0;
+        await _sendRemoteAck({ cmd_id: cmdId, action, ok: true, message: `Đã tải ${cnt} sản phẩm`, result: { claimed_count: cnt } });
+        return;
+      }
+      if (action === "start_batch") {
+        await _applyRemoteShopeeParams(params);
+        if (isShopeeBatchRunning) {
+          await _sendRemoteAck({ cmd_id: cmdId, action, ok: true, message: "Batch đã đang chạy (đã áp dụng cấu hình luồng mới)" });
+          return;
+        }
+        const needLoad = params.auto_load !== false && (!Array.isArray(shopeeClaimedProducts) || shopeeClaimedProducts.length === 0 || !!params.force_reload);
+        if (needLoad) {
+          await claimShopeeProducts();
+        }
+        const cnt = Array.isArray(shopeeClaimedProducts) ? shopeeClaimedProducts.length : 0;
+        if (cnt === 0) {
+          await _sendRemoteAck({ cmd_id: cmdId, action, ok: false, message: "Không có sản phẩm nào để chạy sau khi tải" });
+          return;
+        }
+        // Chạy batch nền (không await kết thúc cả batch, chỉ ack ngay sau khi đã khởi động)
+        startShopeeBatch({ skipConfirm: true }).catch((e) => {
+          appendShopeeLog(`❌ [Remote] Lỗi startShopeeBatch: ${e && e.message ? e.message : e}`);
+        });
+        await bgSleep(400);
+        await _sendRemoteAck({
+          cmd_id: cmdId,
+          action,
+          ok: !!isShopeeBatchRunning,
+          message: isShopeeBatchRunning ? `Đã khởi chạy batch với ${cnt} SP` : "Không thể khởi chạy batch",
+          result: { claimed_count: cnt, running: !!isShopeeBatchRunning },
+        });
+        return;
+      }
+      await _sendRemoteAck({ cmd_id: cmdId, action, ok: false, message: `Không hỗ trợ lệnh UI: ${action}` });
+    } catch (err) {
+      await _sendRemoteAck({
+        cmd_id: cmdId,
+        action,
+        ok: false,
+        message: `Lỗi thực thi ${action}: ${err && err.message ? err.message : String(err)}`,
+      });
+    }
+  }
+
+  function _startRemoteControlLoop() {
+    if (_remoteLoopStarted) return;
+    _remoteLoopStarted = true;
+    (async () => {
+      let ticks = 0;
+      await bgSleep(1200);
+      await _sendRemoteAck();
+      while (true) {
+        try {
+          if (!_remoteCmdBusy) {
+            const res = await fetch("/api/remote/poll?ready=1", { headers: getHeaders() });
+            if (res.ok) {
+              const data = await res.json();
+              const cmds = Array.isArray(data.commands) ? data.commands : [];
+              if (cmds.length > 0) {
+                _remoteCmdBusy = true;
+                try {
+                  for (const cmd of cmds) {
+                    await _execRemoteCommand(cmd);
+                  }
+                } finally {
+                  _remoteCmdBusy = false;
+                }
+              }
+            }
+          }
+          ticks++;
+          if (ticks % 3 === 0) {
+            await _sendRemoteAck();
+          }
+        } catch (_) {}
+        await bgSleep(2000);
+      }
+    })();
   }
 </script>
 </body>
