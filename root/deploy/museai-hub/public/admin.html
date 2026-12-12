@@ -71,6 +71,34 @@
 
   <div class="card">
     <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+      <div>
+        <b>🛡️ Watchdog Auto-Heal 24/7 &amp; Cảnh báo Telegram</b>
+        <span id="ahBadge" class="pill p-dim" style="margin-left:8px">Đang tải...</span>
+      </div>
+      <div class="row">
+        <label style="font-size:12.5px;display:flex;align-items:center;gap:6px;cursor:pointer">
+          <input type="checkbox" id="ahEnabled" checked> Bật tự giám sát &amp; tự sửa lỗi
+        </label>
+        <button class="ok" onclick="saveAutoHealCfg()">Lưu cấu hình</button>
+      </div>
+    </div>
+    <div class="row" style="margin-bottom:8px;font-size:12px;color:var(--dim)">
+      <input id="ahBotToken" type="password" placeholder="Telegram Bot Token (để trống = giữ nguyên)" style="flex:1;min-width:220px">
+      <input id="ahChatId" placeholder="Chat ID (tự lấy sau khi nhắn /start)" style="width:185px">
+      <button class="sec" onclick="testAutoHealTg(true)">🔍 Tự lấy Chat ID</button>
+      <button onclick="testAutoHealTg(false)">📨 Test Telegram</button>
+    </div>
+    <div class="row" style="margin-bottom:8px;font-size:12px;color:var(--dim)">
+      <label>Min TK sống: <input id="ahMinAlive" type="number" value="120" style="width:68px;padding:4px 6px"></label>
+      <label>0 vid/p (phút): <input id="ahZeroMin" type="number" value="6" style="width:55px;padding:4px 6px"></label>
+      <label>Max Restart/h: <input id="ahMaxRst" type="number" value="2" style="width:52px;padding:4px 6px"></label>
+      <label>Min đĩa (GB): <input id="ahMinDisk" type="number" step="0.5" value="3" style="width:56px;padding:4px 6px"></label>
+    </div>
+    <div id="ahLogBox" style="font-size:11.5px;color:var(--dim);font-family:ui-monospace,Consolas,monospace;background:#0b1120;border:1px solid #1e293b;border-radius:7px;padding:7px 9px;max-height:130px;overflow-y:auto">Chưa có sự kiện Auto-Heal nào.</div>
+  </div>
+
+  <div class="card">
+    <div class="row" style="justify-content:space-between;margin-bottom:8px;">
       <b>Máy trạm đang kết nối & Tốc độ</b>
       <div class="row">
         <label style="font-size:12px;color:var(--dim)">Slot/TK:
@@ -309,8 +337,13 @@ async function loadRemoteNodes(){
                     ? ` · <span style="color:#34d399">Hub Proxy (${c.proxy_count||0})</span>`
                     : ` · ${escHtml(c.proxy_mode)} (${c.proxy_count||0})`))
             : '';
+          const ahOn = !!n.auto_heal_active;
+          const ahBtn = n.remote_ready
+            ? `<button class="${ahOn ? 'ok' : 'sec'}" title="Bật/tắt tự sửa lỗi cho máy này" onclick="toggleNodeAutoHeal('${escHtml(cid)}',${!ahOn})">🛡️ ${ahOn ? 'Heal:ON' : 'Heal:OFF'}</button>`
+            : '';
+          const saveWarn = (c.save_running >= 50) ? ` · <span style="color:#f87171">kẹt lưu ${c.save_running}</span>` : '';
           const perf = n.remote_ready
-            ? `<b>${c.goodput_vpm ?? 0} vid/p</b> · ${c.in_flight ?? n.active_leases} luồng${pxTag}<div style="font-size:11px;color:var(--dim)">CPU ${c.cpu_pct ?? '-'}% · RAM trống ${c.ram_available_gb ?? '-'}GB · FF ${c.ffmpeg_active ?? 0}/${c.ffmpeg_limit ?? '-'}</div>`
+            ? `<b>${c.goodput_vpm ?? 0} vid/p</b> · ${c.in_flight ?? n.active_leases} luồng${pxTag}${saveWarn}<div style="font-size:11px;color:var(--dim)">CPU ${c.cpu_pct ?? '-'}% · RAM ${c.ram_available_gb ?? '-'}GB · FF ${c.ffmpeg_active ?? 0}/${c.ffmpeg_limit ?? '-'} · Đĩa ${c.disk_free_app_gb ?? '-'}GB</div>`
             : `Lease: ${n.active_leases}`;
           const dis = n.remote_ready ? '' : 'disabled style="opacity:.4;cursor:not-allowed"';
           return `<tr>
@@ -319,11 +352,14 @@ async function loadRemoteNodes(){
             <td>${perf}</td>
             <td><input id="rthr_${escHtml(cid)}" type="number" min="1" max="1500" value="${thrVal}" oninput="remoteThreadDrafts.set('${escHtml(cid)}', parseInt(this.value,10)||100)" style="width:74px;padding:5px 7px"></td>
             <td class="row" style="gap:5px">
+              ${ahBtn}
               <button class="sec" ${dis} onclick="sendFleetCmd('${escHtml(cid)}','load_products')">📥 Tải SP</button>
               <button class="ok" ${dis} onclick="sendFleetCmd('${escHtml(cid)}','start_batch')">▶ Chạy</button>
               <button class="warn" ${dis} onclick="sendFleetCmd('${escHtml(cid)}','stop_batch')">⏹ Dừng</button>
               <button class="err" ${dis} onclick="sendFleetCmd('${escHtml(cid)}','stop_batch',{force:true})">⚡ Gấp</button>
               <button class="sec" ${dis} onclick="sendFleetCmd('${escHtml(cid)}','set_threads')">⚙ Luồng</button>
+              <button class="sec" ${dis} onclick="sendFleetCmd('${escHtml(cid)}','reconnect_vpn')">🔌 VPN</button>
+              <button class="sec" ${dis} onclick="sendFleetCmd('${escHtml(cid)}','cleanup_disk')">🧹 Đĩa</button>
               <button class="sec" ${dis} onclick="sendFleetCmd('${escHtml(cid)}','restart_app')">🔄 Restart</button>
               <button ${dis} onclick="sendFleetCmd('${escHtml(cid)}','upgrade_and_restart')">⬆ Update</button>
               <button class="err" ${dis} onclick="sendFleetCmd('${escHtml(cid)}','shutdown_app')">⏻</button>
@@ -380,12 +416,81 @@ async function sendFleetCmd(cid, action, extra={}){
   }
 }
 
+async function loadAutoHeal(){
+  try {
+    const d = await api('/admin/autoheal');
+    const c = d.config || {};
+    const act = document.activeElement ? document.activeElement.id : '';
+    document.getElementById('ahEnabled').checked = !!c.enabled;
+    if (act !== 'ahChatId') document.getElementById('ahChatId').value = c.telegram_chat_id || '';
+    if (act !== 'ahMinAlive') document.getElementById('ahMinAlive').value = c.min_alive_accounts ?? 120;
+    if (act !== 'ahZeroMin') document.getElementById('ahZeroMin').value = c.zero_vpm_minutes ?? 6;
+    if (act !== 'ahMaxRst') document.getElementById('ahMaxRst').value = c.max_restarts_per_hour ?? 2;
+    if (act !== 'ahMinDisk') document.getElementById('ahMinDisk').value = c.min_disk_gb ?? 3;
+    if (c.telegram_bot_token_set) {
+      document.getElementById('ahBotToken').placeholder = `Đã lưu Bot (${c.telegram_bot_token_masked}) — nhập mới để đổi`;
+    }
+    const b = document.getElementById('ahBadge');
+    const tgSt = c.telegram_chat_id ? 'TG: OK' : (c.telegram_bot_token_set ? 'TG: chờ /start' : 'TG: chưa cài');
+    b.textContent = (c.enabled ? 'ĐANG BẬT' : 'ĐANG TẮT') + ' · ' + tgSt;
+    b.className = 'pill ' + (c.enabled ? (c.telegram_chat_id ? 'p-ok' : 'p-warn') : 'p-dim');
+
+    const box = document.getElementById('ahLogBox');
+    const logs = d.logs || [];
+    if (!logs.length) {
+      box.textContent = 'Chưa có sự kiện Auto-Heal nào.';
+    } else {
+      box.innerHTML = logs.slice(0, 15).map(l =>
+        `<div>[${fmtTs(l.ts)}] <b>${escHtml(l.client_id)}</b> · <span style="color:#fbbf24">${escHtml(l.rule)}</span> → <b>${escHtml(l.action)}</b> ${l.tg_sent?'📨':''} — ${escHtml(l.message)}</div>`
+      ).join('');
+    }
+  } catch (_) {}
+}
+
+async function saveAutoHealCfg(){
+  const body = {
+    enabled: document.getElementById('ahEnabled').checked,
+    telegram_chat_id: document.getElementById('ahChatId').value.trim(),
+    min_alive_accounts: +document.getElementById('ahMinAlive').value || 120,
+    zero_vpm_minutes: +document.getElementById('ahZeroMin').value || 6,
+    max_restarts_per_hour: +document.getElementById('ahMaxRst').value || 2,
+    min_disk_gb: +document.getElementById('ahMinDisk').value || 3,
+  };
+  const tok = document.getElementById('ahBotToken').value.trim();
+  if (tok) body.telegram_bot_token = tok;
+  await api('/admin/autoheal/config', {method:'POST', body:JSON.stringify(body)});
+  document.getElementById('ahBotToken').value = '';
+  toast('Đã lưu cấu hình Auto-Heal');
+  await Promise.all([loadAutoHeal(), loadRemoteNodes()]);
+}
+
+async function toggleNodeAutoHeal(cid, on){
+  await api('/admin/autoheal/config', {method:'POST', body:JSON.stringify({node_toggle:{client_id:cid, enabled:on}})});
+  toast(`Auto-Heal ${cid}: ${on ? 'BẬT' : 'TẮT'}`);
+  await Promise.all([loadRemoteNodes(), loadAutoHeal()]);
+}
+
+async function testAutoHealTg(discover){
+  const body = { discover: !!discover };
+  const tok = document.getElementById('ahBotToken').value.trim();
+  const cid = document.getElementById('ahChatId').value.trim();
+  if (tok) body.telegram_bot_token = tok;
+  if (cid && !discover) body.telegram_chat_id = cid;
+  try {
+    const r = await api('/admin/autoheal/test-telegram', {method:'POST', body:JSON.stringify(body)});
+    toast(`Telegram OK! Chat ID: ${r.chat_id}`);
+    await loadAutoHeal();
+  } catch (e) {
+    toast(e.message);
+  }
+}
+
 async function refreshAll(){
-  try { await Promise.all([loadStatus(), loadRemoteNodes(), loadAccounts(curPage), loadHubProxies()]); }
+  try { await Promise.all([loadStatus(), loadRemoteNodes(), loadAutoHeal(), loadAccounts(curPage), loadHubProxies()]); }
   catch(e){ toast(e.message); }
 }
 refreshAll();
-setInterval(() => { loadStatus().catch(()=>{}); loadRemoteNodes().catch(()=>{}); }, 5000);
+setInterval(() => { loadStatus().catch(()=>{}); loadRemoteNodes().catch(()=>{}); loadAutoHeal().catch(()=>{}); }, 5000);
 </script>
 </body>
 </html>

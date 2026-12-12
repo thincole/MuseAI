@@ -286,9 +286,10 @@ def salvage_pending_save_jobs(*, dry_run: bool = False, skip_db: bool = False) -
     if not os.path.isfile(p_file):
         return out
     try:
-        with open(p_file, "r", encoding="utf-8") as f:
+        with open(p_file, "r", encoding="utf-8-sig") as f:
             jobs = json.load(f)
-    except Exception:
+    except Exception as exc:
+        print(f"  [!] Khong doc duoc {p_file}: {exc}")
         return out
     if not isinstance(jobs, list) or not jobs:
         return out

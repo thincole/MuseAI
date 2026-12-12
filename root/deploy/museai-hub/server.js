@@ -13,6 +13,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const https = require('https');
 const express = require('express');
 const cors = require('cors');
 const { Pool } = require('pg');
@@ -267,6 +268,23 @@ const state = {
   remoteNodes: new Map(),      // client_id -> telemetry snapshot
   remoteCmdQueues: new Map(),  // client_id -> Array<RemoteCmd>
   remoteHistory: [],           // recent command acks (max 100)
+
+  // Watchdog Auto-Heal 24/7 + Telegram Bot alerts (persisted in hub_settings:auto_heal_config)
+  autoHeal: {
+    enabled: true,
+    telegram_bot_token: '',
+    telegram_chat_id: '',
+    min_alive_accounts: 120,
+    zero_vpm_minutes: 6,
+    max_restarts_per_hour: 2,
+    min_disk_gb: 3.0,
+    save_queue_stuck_threshold: 80,
+    offline_alert_minutes: 3,
+    node_enabled: {},          // client_id -> boolean (auto-true once seen running unless explicitly false)
+    paused_nodes: {},          // client_id -> timestamp (set when manually stopped via UI)
+  },
+  autoHealRuntime: new Map(),  // client_id -> per-node timers/counters
+  autoHealLogs: [],            // last 80 auto-heal events
 };
 
 function normalizeProxyList(raw) {
@@ -405,6 +423,13 @@ async function initDatabase() {
           state.proxyPoolEnabled = Boolean(parsed.enabled);
           state.proxyPool = normalizeProxyList(parsed.proxies);
           state.proxyPoolUpdatedAt = Number(parsed.updated_at) || 0;
+        }
+      } catch (_) {}
+    } else if (r.key === 'auto_heal_config') {
+      try {
+        const parsed = JSON.parse(r.value);
+        if (parsed && typeof parsed === 'object') {
+          applyAutoHealConfigPatch(parsed);
         }
       } catch (_) {}
     }
@@ -1864,7 +1889,427 @@ const REMOTE_ALLOWED_ACTIONS = new Set([
   'restart_app',
   'upgrade_and_restart',
   'shutdown_app',
+  'reconnect_vpn',
+  'cleanup_disk',
 ]);
+
+function applyAutoHealConfigPatch(patch) {
+  if (!patch || typeof patch !== 'object') return;
+  const cfg = state.autoHeal;
+  if (patch.enabled !== undefined) cfg.enabled = Boolean(patch.enabled);
+  if (patch.telegram_bot_token !== undefined) cfg.telegram_bot_token = String(patch.telegram_bot_token || '').trim();
+  if (patch.telegram_chat_id !== undefined) cfg.telegram_chat_id = String(patch.telegram_chat_id || '').trim();
+  if (patch.min_alive_accounts !== undefined) cfg.min_alive_accounts = Math.max(10, Math.min(2000, parseInt(patch.min_alive_accounts, 10) || 120));
+  if (patch.zero_vpm_minutes !== undefined) cfg.zero_vpm_minutes = Math.max(2, Math.min(30, parseInt(patch.zero_vpm_minutes, 10) || 6));
+  if (patch.max_restarts_per_hour !== undefined) cfg.max_restarts_per_hour = Math.max(0, Math.min(10, parseInt(patch.max_restarts_per_hour, 10) || 2));
+  if (patch.min_disk_gb !== undefined) cfg.min_disk_gb = Math.max(1.0, Math.min(50.0, Number(patch.min_disk_gb) || 3.0));
+  if (patch.save_queue_stuck_threshold !== undefined) cfg.save_queue_stuck_threshold = Math.max(20, Math.min(500, parseInt(patch.save_queue_stuck_threshold, 10) || 80));
+  if (patch.offline_alert_minutes !== undefined) cfg.offline_alert_minutes = Math.max(1, Math.min(30, parseInt(patch.offline_alert_minutes, 10) || 3));
+  if (patch.node_enabled && typeof patch.node_enabled === 'object') {
+    cfg.node_enabled = Object.assign({}, cfg.node_enabled, patch.node_enabled);
+  }
+  if (patch.paused_nodes && typeof patch.paused_nodes === 'object') {
+    cfg.paused_nodes = Object.assign({}, cfg.paused_nodes, patch.paused_nodes);
+  }
+}
+
+async function saveAutoHealConfig() {
+  try {
+    await saveSetting('auto_heal_config', JSON.stringify(state.autoHeal));
+  } catch (err) {
+    console.error('[AutoHeal] Save config error:', err && err.message ? err.message : err);
+  }
+}
+
+function enqueueRemoteCommandForNode(cid, action, opts = {}) {
+  const now = nowSec();
+  const cmd = {
+    id: 'rcmd_' + crypto.randomBytes(6).toString('hex'),
+    client_id: cid,
+    action,
+    params: opts.params && typeof opts.params === 'object' ? opts.params : {},
+    auto_start: opts.auto_start && typeof opts.auto_start === 'object' ? opts.auto_start : null,
+    stop_first: Boolean(opts.stop_first),
+    force: Boolean(opts.force),
+    issued_by: opts.issued_by || 'admin',
+    created_at: now,
+  };
+  const q = state.remoteCmdQueues.get(cid) || [];
+  q.push(cmd);
+  if (q.length > 30) q.splice(0, q.length - 30);
+  state.remoteCmdQueues.set(cid, q);
+  return cmd;
+}
+
+function telegramApiRequest(botToken, method, bodyObj = null) {
+  return new Promise((resolve) => {
+    const tok = String(botToken || '').trim();
+    if (!tok) return resolve({ ok: false, error: 'Chưa cấu hình Telegram Bot Token' });
+    const postData = bodyObj ? JSON.stringify(bodyObj) : null;
+    const req = https.request(
+      {
+        hostname: 'api.telegram.org',
+        path: `/bot${encodeURIComponent(tok)}/${method}`,
+        method: postData ? 'POST' : 'GET',
+        timeout: 10000,
+        headers: postData
+          ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(postData) }
+          : {},
+      },
+      (resp) => {
+        let raw = '';
+        resp.on('data', (chunk) => { raw += chunk; });
+        resp.on('end', () => {
+          try {
+            resolve(JSON.parse(raw || '{}'));
+          } catch (_) {
+            resolve({ ok: false, error: `HTTP ${resp.statusCode}` });
+          }
+        });
+      }
+    );
+    req.on('timeout', () => { req.destroy(); resolve({ ok: false, error: 'Telegram timeout' }); });
+    req.on('error', (e) => resolve({ ok: false, error: e.message }));
+    if (postData) req.write(postData);
+    req.end();
+  });
+}
+
+async function discoverTelegramChatId() {
+  const cfg = state.autoHeal;
+  if (!cfg.telegram_bot_token) return { ok: false, error: 'Chưa có Bot Token' };
+  const upd = await telegramApiRequest(cfg.telegram_bot_token, 'getUpdates');
+  if (!upd || !upd.ok || !Array.isArray(upd.result)) {
+    return { ok: false, error: (upd && (upd.description || upd.error)) || 'Lỗi gọi getUpdates' };
+  }
+  for (let i = upd.result.length - 1; i >= 0; i--) {
+    const u = upd.result[i];
+    const msg = u && (u.message || u.edited_message || u.channel_post || (u.my_chat_member && u.my_chat_member.chat ? { chat: u.my_chat_member.chat } : null));
+    const chatId = msg && msg.chat && msg.chat.id !== undefined ? String(msg.chat.id) : '';
+    if (chatId) {
+      cfg.telegram_chat_id = chatId;
+      await saveAutoHealConfig();
+      return { ok: true, chat_id: chatId, title: msg.chat.username || msg.chat.first_name || msg.chat.title || chatId };
+    }
+  }
+  return { ok: false, error: 'Chưa thấy tin nhắn nào — hãy nhắn /start cho bot Telegram rồi bấm lại' };
+}
+
+async function sendTelegramAlert(text) {
+  const cfg = state.autoHeal;
+  if (!cfg.telegram_bot_token) return false;
+  if (!cfg.telegram_chat_id) {
+    const disc = await discoverTelegramChatId();
+    if (!disc.ok) return false;
+  }
+  const r = await telegramApiRequest(cfg.telegram_bot_token, 'sendMessage', {
+    chat_id: cfg.telegram_chat_id,
+    text: String(text || '').slice(0, 3800),
+    disable_web_page_preview: true,
+  });
+  return Boolean(r && r.ok);
+}
+
+async function recordHealEvent(cid, rule, action, message, notifyTg = true) {
+  let tgSent = false;
+  if (notifyTg) {
+    tgSent = await sendTelegramAlert(`🛡️ [MuseAI Auto-Heal]\nMáy: ${cid}\nSự cố: ${rule}\nXử lý: ${action}\nChi tiết: ${message}`);
+  }
+  state.autoHealLogs.push({
+    ts: nowSec(),
+    client_id: cid,
+    rule,
+    action,
+    message,
+    tg_sent: tgSent,
+  });
+  if (state.autoHealLogs.length > 80) {
+    state.autoHealLogs.splice(0, state.autoHealLogs.length - 80);
+  }
+  console.log(`[AutoHeal] ${cid} | ${rule} -> ${action}: ${message} (tg=${tgSent})`);
+}
+
+function getHealRuntime(cid) {
+  let rt = state.autoHealRuntime.get(cid);
+  if (!rt) {
+    rt = {
+      zero_vpm_since: 0,
+      save_stuck_since: 0,
+      stopped_since: 0,
+      offline_alerted: false,
+      last_vpn_fix: 0,
+      last_disk_fix: 0,
+      last_start_fix: 0,
+      last_stuck_alert: 0,
+      last_stall_stage1: 0,
+      restart_timestamps: [],
+      last_action: '',
+      last_reason: '',
+    };
+    state.autoHealRuntime.set(cid, rt);
+  }
+  return rt;
+}
+
+function isNodeAutoHealActive(cid) {
+  const cfg = state.autoHeal;
+  if (!cfg.enabled) return false;
+  if (cfg.paused_nodes && cfg.paused_nodes[cid]) return false;
+  return cfg.node_enabled && cfg.node_enabled[cid] === true;
+}
+
+let _lastTgDiscoverTry = 0;
+async function runAutoHealTick() {
+  const cfg = state.autoHeal;
+  const now = nowSec();
+
+  // Auto-discover Telegram chat_id once user messages the bot
+  if (cfg.telegram_bot_token && !cfg.telegram_chat_id && now - _lastTgDiscoverTry >= 60) {
+    _lastTgDiscoverTry = now;
+    const disc = await discoverTelegramChatId();
+    if (disc.ok) {
+      await sendTelegramAlert(`✅ Đã kết nối Bot Auto-Heal MuseAI Hub (chat_id=${disc.chat_id}).\nHệ thống sẽ tự giám sát 24/7 và báo về đây khi có sự cố hoặc tự sửa lỗi.`);
+    }
+  }
+
+  if (!cfg.enabled) return;
+
+  // Count healthy accounts right now so we NEVER false-restart machines when account pool is cooling down
+  cleanupExpiredLeases(now);
+  let aliveCount = 0;
+  for (const a of state.accounts.values()) {
+    if (isAccountHealthy(a, now, true)) aliveCount++;
+  }
+
+  for (const [cid, n] of state.remoteNodes.entries()) {
+    if (!isNodeAutoHealActive(cid)) continue;
+    const rt = getHealRuntime(cid);
+    const age = now - (n.last_seen || 0);
+    const u = n.ui_state || {};
+    const c = n.capacity || {};
+    rt.restart_timestamps = rt.restart_timestamps.filter((t) => now - t < 3600);
+
+    // 1) Offline / crash detection
+    if (age >= (cfg.offline_alert_minutes || 3) * 60) {
+      if (!rt.offline_alerted) {
+        rt.offline_alerted = true;
+        rt.last_action = 'alert_offline';
+        rt.last_reason = `Mất kết nối ${Math.round(age / 60)} phút`;
+        await recordHealEvent(cid, 'OFFLINE', 'alert', `Máy mất kết nối Hub ${Math.round(age / 60)} phút (tắt app / mất mạng / treo Windows). Dùng Chay_MESUAI_247.bat để tự mở lại khi crash.`);
+      }
+      continue;
+    } else if (rt.offline_alerted && age <= 20) {
+      rt.offline_alerted = false;
+      await recordHealEvent(cid, 'RECOVERED', 'online', `Máy đã online trở lại (v${n.version || '?'}).`);
+    }
+
+    if (age > 20) continue; // transiently stale, wait next tick
+
+    // 2) Low disk auto-cleanup (< min_disk_gb on app_data or system_temp)
+    const dApp = Number(c.disk_free_app_gb);
+    const dTmp = Number(c.disk_free_temp_gb);
+    const dOut = Number(c.disk_free_out_gb);
+    const lowDisks = [];
+    if (Number.isFinite(dApp) && dApp > 0 && dApp < cfg.min_disk_gb) lowDisks.push(`app_data=${dApp}GB`);
+    if (Number.isFinite(dTmp) && dTmp > 0 && dTmp < cfg.min_disk_gb) lowDisks.push(`temp=${dTmp}GB`);
+    if (lowDisks.length > 0 && now - rt.last_disk_fix >= 900) {
+      rt.last_disk_fix = now;
+      rt.last_action = 'cleanup_disk';
+      rt.last_reason = `Ổ sắp đầy (${lowDisks.join(', ')})`;
+      enqueueRemoteCommandForNode(cid, 'cleanup_disk', { issued_by: 'auto_heal' });
+      await recordHealEvent(cid, 'LOW_DISK', 'cleanup_disk', `Ổ trống thấp (${lowDisks.join(', ')}) -> tự chạy dọn temp/cache/media mồ côi.`);
+    } else if (Number.isFinite(dOut) && dOut > 0 && dOut < cfg.min_disk_gb && now - rt.last_disk_fix >= 1200) {
+      rt.last_disk_fix = now;
+      await recordHealEvent(cid, 'LOW_OUT_DISK', 'alert', `Ổ lưu video (${c.out_dir || '?'}) chỉ còn ${dOut} GB trống — hãy dọn hoặc đổi thư mục xuất!`);
+    }
+
+    // 3) Stuck save queue / HDD hang detection (alert without killing data/media!)
+    const saveRunning = Number(c.save_running || 0);
+    if (saveRunning >= cfg.save_queue_stuck_threshold) {
+      if (!rt.save_stuck_since) rt.save_stuck_since = now;
+      if (now - rt.save_stuck_since >= 180 && now - rt.last_stuck_alert >= 1200) {
+        rt.last_stuck_alert = now;
+        rt.last_action = 'alert_save_stuck';
+        rt.last_reason = `Kẹt ${saveRunning} job lưu`;
+        await recordHealEvent(
+          cid,
+          'SAVE_QUEUE_STUCK',
+          'alert',
+          `Đang kẹt ${saveRunning} job lưu/ghép ra ${c.out_dir || '?'} suốt ${Math.round((now - rt.save_stuck_since) / 60)}p (nghi đơ ổ đĩa). Giữ nguyên app không tự tắt để bảo toàn clip trong ssd_stage & data/media!`
+        );
+      }
+      continue;
+    } else {
+      rt.save_stuck_since = 0;
+    }
+
+    // 4) ProtonVPN tunnel drop or 429 storm auto-reconnect
+    const expVpn = Number(c.expected_vpn_tunnels || 0);
+    const curPxCnt = Number(c.proxy_count || 0);
+    const rate429 = Number(c.rate_429_5m || 0);
+    const fail5m = Number(c.fail_5m || 0);
+    const vpnDropped = expVpn >= 2 && (c.proxy_mode === 'local_vpn' ? curPxCnt < expVpn : false);
+    const storm429 = c.proxy_mode === 'local_vpn' && rate429 >= 0.45 && fail5m >= 40;
+    if ((vpnDropped || storm429) && now - rt.last_vpn_fix >= 480) {
+      rt.last_vpn_fix = now;
+      rt.last_action = 'reconnect_vpn';
+      const why = vpnDropped
+        ? `Tụt tunnel VPN (${curPxCnt}/${expVpn})`
+        : `Bão HTTP 429 (${Math.round(rate429 * 100)}% / ${fail5m} lỗi 5p)`;
+      rt.last_reason = why;
+      enqueueRemoteCommandForNode(cid, 'reconnect_vpn', { issued_by: 'auto_heal' });
+      await recordHealEvent(cid, 'VPN_DEGRADED', 'reconnect_vpn', `${why} -> tự kết nối lại Multi-Tunnel ProtonVPN.`);
+    }
+
+    // Account-pool guard: if Hub has < min_alive_accounts, do NOT restart/start machines (just waiting for cooldowns!)
+    if (aliveCount < cfg.min_alive_accounts) {
+      rt.zero_vpm_since = 0;
+      rt.stopped_since = 0;
+      continue;
+    }
+
+    // 5) Unexpectedly stopped while Hub has healthy accounts
+    if (n.ui_connected && !u.running) {
+      if (!rt.stopped_since) rt.stopped_since = now;
+      if (now - rt.stopped_since >= 120 && now - rt.last_start_fix >= 300) {
+        rt.last_start_fix = now;
+        rt.stopped_since = 0;
+        const thr = Number(u.threads) || 100;
+        rt.last_action = 'start_batch';
+        rt.last_reason = `Dừng bất ngờ (Hub còn ${aliveCount} TK)`;
+        enqueueRemoteCommandForNode(cid, 'start_batch', {
+          params: { threads: thr, auto_load: true, skip_check_clips: true },
+          issued_by: 'auto_heal',
+        });
+        await recordHealEvent(cid, 'BATCH_STOPPED', 'start_batch', `Batch dừng ngoài ý muốn trong khi Hub còn ${aliveCount} TK sống -> tự tải SP & chạy lại (${thr} luồng).`);
+      }
+      continue;
+    } else {
+      rt.stopped_since = 0;
+    }
+
+    // 6) Frozen / 0 vid/p stall detection while running & Hub has plenty of accounts
+    const vpm = Number(c.goodput_vpm || 0);
+    const ok5m = c.ok_5m !== undefined ? Number(c.ok_5m) : (vpm > 0 ? 1 : 0);
+    const batchAge = Number(u.batch_elapsed_s || 0);
+    if (u.running && n.uptime_s > 240 && batchAge > 240 && vpm < 0.5 && ok5m === 0) {
+      if (!rt.zero_vpm_since) rt.zero_vpm_since = now;
+      const stalledMin = (now - rt.zero_vpm_since) / 60;
+      if (stalledMin >= cfg.zero_vpm_minutes) {
+        if (now - rt.last_stall_stage1 >= cfg.zero_vpm_minutes * 60 * 2.5) {
+          // Stage 1: reconnect VPN (if local_vpn) or reload UI + restart batch
+          rt.last_stall_stage1 = now;
+          rt.zero_vpm_since = now; // reset timer to observe Stage 1 effect for another zero_vpm_minutes
+          if (c.proxy_mode === 'local_vpn' || expVpn >= 1) {
+            rt.last_action = 'reconnect_vpn';
+            rt.last_reason = `0 vid/p ${Math.round(stalledMin)}p (bậc 1: nối lại VPN)`;
+            enqueueRemoteCommandForNode(cid, 'reconnect_vpn', { issued_by: 'auto_heal' });
+            await recordHealEvent(cid, 'ZERO_VPM_STAGE1', 'reconnect_vpn', `0 vid/p liên tục ${Math.round(stalledMin)}p dù Hub còn ${aliveCount} TK -> bậc 1: tự nối lại VPN.`);
+          } else {
+            rt.last_action = 'reload_ui';
+            rt.last_reason = `0 vid/p ${Math.round(stalledMin)}p (bậc 1: reload UI)`;
+            enqueueRemoteCommandForNode(cid, 'reload_ui', { issued_by: 'auto_heal' });
+            await recordHealEvent(cid, 'ZERO_VPM_STAGE1', 'reload_ui', `0 vid/p liên tục ${Math.round(stalledMin)}p dù Hub còn ${aliveCount} TK -> bậc 1: tải lại giao diện.`);
+          }
+        } else if (rt.restart_timestamps.length < cfg.max_restarts_per_hour) {
+          // Stage 2: still 0 vid/p after Stage 1 -> clean restart with auto_start
+          rt.restart_timestamps.push(now);
+          rt.zero_vpm_since = 0;
+          const thr = Number(u.threads) || 100;
+          rt.last_action = 'restart_app';
+          rt.last_reason = `0 vid/p sau bậc 1 -> restart (${rt.restart_timestamps.length}/${cfg.max_restarts_per_hour}h)`;
+          enqueueRemoteCommandForNode(cid, 'restart_app', {
+            auto_start: { threads: thr, auto_load: true, skip_check_clips: true },
+            stop_first: true,
+            force: true,
+            issued_by: 'auto_heal',
+          });
+          await recordHealEvent(cid, 'ZERO_VPM_STAGE2', 'restart_app', `Vẫn 0 vid/p sau bước cứu bậc 1 (Hub còn ${aliveCount} TK) -> tự khởi động lại MuseAI & tự chạy lại (${thr} luồng).`);
+        }
+      }
+    } else {
+      rt.zero_vpm_since = 0;
+    }
+  }
+}
+
+setInterval(() => {
+  runAutoHealTick().catch((e) => console.error('[AutoHeal] Tick error:', e && e.message ? e.message : e));
+}, 30000);
+
+app.get('/admin/autoheal', hubAuth, (_req, res) => {
+  const cfg = state.autoHeal;
+  const runtime = {};
+  for (const [cid, rt] of state.autoHealRuntime.entries()) {
+    runtime[cid] = {
+      active: isNodeAutoHealActive(cid),
+      paused: Boolean(cfg.paused_nodes && cfg.paused_nodes[cid]),
+      zero_vpm_sec: rt.zero_vpm_since ? Math.round(nowSec() - rt.zero_vpm_since) : 0,
+      restarts_1h: rt.restart_timestamps.length,
+      last_action: rt.last_action,
+      last_reason: rt.last_reason,
+    };
+  }
+  return res.json({
+    ok: true,
+    config: {
+      enabled: cfg.enabled,
+      telegram_bot_token_set: Boolean(cfg.telegram_bot_token),
+      telegram_bot_token_masked: cfg.telegram_bot_token ? `${cfg.telegram_bot_token.slice(0, 10)}...${cfg.telegram_bot_token.slice(-6)}` : '',
+      telegram_chat_id: cfg.telegram_chat_id || '',
+      min_alive_accounts: cfg.min_alive_accounts,
+      zero_vpm_minutes: cfg.zero_vpm_minutes,
+      max_restarts_per_hour: cfg.max_restarts_per_hour,
+      min_disk_gb: cfg.min_disk_gb,
+      save_queue_stuck_threshold: cfg.save_queue_stuck_threshold,
+      offline_alert_minutes: cfg.offline_alert_minutes,
+      node_enabled: cfg.node_enabled || {},
+      paused_nodes: cfg.paused_nodes || {},
+    },
+    runtime,
+    logs: state.autoHealLogs.slice(-30).reverse(),
+  });
+});
+
+app.post('/admin/autoheal/config', hubAuth, async (req, res) => {
+  const b = req.body || {};
+  if (b.node_toggle && typeof b.node_toggle === 'object' && b.node_toggle.client_id) {
+    const cid = String(b.node_toggle.client_id).trim();
+    const on = Boolean(b.node_toggle.enabled);
+    state.autoHeal.node_enabled[cid] = on;
+    if (on) delete state.autoHeal.paused_nodes[cid];
+    else state.autoHeal.paused_nodes[cid] = nowSec();
+  }
+  const patch = Object.assign({}, b);
+  delete patch.node_toggle;
+  // Don't overwrite token with blank unless explicitly cleared
+  if (patch.telegram_bot_token === '') delete patch.telegram_bot_token;
+  applyAutoHealConfigPatch(patch);
+  await saveAutoHealConfig();
+  return res.json({ ok: true, enabled: state.autoHeal.enabled, telegram_chat_id: state.autoHeal.telegram_chat_id });
+});
+
+app.post('/admin/autoheal/test-telegram', hubAuth, async (req, res) => {
+  const b = req.body || {};
+  if (b.telegram_bot_token && String(b.telegram_bot_token).trim()) {
+    state.autoHeal.telegram_bot_token = String(b.telegram_bot_token).trim();
+    await saveAutoHealConfig();
+  }
+  if (b.telegram_chat_id && String(b.telegram_chat_id).trim()) {
+    state.autoHeal.telegram_chat_id = String(b.telegram_chat_id).trim();
+    await saveAutoHealConfig();
+  }
+  let discovered = null;
+  if (!state.autoHeal.telegram_chat_id || b.discover) {
+    discovered = await discoverTelegramChatId();
+    if (!discovered.ok && !state.autoHeal.telegram_chat_id) {
+      return res.status(400).json({ ok: false, detail: discovered.error });
+    }
+  }
+  const ok = await sendTelegramAlert(`✅ [MuseAI Hub] Test Telegram Auto-Heal thành công!\nHost: ${PUBLIC_BASE}\nTài khoản: ${state.accounts.size} | Proxy Hub: ${state.proxyPool.length}`);
+  if (!ok) return res.status(400).json({ ok: false, detail: 'Gửi tin nhắn Telegram thất bại — kiểm tra Bot Token / Chat ID' });
+  return res.json({ ok: true, chat_id: state.autoHeal.telegram_chat_id, discovered });
+});
 
 app.post('/api/hub/remote/checkin', hubAuth, (req, res) => {
   const b = req.body || {};
@@ -1886,6 +2331,11 @@ app.post('/api/hub/remote/checkin', hubAuth, (req, res) => {
     capacity: b.capacity && typeof b.capacity === 'object' ? b.capacity : (prev.capacity || {}),
   });
   registerClientActivity(cid, ip, 'remote_checkin');
+  // Auto-arm Auto-Heal for machines actively running unless explicitly turned off by admin
+  if (b.ui_state && b.ui_state.running === true && state.autoHeal.node_enabled[cid] === undefined) {
+    state.autoHeal.node_enabled[cid] = true;
+    saveAutoHealConfig().catch(() => {});
+  }
 
   const q = state.remoteCmdQueues.get(cid) || [];
   let cmds = [];
@@ -1955,6 +2405,8 @@ app.get('/admin/remote/nodes', hubAuth, (_req, res) => {
       capacity: n.capacity || {},
       active_leases: leaseCounts.get(cid) || 0,
       pending_commands: (state.remoteCmdQueues.get(cid) || []).length,
+      auto_heal_active: isNodeAutoHealActive(cid),
+      auto_heal_paused: Boolean(state.autoHeal.paused_nodes && state.autoHeal.paused_nodes[cid]),
     });
   }
   // Include legacy clients (e.g. v1.3.13) that are leasing accounts but haven't checked in via remote relay yet
@@ -2013,23 +2465,25 @@ app.post('/admin/remote/command', hubAuth, async (req, res) => {
   const params = b.params && typeof b.params === 'object' ? b.params : {};
   const autoStart = b.auto_start && typeof b.auto_start === 'object' ? b.auto_start : null;
   const issued = [];
+  let healCfgDirty = false;
   for (const cid of targets) {
-    const cmd = {
-      id: 'rcmd_' + crypto.randomBytes(6).toString('hex'),
-      client_id: cid,
-      action,
+    if (action === 'stop_batch' || action === 'shutdown_app') {
+      state.autoHeal.paused_nodes[cid] = now;
+      healCfgDirty = true;
+    } else if (action === 'start_batch') {
+      delete state.autoHeal.paused_nodes[cid];
+      if (state.autoHeal.node_enabled[cid] === undefined) state.autoHeal.node_enabled[cid] = true;
+      healCfgDirty = true;
+    }
+    issued.push(enqueueRemoteCommandForNode(cid, action, {
       params,
       auto_start: autoStart,
       stop_first: Boolean(b.stop_first),
       force: Boolean(b.force),
-      created_at: now,
-    };
-    const q = state.remoteCmdQueues.get(cid) || [];
-    q.push(cmd);
-    if (q.length > 30) q.splice(0, q.length - 30);
-    state.remoteCmdQueues.set(cid, q);
-    issued.push(cmd);
+      issued_by: 'admin',
+    }));
   }
+  if (healCfgDirty) saveAutoHealConfig().catch(() => {});
 
   const waitMs = Math.max(0, Math.min(18000, parseInt(b.wait_ms || '0', 10) || 0));
   const acks = {};

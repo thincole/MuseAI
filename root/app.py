@@ -9625,10 +9625,18 @@ async def api_remote_command(payload: dict = Body(default={}), _=Depends(admin_a
             _schedule_self_restart(delay_s=0.8, shutdown_only=False)
         return {"ok": True, "action": action, "restarting": restart, "autostart_armed": armed, "update": upd}
 
+    if action == "reconnect_vpn":
+        res = await asyncio.to_thread(_remote_reconnect_vpn_sync, params)
+        return {"ok": bool(res.get("ok")), "action": action, "result": res}
+
+    if action == "cleanup_disk":
+        res = await asyncio.to_thread(_remote_cleanup_disk_sync, params)
+        return {"ok": True, "action": action, "result": res}
+
     if action not in _REMOTE_UI_ACTIONS:
         raise HTTPException(
             400,
-            f"Lệnh không hợp lệ: '{action}'. Hỗ trợ: {sorted(_REMOTE_UI_ACTIONS | {'restart_app', 'upgrade_and_restart', 'shutdown_app'})}",
+            f"Lệnh không hợp lệ: '{action}'. Hỗ trợ: {sorted(_REMOTE_UI_ACTIONS | {'restart_app', 'upgrade_and_restart', 'shutdown_app', 'reconnect_vpn', 'cleanup_disk'})}",
         )
 
     cmd = _enqueue_remote_ui_command(action, params)
@@ -9656,10 +9664,77 @@ _HUB_RELAY_STARTED = False
 _HUB_RELAY_LOCK = threading.Lock()
 
 
+def _remote_reconnect_vpn_sync(params: dict | None = None) -> dict:
+    """Kết nối lại Multi-Tunnel ProtonVPN đã lưu (hoặc profile_names chỉ định) mà không làm dừng batch."""
+    import proxy_manager
+    p = params if isinstance(params, dict) else {}
+    raw_multi = p.get("profile_names")
+    profiles = [str(x).strip() for x in raw_multi if str(x).strip()] if isinstance(raw_multi, list) else []
+    if not profiles:
+        try:
+            meta = proxy_manager._read_vpn_meta()
+            profiles = [str(x).strip() for x in (meta.get("ovpn_profiles_selected") or []) if str(x).strip()]
+        except Exception:
+            profiles = []
+    proxy_manager.set_proxy_enabled(True)
+    proxy_manager.set_provider(proxy_manager.PROVIDER_HMA)
+    br = proxy_manager.start_managed_openvpn(profile_names=profiles or None, timeout=35.0)
+    hs = proxy_manager.get_hma_status(check_ip=False)
+    cnt = int(hs.get("tunnel_count") or len(hs.get("ports") or []))
+    return {
+        "ok": bool(hs.get("running") and cnt > 0),
+        "tunnel_count": cnt,
+        "ports": hs.get("ports") or [],
+        "profiles": profiles,
+        "message": br.get("message") if isinstance(br, dict) else "",
+    }
+
+
+def _remote_cleanup_disk_sync(params: dict | None = None) -> dict:
+    """Dọn an toàn temp, cache ảnh Shopee và file media mồ côi để tránh đầy đĩa."""
+    p = params if isinstance(params, dict) else {}
+    res = cleanup_temp_files(
+        min_age_minutes=int(p.get("min_age_minutes") or 15),
+        include_system_temp=True,
+        orphan_media_hours=int(p.get("orphan_media_hours") or 2),
+        dry_run=False,
+    )
+    return res if isinstance(res, dict) else {"ok": True}
+
+
 def _hub_relay_brief_capacity() -> dict:
     try:
+        import tempfile as _tf
         cap = _SMART_SCHED.evaluate(mode="manual", requested=0, reset=False)
         px_mode = _get_effective_proxy_mode()
+        with _SAVE_JOBS_LOCK:
+            save_running = sum(1 for v in _SAVE_JOBS.values() if v.get("status") == "running")
+        fs5 = gen_stats(300.0) or {}
+        reasons = fs5.get("fail_reasons") or {}
+        fail_5m = int(fs5.get("fail") or 0)
+        ok_5m = int(fs5.get("ok") or 0)
+        cnt_429 = int(reasons.get("Giới hạn tần suất IP (429)") or 0)
+        rate_429 = round(cnt_429 / fail_5m, 3) if fail_5m > 0 else 0.0
+
+        exp_vpn = 0
+        try:
+            import proxy_manager
+            if proxy_manager.is_proxy_enabled() and str(proxy_manager.get_provider() or "").lower() == getattr(proxy_manager, "PROVIDER_HMA", "hma"):
+                meta = proxy_manager._read_vpn_meta()
+                exp_vpn = len([x for x in (meta.get("ovpn_profiles_selected") or []) if str(x).strip()])
+        except Exception:
+            pass
+
+        def _free_gb(path_str: str) -> float | None:
+            try:
+                if path_str and os.path.exists(path_str):
+                    return round(shutil.disk_usage(path_str).free / (1024 ** 3), 2)
+            except Exception:
+                pass
+            return None
+
+        sp_cfg = _get_shopee_settings()
+        out_dir = str(sp_cfg.get("out_dir_v2") if sp_cfg.get("round_mode") == "v2" else sp_cfg.get("out_dir") or "")
         return {
             "cpu_pct": cap.get("cpu_pct"),
             "ram_available_gb": cap.get("ram_available_gb"),
@@ -9671,6 +9746,15 @@ def _hub_relay_brief_capacity() -> dict:
             "ffmpeg_limit": cap.get("ffmpeg_limit"),
             "proxy_mode": px_mode.get("mode"),
             "proxy_count": px_mode.get("count"),
+            "expected_vpn_tunnels": exp_vpn,
+            "save_running": save_running,
+            "ok_5m": ok_5m,
+            "fail_5m": fail_5m,
+            "rate_429_5m": rate_429,
+            "disk_free_app_gb": _free_gb(CFG.data_dir),
+            "disk_free_temp_gb": _free_gb(_tf.gettempdir()),
+            "disk_free_out_gb": _free_gb(out_dir) if out_dir else None,
+            "out_dir": out_dir,
         }
     except Exception:
         return {}
@@ -9706,6 +9790,23 @@ def _hub_relay_exec_command(cmd: dict, post_ack) -> None:
             msg = f"Đã cập nhật {upd.get('old_version')} -> {upd.get('new_version')}, đang khởi động lại{' & tự chạy' if armed else ''}..."
             post_ack(cmd_id, action, True, msg, result=upd)
             _schedule_self_restart(delay_s=0.8, shutdown_only=False)
+            return
+
+        if action == "reconnect_vpn":
+            res = _remote_reconnect_vpn_sync(params)
+            post_ack(
+                cmd_id,
+                action,
+                bool(res.get("ok")),
+                f"VPN nối lại: {res.get('tunnel_count', 0)} tunnel ({res.get('ports') or []})",
+                result=res,
+            )
+            return
+
+        if action == "cleanup_disk":
+            res = _remote_cleanup_disk_sync(params)
+            freed = res.get("freed_mb", 0)
+            post_ack(cmd_id, action, True, f"Đã dọn {freed} MB file tạm/cache", result=res)
             return
 
         if action not in _REMOTE_UI_ACTIONS:
