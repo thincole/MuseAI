@@ -6739,6 +6739,38 @@
 
     clearInterval(shopeeBatchTimer);
     isShopeeBatchRunning = false;
+
+    // Khi dừng chủ động (dừng lịch sự / dừng gấp) -> tự động nhả sạch SP V1 + V2 chưa chạy của máy này về Database
+    if (shopeeStopRequested || shopeeForceStopRequested) {
+      const hasUnfinishedDb = (shopeeClaimedProducts || []).some(
+        (p) => p && !p._is_imported && p._status !== "completed" && p._status !== "skipped"
+      );
+      if (hasUnfinishedDb) {
+        try {
+          appendShopeeLog("♻️ Đang tự động nhả các SP chưa chạy (V1 + V2) về Database để máy khác nhận làm...");
+          const relRes = await fetch("/api/shopee/release", {
+            method: "POST",
+            headers: getHeaders(),
+            body: JSON.stringify({})
+          });
+          if (relRes.ok) {
+            const relData = await relRes.json().catch(() => ({}));
+            const totalRel = relData.released || 0;
+            const v1Rel = relData.released_v1 || 0;
+            const v2Rel = relData.released_v2 || 0;
+            // Giữ lại chỉ SP đã hoàn tất/bỏ qua hoặc SP import TXT, bỏ SP DB đã trả về hàng chờ chung
+            shopeeClaimedProducts = (shopeeClaimedProducts || []).filter(
+              (p) => p && (p._is_imported || p._status === "completed" || p._status === "skipped")
+            );
+            renderShopeeProductsConsole(true);
+            appendShopeeLog(`✓ Đã tự động nhả ${totalRel} SP chưa chạy về Database (V1: ${v1Rel}, V2: ${v2Rel})!`, "#38bdf8");
+          }
+        } catch (relErr) {
+          appendShopeeLog(`⚠️ Không thể tự nhả SP về Database: ${relErr && relErr.message ? relErr.message : relErr}`, "#fbbf24");
+        }
+      }
+    }
+
     document.getElementById("btnStartBatch").disabled = false;
     const btnStopFinal = document.getElementById("btnStopBatch");
     btnStopFinal.disabled = true;
@@ -8325,7 +8357,10 @@
           await _sendRemoteAck({ cmd_id: cmdId, action, ok: true, message: "Batch đã đang chạy (đã áp dụng cấu hình luồng mới)" });
           return;
         }
-        const needLoad = params.auto_load !== false && (!Array.isArray(shopeeClaimedProducts) || shopeeClaimedProducts.length === 0 || !!params.force_reload);
+        const pendingCnt = Array.isArray(shopeeClaimedProducts)
+          ? shopeeClaimedProducts.filter((p) => p && p._status !== "completed" && p._status !== "skipped").length
+          : 0;
+        const needLoad = params.auto_load !== false && (pendingCnt === 0 || !!params.force_reload);
         if (needLoad) {
           await claimShopeeProducts();
         }

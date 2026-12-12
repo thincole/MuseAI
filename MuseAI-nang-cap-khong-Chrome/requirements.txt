@@ -1,4 +1,0 @@
-curl_cffi>=0.17
-noiseprotocol>=0.3.1
-protobuf>=7.36.2
-muse-cli @ git+https://github.com/nikships/muse-cli.git@65a8e24

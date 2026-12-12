@@ -5375,16 +5375,44 @@ def claim_shopee_jobs(req: dict):
         raise HTTPException(500, f"Lỗi lấy sản phẩm từ Database: {e}")
 
 
-@app.post("/api/shopee/release")
-def release_shopee_jobs(req: dict):
-    cfg = _get_shopee_settings()
-    server_url = req.get("server_url") or cfg.get("sv_server_url") or shopee_engine.DEFAULT_SERVER_URL
-    api_key = req.get("api_key") or cfg.get("sv_api_key") or shopee_engine.DEFAULT_API_KEY
-    client_id = req.get("client_id") or cfg.get("sv_client_id") or shopee_engine.DEFAULT_CLIENT_ID
+def _release_shopee_jobs_internal(req: dict | None = None, wait_complete_s: float = 4.0) -> dict:
+    """Chờ xả nốt hàng đợi báo cáo hoàn tất DB rồi nhả toàn bộ SP V1 + V2 chưa xong của máy này về Database."""
     try:
-        released = shopee_engine.release_stuck_jobs(server_url, api_key, client_id)
-        released_v2 = 0
-        if _should_use_master_http_db(server_url):
+        if _SHOPEE_COMPLETE_QUEUE is not None and wait_complete_s > 0:
+            _SHOPEE_COMPLETE_QUEUE.wait_until_drained(timeout=wait_complete_s)
+    except Exception:
+        pass
+    r = req if isinstance(req, dict) else {}
+    cfg = _get_shopee_settings()
+    server_url = r.get("server_url") or cfg.get("sv_server_url") or shopee_engine.DEFAULT_SERVER_URL
+    api_key = r.get("api_key") or cfg.get("sv_api_key") or shopee_engine.DEFAULT_API_KEY
+    client_id = r.get("client_id") or cfg.get("sv_client_id") or shopee_engine.DEFAULT_CLIENT_ID
+    released = shopee_engine.release_stuck_jobs(server_url, api_key, client_id)
+    released_v2 = 0
+    if _should_use_master_http_db(server_url):
+        try:
+            body_rel = _master_shopee_v2_request(
+                server_url, api_key, "/api/thinaptm/v2/release", {"client_id": client_id}, method="POST", timeout=12.0
+            )
+            released_v2 = int(body_rel.get("released_v2") or 0)
+        except Exception:
+            pass
+    else:
+        try:
+            conn = _shopee_db_connect(server_url)
+            try:
+                cur = conn.cursor()
+                cur.execute(
+                    "UPDATE shopee_products "
+                    "SET video_status = 'completed', video_round = 1, claimed_by = NULL, claimed_at = NULL "
+                    "WHERE video_status = 'processing_v2' AND claimed_by = %s",
+                    (client_id,),
+                )
+                released_v2 = cur.rowcount or 0
+                conn.commit()
+            finally:
+                conn.close()
+        except Exception:
             try:
                 body_rel = _master_shopee_v2_request(
                     server_url, api_key, "/api/thinaptm/v2/release", {"client_id": client_id}, method="POST", timeout=12.0
@@ -5392,30 +5420,13 @@ def release_shopee_jobs(req: dict):
                 released_v2 = int(body_rel.get("released_v2") or 0)
             except Exception:
                 pass
-        else:
-            try:
-                conn = _shopee_db_connect(server_url)
-                try:
-                    cur = conn.cursor()
-                    cur.execute(
-                        "UPDATE shopee_products "
-                        "SET video_status = 'completed', video_round = 1, claimed_by = NULL, claimed_at = NULL "
-                        "WHERE video_status = 'processing_v2' AND claimed_by = %s",
-                        (client_id,),
-                    )
-                    released_v2 = cur.rowcount or 0
-                    conn.commit()
-                finally:
-                    conn.close()
-            except Exception:
-                try:
-                    body_rel = _master_shopee_v2_request(
-                        server_url, api_key, "/api/thinaptm/v2/release", {"client_id": client_id}, method="POST", timeout=12.0
-                    )
-                    released_v2 = int(body_rel.get("released_v2") or 0)
-                except Exception:
-                    pass
-        return {"success": True, "released": released + released_v2, "released_v1": released, "released_v2": released_v2}
+    return {"success": True, "released": released + released_v2, "released_v1": released, "released_v2": released_v2}
+
+
+@app.post("/api/shopee/release")
+def release_shopee_jobs(req: dict):
+    try:
+        return _release_shopee_jobs_internal(req, wait_complete_s=4.0)
     except Exception as e:
         raise HTTPException(500, f"Lỗi giải phóng SP: {e}")
 
@@ -5690,6 +5701,23 @@ class _ShopeeCompleteQueue:
                 "retries": self._total_retries,
                 "dropped": self._total_dropped,
             }
+
+    def wait_until_drained(self, timeout: float = 4.0) -> None:
+        """Chờ các mục báo cáo hoàn tất đang gửi/sẵn sàng hoàn tất trước khi giải phóng SP chưa chạy về DB."""
+        deadline = time.time() + max(0.0, float(timeout))
+        with self._cond:
+            while self._items and time.time() < deadline:
+                now = time.time()
+                has_ready_or_active = any(
+                    it.get("in_flight") or float(it.get("next_try_at") or 0.0) <= now
+                    for it in self._items.values()
+                )
+                if not has_ready_or_active:
+                    break
+                rem = deadline - now
+                if rem <= 0:
+                    break
+                self._cond.wait(timeout=min(0.25, rem))
 
     def stop_and_flush(self, timeout: float = 3.5) -> None:
         deadline = time.time() + max(0.0, float(timeout))
@@ -9376,7 +9404,11 @@ def _has_fresh_remote_autostart() -> bool:
         return False
 
 
+_RELEASED_ON_EXIT = False
+
+
 def _flush_before_exit() -> None:
+    global _RELEASED_ON_EXIT
     for fn in (
         lambda: engine.stop(),
         lambda: _flush_pending_save_payloads_sync(),
@@ -9389,6 +9421,17 @@ def _flush_before_exit() -> None:
             fn()
         except Exception:
             pass
+    if not _RELEASED_ON_EXIT:
+        _RELEASED_ON_EXIT = True
+        try:
+            rel = _release_shopee_jobs_internal({}, wait_complete_s=0.0)
+            if rel.get("released"):
+                log.info(
+                    "♻️ [Exit Release] Đã tự động nhả %d SP chưa chạy về DB (V1=%d, V2=%d)",
+                    rel.get("released", 0), rel.get("released_v1", 0), rel.get("released_v2", 0),
+                )
+        except Exception as exc:
+            log.warning("Không giải phóng được SP khi thoát app: %s", exc)
 
 
 def _spawn_relaunch_helper() -> bool:
@@ -9611,8 +9654,15 @@ async def api_remote_command(payload: dict = Body(default={}), _=Depends(admin_a
         if bool(body.get("stop_first") or params.get("stop_first")):
             _enqueue_remote_ui_command("stop_batch", {"force": bool(body.get("force", True))})
             await asyncio.sleep(min(5.0, max(0.5, float(body.get("stop_wait_s") or 1.5))))
+        rel = None
+        try:
+            rel = await asyncio.to_thread(_release_shopee_jobs_internal, {}, 4.0)
+            global _RELEASED_ON_EXIT
+            _RELEASED_ON_EXIT = True
+        except Exception:
+            pass
         _schedule_self_restart(delay_s=0.6, shutdown_only=False)
-        return {"ok": True, "action": action, "restarting": True, "autostart_armed": armed}
+        return {"ok": True, "action": action, "restarting": True, "autostart_armed": armed, "released": rel}
 
     if action == "upgrade_and_restart":
         upd = await asyncio.to_thread(_run_museai_updater_sync)
@@ -9621,9 +9671,15 @@ async def api_remote_command(payload: dict = Body(default={}), _=Depends(admin_a
         auto_start = body.get("auto_start") or params.get("auto_start")
         armed = _save_remote_autostart(auto_start) if isinstance(auto_start, dict) else False
         restart = bool(body.get("restart", True))
+        rel = None
         if restart:
+            try:
+                rel = await asyncio.to_thread(_release_shopee_jobs_internal, {}, 4.0)
+                _RELEASED_ON_EXIT = True
+            except Exception:
+                pass
             _schedule_self_restart(delay_s=0.8, shutdown_only=False)
-        return {"ok": True, "action": action, "restarting": restart, "autostart_armed": armed, "update": upd}
+        return {"ok": True, "action": action, "restarting": restart, "autostart_armed": armed, "released": rel, "update": upd}
 
     if action == "reconnect_vpn":
         res = await asyncio.to_thread(_remote_reconnect_vpn_sync, params)
@@ -9773,11 +9829,20 @@ def _hub_relay_exec_command(cmd: dict, post_ack) -> None:
             return
 
         if action == "restart_app":
+            global _RELEASED_ON_EXIT
             armed = _save_remote_autostart(auto_start) if auto_start else False
             if bool(cmd.get("stop_first")):
                 _enqueue_remote_ui_command("stop_batch", {"force": bool(cmd.get("force", True))})
                 time.sleep(1.5)
-            post_ack(cmd_id, action, True, f"Đang khởi động lại MuseAI{' (tự chạy sau restart)' if armed else ''}...")
+            rel_note = ""
+            try:
+                rel = _release_shopee_jobs_internal({}, wait_complete_s=4.0)
+                _RELEASED_ON_EXIT = True
+                if rel.get("released"):
+                    rel_note = f", đã nhả {rel['released']} SP (V1:{rel.get('released_v1',0)}, V2:{rel.get('released_v2',0)})"
+            except Exception:
+                pass
+            post_ack(cmd_id, action, True, f"Đang khởi động lại MuseAI{rel_note}{' (tự chạy sau restart)' if armed else ''}...")
             _schedule_self_restart(delay_s=0.6, shutdown_only=False)
             return
 
@@ -9787,7 +9852,15 @@ def _hub_relay_exec_command(cmd: dict, post_ack) -> None:
                 post_ack(cmd_id, action, False, f"Cập nhật thất bại (code={upd.get('returncode')}): {upd.get('stderr_tail') or upd.get('stdout_tail')}", result=upd)
                 return
             armed = _save_remote_autostart(auto_start) if auto_start else False
-            msg = f"Đã cập nhật {upd.get('old_version')} -> {upd.get('new_version')}, đang khởi động lại{' & tự chạy' if armed else ''}..."
+            rel_note = ""
+            try:
+                rel = _release_shopee_jobs_internal({}, wait_complete_s=4.0)
+                _RELEASED_ON_EXIT = True
+                if rel.get("released"):
+                    rel_note = f", đã nhả {rel['released']} SP (V1:{rel.get('released_v1',0)}, V2:{rel.get('released_v2',0)})"
+            except Exception:
+                pass
+            msg = f"Đã cập nhật {upd.get('old_version')} -> {upd.get('new_version')}{rel_note}, đang khởi động lại{' & tự chạy' if armed else ''}..."
             post_ack(cmd_id, action, True, msg, result=upd)
             _schedule_self_restart(delay_s=0.8, shutdown_only=False)
             return
