@@ -6378,6 +6378,7 @@
     const isPureImportedBatch = shopeeClaimedProducts.length > 0 && shopeeClaimedProducts.every(p => p && p._is_imported);
     const autoClaim = !!form.auto_claim && !isPureImportedBatch;
     const autoClaimThreshold = Math.max(100, maxWorkers * 5);
+    const AUTO_CLAIM_EMPTY_COOLDOWN_MS = 45 * 1000;
     let autoClaimPromise = null;
     let autoClaimEmptyAt = 0;
 
@@ -6443,8 +6444,15 @@
         const fresh = (data.products || []).filter(p => p && p.item_id && !seenItemIds.has(_seenKey(p)));
         fresh.forEach(p => seenItemIds.add(_seenKey(p)));
         compactShopeeQueue();
-        if (fresh.length) shopeeClaimedProducts = shopeeClaimedProducts.concat(fresh);
-        else autoClaimEmptyAt = Date.now();
+        if (fresh.length) {
+          shopeeClaimedProducts = shopeeClaimedProducts.concat(fresh);
+          autoClaimEmptyAt = 0;
+          if (typeof ensureWorkersUpTo === "function" && activeWorkerSlots.size < allowedWorkers) {
+            ensureWorkersUpTo(allowedWorkers);
+          }
+        } else {
+          autoClaimEmptyAt = Date.now();
+        }
         renderShopeeProductsConsole();
         updateProgressText();
         const activeRnd = Math.max(1, parseInt(data.active_round) || 1);
@@ -6471,7 +6479,7 @@
     // Gọi mỗi khi nhận SP: hàng đợi sắp cạn thì nhận thêm lô mới chạy nền (luồng không phải chờ)
     function maybeAutoClaim() {
       if (!autoClaim || autoClaimPromise || shopeeStopRequested || shopeeForceStopRequested) return;
-      if (Date.now() - autoClaimEmptyAt < 5 * 60 * 1000) return;
+      if (Date.now() - autoClaimEmptyAt < AUTO_CLAIM_EMPTY_COOLDOWN_MS) return;
       if (remainingShopeeProducts() >= autoClaimThreshold) return;
       runAutoClaim();
     }
@@ -6482,11 +6490,11 @@
       for (let attempt = 0; attempt < 3; attempt++) {
         if (shopeeStopRequested || shopeeForceStopRequested) return false;
         if (nextIndex < shopeeClaimedProducts.length) return true;
-        if (!autoClaimPromise && Date.now() - autoClaimEmptyAt < 5 * 60 * 1000) return false;
+        if (!autoClaimPromise && Date.now() - autoClaimEmptyAt < AUTO_CLAIM_EMPTY_COOLDOWN_MS) return false;
         const added = await runAutoClaim();
         if (nextIndex < shopeeClaimedProducts.length) return true;
         if (added === 0) return false;
-        await new Promise(r => setTimeout(r, 30000));
+        await bgSleep(15000);
       }
       return nextIndex < shopeeClaimedProducts.length;
     }
@@ -6566,6 +6574,7 @@
           const cj = await cr.json().catch(() => ({}));
           if (cj && cj.requeued) {
             requeuedCount++;
+            seenItemIds.delete(_seenKey(prod));
             appendShopeeLog(`↩️ [Luồng ${workerId}] SP ${prod.item_id}: lỗi do tài khoản/proxy (không phải do SP) -> đã trả về hàng chờ để làm lại (lần ${cj.requeued}), không đánh lỗi.`);
           } else if (cj && cj.auto_blacklisted) {
             appendShopeeLog(`🛡️ [Luồng ${workerId}] Đã tự động thêm SP ${prod.item_id} vào Blacklist (vi phạm chính sách / bản quyền Muse.ai)!`);
@@ -6597,12 +6606,13 @@
       }
     }
 
-    // Dynamic Worker Pool + AIMD Dual-Backpressure: tự tăng (sinh thêm worker) khi máy & kho TK còn dư,
-    // và tự giảm (cho worker dư nghỉ) khi RAM/CPU cao, timeout tăng hoặc số ô TK sống sụt giảm.
+    // Dynamic Worker Pool + AIMD Dual-Backpressure: dùng slot 1..allowedWorkers kèm tự hồi sinh khi worker cũ
+    // thoát lúc hàng đợi tạm rỗng nhưng sau đó autoClaim nạp thêm lô SP mới (tránh kẹt vĩnh viễn ở vài luồng).
     let allowedWorkers = maxWorkers;
-    let spawnedWorkers = 0;
+    const activeWorkerSlots = new Set();
+    const activeWorkerPromises = new Set();
     let spawningExtra = false;
-    const workerPromises = [];
+    let pendingSpawnTarget = 0;
 
     function renderLiveSchedulerHint(d) {
       const el = document.getElementById("sp_threads_machine_hint");
@@ -6623,17 +6633,34 @@
       el.innerHTML = `<span style="color:${color};font-weight:700;" title="${_escHtml(d.reason || '')}">${tag}: ${targetTxt}${reasonTxt}${vpmTxt}${durTxt}${errTxt}${chTxt} · CPU ${cpuPct}% · RAM ${ramPct}%${ffTxt}</span>`;
     }
 
-    async function ensureWorkersUpTo(targetCount) {
+    async function ensureWorkersUpTo(targetCount, { forceWhenEmpty = false } = {}) {
+      const goal = Math.max(1, parseInt(targetCount) || 1);
+      pendingSpawnTarget = Math.max(pendingSpawnTarget, goal);
       if (spawningExtra || shopeeStopRequested || shopeeForceStopRequested) return;
       spawningExtra = true;
       try {
-        while (spawnedWorkers < targetCount && !shopeeStopRequested && !shopeeForceStopRequested) {
-          spawnedWorkers += 1;
-          workerPromises.push(workerLoop(spawnedWorkers));
-          if (spawnedWorkers < targetCount) {
-            // Giãn cách khởi động êm CDP/Proxy (200ms khi >= 80 luồng để không mất tới 60s mới lên đủ luồng)
-            await bgSleep(targetCount >= 80 ? 200 : 350);
+        while (!shopeeStopRequested && !shopeeForceStopRequested) {
+          const curTarget = Math.min(pendingSpawnTarget, allowedWorkers);
+          pendingSpawnTarget = 0;
+          let spawnedAny = false;
+          for (let slotId = 1; slotId <= curTarget; slotId++) {
+            if (shopeeStopRequested || shopeeForceStopRequested) break;
+            if (activeWorkerSlots.has(slotId)) continue;
+            if (!forceWhenEmpty && activeWorkerSlots.size > 0 && remainingShopeeProducts() <= 0) break;
+            activeWorkerSlots.add(slotId);
+            spawnedAny = true;
+            let wp;
+            wp = workerLoop(slotId).finally(() => {
+              activeWorkerSlots.delete(slotId);
+              activeWorkerPromises.delete(wp);
+            });
+            activeWorkerPromises.add(wp);
+            if (activeWorkerSlots.size < curTarget) {
+              // Giãn cách khởi động êm CDP/Proxy (120ms khi >= 80 luồng để lên đủ 300 luồng nhanh)
+              await bgSleep(curTarget >= 80 ? 120 : 250);
+            }
           }
+          if (!spawnedAny || pendingSpawnTarget <= 0) break;
         }
       } finally {
         spawningExtra = false;
@@ -6661,7 +6688,11 @@
           );
         }
         renderLiveSchedulerHint(d);
-        if (allowedWorkers > spawnedWorkers) {
+        const remNow = remainingShopeeProducts();
+        if (activeWorkerSlots.size < allowedWorkers && remNow > 0) {
+          if (activeWorkerSlots.size > 0 && activeWorkerSlots.size <= Math.floor(allowedWorkers * 0.8)) {
+            appendShopeeLog(`♻️ [Hồi sinh luồng] Đang sống ${activeWorkerSlots.size}/${allowedWorkers} luồng (còn ${remNow} SP chờ) -> tự mở lại đủ ${allowedWorkers} luồng!`);
+          }
           ensureWorkersUpTo(allowedWorkers);
         }
       } catch (_) {}
@@ -6741,12 +6772,13 @@
       if (pendingFinalize) await pendingFinalize;
     }
 
-    await ensureWorkersUpTo(allowedWorkers);
-    let waitedWorkers = 0;
-    while (waitedWorkers < workerPromises.length) {
-      const slice = workerPromises.slice(waitedWorkers);
-      waitedWorkers = workerPromises.length;
-      await Promise.all(slice);
+    await ensureWorkersUpTo(allowedWorkers, { forceWhenEmpty: true });
+    while (activeWorkerPromises.size > 0 || spawningExtra) {
+      if (activeWorkerPromises.size > 0) {
+        await Promise.all(Array.from(activeWorkerPromises));
+      } else {
+        await bgSleep(100);
+      }
     }
     _liveBatchRefreshWorkers = null;
     clearInterval(capacityTimer);
