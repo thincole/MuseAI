@@ -203,6 +203,20 @@ _SSD_KNOWN_STAGE_DIRS: set[str] = set()
 _SSD_LOGGED_STAGE_DIR: str | None = None
 _SSD_NO_DRIVE_WARNED: bool = False
 
+# ==================== TỰ ĐỘNG CHUYỂN Ổ ĐĨA KHI ĐẦY (VD: Ổ D: ĐẦY -> GHI SANG Ổ E:) ====================
+SPILLOVER_ENABLED: bool = os.environ.get("MUSE2API_DISK_SPILLOVER", "1").strip() != "0"
+try:
+    SPILLOVER_MIN_FREE_GB: float = max(2.0, float(os.environ.get("MUSE2API_SPILLOVER_MIN_FREE_GB", "12.0") or 12.0))
+except (TypeError, ValueError):
+    SPILLOVER_MIN_FREE_GB = 12.0
+SPILLOVER_RECOVER_FREE_GB: float = SPILLOVER_MIN_FREE_GB + 6.0
+SPILLOVER_TARGET_MIN_FREE_GB: float = max(SPILLOVER_MIN_FREE_GB + 4.0, 16.0)
+SPILLOVER_SYS_TARGET_MIN_FREE_GB: float = 40.0
+_SPILLOVER_LOCK = threading.Lock()
+_SPILLOVER_CACHE: dict[str, dict] = {}  # src_drive -> {ts, target_drive, src_free_gb, target_free_gb}
+_SPILLOVER_CACHE_TTL: float = 10.0
+_SPILLOVER_ACTIVE_LOG: dict[str, str] = {}  # norm_src_path -> norm_dst_path
+
 _DRIVE_IO_LOCK = threading.Lock()
 _DRIVE_IO_LIMITERS: dict[str, threading.BoundedSemaphore] = {}
 
@@ -562,6 +576,7 @@ def get_ssd_staging_info(out_dir: str | None = None, refresh: bool = False) -> d
     stage_dir, meta = select_ssd_staging_dir(out_dir) if SSD_STAGING_ENABLED else (None, {})
     out_is_ssd = is_path_on_ssd(out_dir) if out_dir else None
     same_drv = bool(stage_dir and out_dir and _drive_key(stage_dir) == _drive_key(out_dir))
+    spill_info = get_spillover_status(out_dir)
     drives_summary = [
         {
             "drive": d["drive"],
@@ -584,6 +599,7 @@ def get_ssd_staging_info(out_dir: str | None = None, refresh: bool = False) -> d
         "out_dir_is_ssd": out_is_ssd,
         "same_drive_zero_copy": same_drv,
         "hdd_io_concurrency": _HDD_IO_CONCURRENCY,
+        "spillover": spill_info,
         "drives": drives_summary,
     }
 
@@ -859,21 +875,373 @@ def _warn_out_dir_once(bad_path: str, reason: str, fallback: str) -> None:
     )
 
 
-def resolve_out_dir(raw_dir: str | None = None, fallback_dir: str | None = None) -> str:
-    """Chuẩn hóa đường dẫn thư mục xuất video; tự fallback về thư mục cục bộ nếu ổ đĩa không tồn tại."""
+def _pick_spillover_drive(src_drv: str, topo: dict[str, dict] | None = None) -> tuple[str | None, float]:
+    """Chọn ổ đĩa dự phòng khi ổ chính (VD: D:) sắp đầy.
+    Ưu tiên: ổ dữ liệu không phải ổ hệ thống đứng kế tiếp theo bảng chữ cái (D: -> E: -> F: ...),
+    tiếp theo các ổ dữ liệu khác còn nhiều chỗ trống nhất; chỉ dùng C: làm lựa chọn cuối khi còn >= 40 GB."""
+    src_u = str(src_drv or "").upper()
+    if topo is None:
+        topo = get_drive_topology(refresh=False)
+        if not topo and sys.platform == "win32":
+            topo = get_drive_topology(refresh=True)
+    cands: list[tuple[tuple, str, float]] = []
+    for drv, info in (topo or {}).items():
+        du = str(drv or "").upper()
+        if not du or du == src_u or len(du) != 2 or not du.endswith(":"):
+            continue
+        is_sys = bool(info.get("is_system"))
+        free_gb = float(info.get("free_gb") or 0.0)
+        min_need = SPILLOVER_SYS_TARGET_MIN_FREE_GB if is_sys else SPILLOVER_TARGET_MIN_FREE_GB
+        if free_gb < min_need:
+            continue
+        if not os.path.exists(du + os.sep):
+            continue
+        # Ưu tiên: (1) không phải ổ hệ thống, (2) chữ cái sau ổ nguồn (D->E->F), (3) gần ổ nguồn nhất nếu đứng sau, (4) trống nhiều hơn
+        after_src = 1 if (src_u and len(src_u) == 2 and du[0] > src_u[0]) else 0
+        dist_score = -(ord(du[0]) - ord(src_u[0])) if after_src else 0
+        rank = (0 if is_sys else 1, after_src, dist_score, free_gb)
+        cands.append((rank, du, free_gb))
+    if not cands:
+        return None, 0.0
+    cands.sort(key=lambda x: x[0], reverse=True)
+    _, best_drv, best_free = cands[0]
+    return best_drv, best_free
+
+
+def _rewrite_drive_prefix(path: str, target_drv: str) -> str:
+    """Đổi ký tự ổ đĩa giữ nguyên đường dẫn con (VD: D:\\PH_V2 -> E:\\PH_V2)."""
+    _, tail = os.path.splitdrive(path)
+    tail_clean = tail.lstrip("\\/")
+    return os.path.join(target_drv + os.sep, tail_clean) if tail_clean else (target_drv + os.sep)
+
+
+def apply_disk_spillover(path: str, *, force_refresh: bool = False) -> str:
+    """Nếu ổ đĩa của `path` (VD: D:\\PH_V2) sắp đầy (< SPILLOVER_MIN_FREE_GB, mặc định 8 GB),
+    tự động chuyển đường dẫn sang ổ kế tiếp còn trống (VD: E:\\PH_V2) có trễ hồi phục (+4 GB)
+    để không dao động qua lại giữa 2 ổ đĩa."""
+    if not SPILLOVER_ENABLED or sys.platform != "win32" or not path:
+        return path
+    norm = os.path.normpath(path)
+    if norm.startswith("\\\\"):
+        return norm
+    src_drv, _ = os.path.splitdrive(norm)
+    src_u = src_drv.upper()
+    if len(src_u) != 2 or not src_u.endswith(":"):
+        return norm
+
+    now = time.monotonic()
+    with _SPILLOVER_LOCK:
+        cached = _SPILLOVER_CACHE.get(src_u)
+        if not force_refresh and cached and (now - cached["ts"]) < _SPILLOVER_CACHE_TTL:
+            tgt_drv = cached.get("target_drive")
+            return _rewrite_drive_prefix(norm, tgt_drv) if tgt_drv else norm
+        prev_tgt = cached.get("target_drive") if cached else None
+
+    try:
+        src_free_gb = shutil.disk_usage(src_u + os.sep).free / (1024 ** 3)
+    except OSError:
+        return norm
+
+    # Đang tràn ổ: chỉ quay lại ổ gốc khi ổ gốc trống hẳn >= SPILLOVER_RECOVER_FREE_GB (hysteresis)
+    need_spill = (src_free_gb < SPILLOVER_RECOVER_FREE_GB) if prev_tgt else (src_free_gb < SPILLOVER_MIN_FREE_GB)
+    chosen_drv: str | None = None
+    chosen_free: float = 0.0
+
+    if need_spill:
+        # Nếu ổ đích cũ vẫn còn đủ dung lượng thì bám tiếp cho ổn định
+        if prev_tgt and os.path.exists(prev_tgt + os.sep):
+            try:
+                pf = shutil.disk_usage(prev_tgt + os.sep).free / (1024 ** 3)
+                if pf >= SPILLOVER_MIN_FREE_GB:
+                    chosen_drv, chosen_free = prev_tgt, pf
+            except OSError:
+                pass
+        if not chosen_drv:
+            chosen_drv, chosen_free = _pick_spillover_drive(src_u)
+
+    with _SPILLOVER_LOCK:
+        _SPILLOVER_CACHE[src_u] = {
+            "ts": now,
+            "target_drive": chosen_drv,
+            "src_free_gb": round(src_free_gb, 2),
+            "target_free_gb": round(chosen_free, 2),
+        }
+        src_key = os.path.normcase(norm)
+        prev_logged = _SPILLOVER_ACTIVE_LOG.get(src_key)
+        if chosen_drv:
+            rewritten = _rewrite_drive_prefix(norm, chosen_drv)
+            if prev_logged != rewritten:
+                _SPILLOVER_ACTIVE_LOG[src_key] = rewritten
+                log.warning(
+                    "💾 [Tự chuyển ổ đĩa] Ổ %s sắp đầy (còn %.1f GB < %.1f GB) -> tự động chuyển ghi video sang '%s' (ổ %s còn %.1f GB trống).",
+                    src_u, src_free_gb, SPILLOVER_MIN_FREE_GB, rewritten, chosen_drv, chosen_free,
+                )
+            return rewritten
+        if prev_logged:
+            _SPILLOVER_ACTIVE_LOG.pop(src_key, None)
+            log.info(
+                "💾 [Tự chuyển ổ đĩa] Ổ %s đã trống trở lại (%.1f GB >= %.1f GB) -> quay về ghi vào '%s'.",
+                src_u, src_free_gb, SPILLOVER_RECOVER_FREE_GB, norm,
+            )
+    return norm
+
+
+def get_spillover_status(configured_dir: str | None = None) -> dict:
+    """Trạng thái tự chuyển ổ đĩa cho giao diện / API kiểm tra."""
+    raw = os.path.normpath(str(configured_dir or "").strip()) if configured_dir else ""
+    eff = apply_disk_spillover(raw) if raw else ""
+    active = bool(raw and eff and os.path.normcase(raw) != os.path.normcase(eff))
+    return {
+        "enabled": SPILLOVER_ENABLED,
+        "min_free_gb": SPILLOVER_MIN_FREE_GB,
+        "recover_free_gb": SPILLOVER_RECOVER_FREE_GB,
+        "active": active,
+        "from_dir": raw if active else "",
+        "to_dir": eff if active else "",
+    }
+
+
+_OFFLOAD_LOCK = threading.Lock()
+_OFFLOAD_STATE: dict = {
+    "running": False,
+    "done": False,
+    "src_dir": "",
+    "dst_dir": "",
+    "target_free_gb": 0.0,
+    "moved_files": 0,
+    "dedup_files": 0,
+    "moved_bytes": 0,
+    "errors": 0,
+    "src_free_gb": 0.0,
+    "dst_free_gb": 0.0,
+    "started_at": 0.0,
+    "finished_at": 0.0,
+    "message": "",
+}
+
+
+def get_offload_status() -> dict:
+    with _OFFLOAD_LOCK:
+        st = dict(_OFFLOAD_STATE)
+    st["moved_gb"] = round(float(st.get("moved_bytes") or 0) / (1024 ** 3), 2)
+    return st
+
+
+def start_offload_output(
+    src_dir: str,
+    dst_dir: str | None = None,
+    *,
+    target_free_gb: float = 30.0,
+    max_gb: float = 60.0,
+    min_age_seconds: int = 120,
+) -> dict:
+    """Chuyển an toàn các file .mp4 đã hoàn thiện (copy -> kiểm tra đúng dung lượng -> rename -> xóa gốc)
+    từ thư mục ổ sắp đầy (VD: D:\\PH_V2) sang ổ dự phòng (VD: E:\\PH_V2) chạy nền không chặn API."""
+    src_norm = os.path.normpath(str(src_dir or "").strip())
+    if not src_norm or not os.path.isdir(src_norm):
+        return {"ok": False, "message": f"Thư mục nguồn không tồn tại: {src_norm}"}
+
+    src_drv, _ = os.path.splitdrive(os.path.abspath(src_norm))
+    src_u = src_drv.upper()
+    if dst_dir:
+        dst_norm = os.path.normpath(str(dst_dir).strip())
+    else:
+        tgt_drv, _ = _pick_spillover_drive(src_u)
+        if not tgt_drv:
+            return {"ok": False, "message": f"Không tìm thấy ổ đĩa dự phòng còn trống cho {src_u}"}
+        dst_norm = _rewrite_drive_prefix(src_norm, tgt_drv)
+
+    dst_drv, _ = os.path.splitdrive(os.path.abspath(dst_norm))
+    dst_u = dst_drv.upper()
+    if not dst_u or dst_u == src_u:
+        return {"ok": False, "message": f"Ổ đích ({dst_u}) trùng ổ nguồn ({src_u})"}
+
+    tgt_free = max(5.0, min(200.0, float(target_free_gb or 30.0)))
+    max_bytes = int(max(1.0, min(300.0, float(max_gb or 60.0))) * (1024 ** 3))
+    min_age = max(10, int(min_age_seconds or 120))
+
+    with _OFFLOAD_LOCK:
+        if _OFFLOAD_STATE.get("running"):
+            st = dict(_OFFLOAD_STATE)
+            st["ok"] = True
+            st["already_running"] = True
+            st["moved_gb"] = round(float(st.get("moved_bytes") or 0) / (1024 ** 3), 2)
+            return st
+        _OFFLOAD_STATE.update({
+            "running": True,
+            "done": False,
+            "src_dir": src_norm,
+            "dst_dir": dst_norm,
+            "target_free_gb": tgt_free,
+            "moved_files": 0,
+            "dedup_files": 0,
+            "moved_bytes": 0,
+            "errors": 0,
+            "src_free_gb": round(shutil.disk_usage(src_u + os.sep).free / (1024 ** 3), 2),
+            "dst_free_gb": round(shutil.disk_usage(dst_u + os.sep).free / (1024 ** 3), 2),
+            "started_at": time.time(),
+            "finished_at": 0.0,
+            "message": f"Đang chuyển MP4 cũ từ {src_norm} -> {dst_norm} (mục tiêu {src_u} trống >= {tgt_free:.0f} GB)...",
+        })
+
+    def _worker():
+        moved_files = 0
+        dedup_files = 0
+        moved_bytes = 0
+        errors = 0
+        stop_reason = "Hoàn tất quét thư mục nguồn"
+        try:
+            cutoff = time.time() - min_age
+            # Quét các thư mục con (cũ nhất trước, bỏ qua temp/ssd_stage) rồi đến file trực tiếp ở gốc
+            walk_dirs: list[tuple[str, str]] = []
+            try:
+                entries = list(os.scandir(src_norm))
+            except OSError:
+                entries = []
+            subdirs = [
+                e for e in entries
+                if e.is_dir(follow_symlinks=False)
+                and e.name.lower() not in ("temp", "ssd_stage", "_tmp")
+                and not e.name.startswith(".")
+            ]
+            subdirs.sort(key=lambda e: (e.stat().st_mtime if True else 0.0, e.name))
+            for sd in subdirs:
+                walk_dirs.append((sd.path, sd.name))
+            walk_dirs.append((src_norm, ""))
+
+            done_loop = False
+            for cur_dir, rel_sub in walk_dirs:
+                if done_loop:
+                    break
+                dst_sub = os.path.join(dst_norm, rel_sub) if rel_sub else dst_norm
+                os.makedirs(dst_sub, exist_ok=True)
+                try:
+                    it = os.scandir(cur_dir)
+                except OSError:
+                    continue
+                with it:
+                    for entry in it:
+                        try:
+                            if not entry.is_file(follow_symlinks=False):
+                                continue
+                            low = entry.name.lower()
+                            if not low.endswith(".mp4") or low.startswith(".") or ".tmp" in low or ".part" in low:
+                                continue
+                            st_src = entry.stat()
+                            if st_src.st_size < 100_000 or st_src.st_mtime > cutoff:
+                                continue
+
+                            # Kiểm tra định kỳ dung lượng nguồn & đích
+                            sf = shutil.disk_usage(src_u + os.sep).free / (1024 ** 3)
+                            df = shutil.disk_usage(dst_u + os.sep).free / (1024 ** 3)
+                            if sf >= tgt_free:
+                                stop_reason = f"Đạt mục tiêu: {src_u} đã trống {sf:.1f} GB (>= {tgt_free:.0f} GB)"
+                                done_loop = True
+                                break
+                            if df < 20.0:
+                                stop_reason = f"Dừng an toàn: ổ đích {dst_u} chỉ còn {df:.1f} GB (< 20 GB)"
+                                done_loop = True
+                                break
+                            if moved_bytes >= max_bytes:
+                                stop_reason = f"Đạt giới hạn lượt chuyển ({max_bytes / (1024**3):.0f} GB)"
+                                done_loop = True
+                                break
+
+                            dst_file = os.path.join(dst_sub, entry.name)
+                            if os.path.isfile(dst_file) and os.path.getsize(dst_file) == st_src.st_size:
+                                os.remove(entry.path)
+                                dedup_files += 1
+                                moved_bytes += st_src.st_size
+                            else:
+                                tmp_dst = dst_file + ".offload.tmp"
+                                try:
+                                    shutil.copy2(entry.path, tmp_dst)
+                                    if os.path.getsize(tmp_dst) != st_src.st_size:
+                                        _safe_remove(tmp_dst)
+                                        errors += 1
+                                        continue
+                                    _replace_with_retry(tmp_dst, dst_file)
+                                    os.remove(entry.path)
+                                    moved_files += 1
+                                    moved_bytes += st_src.st_size
+                                except OSError:
+                                    _safe_remove(tmp_dst)
+                                    errors += 1
+                                    continue
+
+                            if (moved_files + dedup_files) % 20 == 0:
+                                with _OFFLOAD_LOCK:
+                                    _OFFLOAD_STATE.update({
+                                        "moved_files": moved_files,
+                                        "dedup_files": dedup_files,
+                                        "moved_bytes": moved_bytes,
+                                        "errors": errors,
+                                        "src_free_gb": round(sf, 2),
+                                        "dst_free_gb": round(df, 2),
+                                    })
+                        except OSError:
+                            errors += 1
+                            continue
+        except Exception as exc:
+            stop_reason = f"Lỗi: {exc}"
+            errors += 1
+        finally:
+            try:
+                sf_end = round(shutil.disk_usage(src_u + os.sep).free / (1024 ** 3), 2)
+                df_end = round(shutil.disk_usage(dst_u + os.sep).free / (1024 ** 3), 2)
+            except OSError:
+                sf_end, df_end = 0.0, 0.0
+            with _SPILLOVER_LOCK:
+                _SPILLOVER_CACHE.pop(src_u, None)
+            with _OFFLOAD_LOCK:
+                _OFFLOAD_STATE.update({
+                    "running": False,
+                    "done": True,
+                    "moved_files": moved_files,
+                    "dedup_files": dedup_files,
+                    "moved_bytes": moved_bytes,
+                    "errors": errors,
+                    "src_free_gb": sf_end,
+                    "dst_free_gb": df_end,
+                    "finished_at": time.time(),
+                    "message": f"{stop_reason} · đã chuyển {moved_files} file (+{dedup_files} trùng) = {moved_bytes / (1024**3):.2f} GB",
+                })
+            log.info(
+                "💾 [Offload Disk] %s | %s -> %s | moved=%d dedup=%d (%.2f GB) err=%d | %s=%.1fGB %s=%.1fGB",
+                stop_reason, src_norm, dst_norm, moved_files, dedup_files,
+                moved_bytes / (1024 ** 3), errors, src_u, sf_end, dst_u, df_end,
+            )
+
+    threading.Thread(target=_worker, name="disk-offload", daemon=True).start()
+    res = get_offload_status()
+    res["ok"] = True
+    return res
+
+
+def resolve_out_dir(
+    raw_dir: str | None = None,
+    fallback_dir: str | None = None,
+    *,
+    allow_spillover: bool = True,
+) -> str:
+    """Chuẩn hóa đường dẫn thư mục xuất video; tự fallback về thư mục cục bộ nếu ổ đĩa không tồn tại,
+    và tự chuyển sang ổ đĩa kế tiếp (VD: D: -> E:) khi ổ đích sắp đầy (< SPILLOVER_MIN_FREE_GB)."""
     local_fb = os.path.normpath(_LOCAL_FALLBACK_OUT_DIR)
     fb_cand = os.path.normpath(str(fallback_dir or "").strip() or DEFAULT_OUT_DIR)
     fb = fb_cand if _has_drive_root(fb_cand) else local_fb
 
     cand = str(raw_dir or "").strip()
     if not cand:
-        return fb
-    norm = os.path.normpath(cand)
-    if not _has_drive_root(norm):
-        drive, _ = os.path.splitdrive(norm)
-        _warn_out_dir_once(norm, f"ổ đĩa {drive} không tồn tại", fb)
-        return fb
-    return norm
+        chosen = fb
+    else:
+        norm = os.path.normpath(cand)
+        if not _has_drive_root(norm):
+            drive, _ = os.path.splitdrive(norm)
+            _warn_out_dir_once(norm, f"ổ đĩa {drive} không tồn tại", fb)
+            chosen = fb
+        else:
+            chosen = norm
+    return apply_disk_spillover(chosen) if allow_spillover else chosen
 
 
 def derive_v2_out_dir(base_out: str | None = None, round_num: int = 2) -> str:

@@ -971,6 +971,28 @@ function addOrUpdateAccount({ label = '', cookies = {}, cookies_exp = {}, enable
   return acc;
 }
 
+const TEMPMAIL_PLUS_DOMAINS = [
+  '@merepost.com', '@mailto.plus', '@fexpost.com', '@fexbox.org',
+  '@mailbox.in.ua', '@rover.info', '@fextemp.com', '@any.pink',
+];
+
+function isCookieExpiredLock(acc) {
+  if (!acc || !acc.muse_locked) return false;
+  const note = String(acc.note || '').toLowerCase();
+  if (/(muse is disconnected|muse ngắt kết nối|tk chết|disabled|suspended|banned|gửi ticket)/.test(note)) {
+    return false;
+  }
+  if (/(cookie hết hạn|hết hạn cookie|http 401|thiếu cookie máy ảo|hatch_vml|lấy lại cookie|lấy cookie mới|phiên tk hết hạn|relogin|đăng nhập lại)/.test(note)) {
+    return true;
+  }
+  const ck = acc.cookies || {};
+  return !ck.hatch_vml;
+}
+
+function isDeadLock(acc) {
+  return Boolean(acc && acc.muse_locked && !isCookieExpiredLock(acc));
+}
+
 function getPoolSummary() {
   const now = nowSec();
   cleanupExpiredLeases(now);
@@ -986,6 +1008,8 @@ function getPoolSummary() {
   const aliveAccs = all.filter((a) => isAccountHealthy(a, now, skipEx));
   const alive = aliveAccs.length;
   const locked = all.filter((a) => a.muse_locked).length;
+  const cookieExpiredCount = all.filter((a) => isCookieExpiredLock(a)).length;
+  const deadCount = all.filter((a) => isDeadLock(a)).length;
   const exhausted = all.filter((a) => accountExhausted(a)).length;
   const cooldownCount = all.filter((a) => a.enabled !== false && !a.muse_locked && inCooldown(a.id, now)).length;
   const disabledCount = all.filter((a) => a.enabled === false).length;
@@ -1047,6 +1071,8 @@ function getPoolSummary() {
     total_accounts: total,
     alive_accounts: alive,
     locked_accounts: locked,
+    cookie_expired_accounts: cookieExpiredCount,
+    dead_accounts: deadCount,
     exhausted_accounts: exhausted,
     cooldown_accounts: cooldownCount,
     disabled_accounts: disabledCount,
@@ -1637,11 +1663,15 @@ app.get('/admin/accounts', hubAuth, (req, res) => {
     const exh = accountExhausted(a);
     const isAlive = Boolean(a.enabled !== false && hasVml && !a.muse_locked && cdRem === 0 && !exh);
 
+    const lockKind = a.muse_locked ? (isCookieExpiredLock(a) ? 'cookie_expired' : 'dead') : null;
+
     if (q && !(String(a.label || '').toLowerCase().includes(q) || a.id.includes(q) || String(a.note || '').toLowerCase().includes(q))) {
       continue;
     }
     if (filter === 'alive' && !isAlive) continue;
     if (filter === 'locked' && !a.muse_locked) continue;
+    if (filter === 'cookie_expired' && lockKind !== 'cookie_expired') continue;
+    if (filter === 'dead' && lockKind !== 'dead') continue;
     if (filter === 'cooldown' && cdRem <= 0) continue;
     if (filter === 'exhausted' && !exh && !isQuotaExhaustedBadge(a)) continue;
     if (filter === 'disabled' && a.enabled !== false) continue;
@@ -1652,6 +1682,7 @@ app.get('/admin/accounts', hubAuth, (req, res) => {
       label: a.label,
       enabled: a.enabled !== false,
       muse_locked: Boolean(a.muse_locked),
+      lock_kind: lockKind,
       ok: a.ok,
       note: a.note || '',
       use_count: a.use_count || 0,
@@ -1801,16 +1832,43 @@ app.post('/admin/accounts/reset-all', hubAuth, async (_req, res) => {
   return res.json({ success: true, reset_count: count });
 });
 
+app.get('/admin/accounts/export-expired', hubAuth, (_req, res) => {
+  const lines = [];
+  for (const a of state.accounts.values()) {
+    if (!isCookieExpiredLock(a)) continue;
+    const lbl = String(a.label || '').trim();
+    if (!lbl) continue;
+    const low = lbl.toLowerCase();
+    if (TEMPMAIL_PLUS_DOMAINS.some((d) => low.endsWith(d))) {
+      lines.push(`${lbl}|https://tempmail.plus/en/?${lbl}`);
+    } else {
+      lines.push(lbl);
+    }
+  }
+  res.setHeader('Content-Disposition', 'attachment; filename=muse_cookie_expired_401.txt');
+  res.type('text/plain; charset=utf-8').send(lines.join('\n') + (lines.length ? '\n' : ''));
+});
+
 app.post('/admin/accounts/bulk-delete', hubAuth, async (req, res) => {
   const mode = String((req.body || {}).mode || '').trim().toLowerCase();
   const maxHours = Math.max(1, Number((req.body || {}).max_hours || 50));
   const now = nowSec();
   const toDelete = [];
+  let protectedExpired = 0;
   for (const a of state.accounts.values()) {
-    if (mode === 'locked' && a.muse_locked) toDelete.push(a.id);
-    else if (mode === 'exhausted' && (accountExhausted(a) || isQuotaExhaustedBadge(a))) toDelete.push(a.id);
-    else if (mode === 'stale') {
+    if (mode === 'dead' || mode === 'locked') {
+      if (isDeadLock(a)) toDelete.push(a.id);
+      else if (isCookieExpiredLock(a)) protectedExpired++;
+    } else if (mode === 'cookie_expired') {
+      if (isCookieExpiredLock(a)) toDelete.push(a.id);
+    } else if (mode === 'exhausted' && (accountExhausted(a) || isQuotaExhaustedBadge(a))) {
+      toDelete.push(a.id);
+    } else if (mode === 'stale') {
       if ((state.activeLeases.get(a.id) || []).length > 0) continue;
+      if (isCookieExpiredLock(a)) {
+        protectedExpired++;
+        continue;
+      }
       const ref = Number(a.last_success_at || 0) > 0 ? Number(a.last_success_at) : Number(a.created_at || 0);
       if (ref > 0 && now - ref >= maxHours * 3600) toDelete.push(a.id);
     } else if (mode === 'all') {
@@ -1828,7 +1886,7 @@ app.post('/admin/accounts/bulk-delete', hubAuth, async (req, res) => {
     }
     await hubPool.query('DELETE FROM muse_accounts WHERE id = ANY($1::text[])', [toDelete]);
   }
-  return res.json({ success: true, mode, deleted_count: toDelete.length });
+  return res.json({ success: true, mode, deleted_count: toDelete.length, protected_cookie_expired: protectedExpired });
 });
 
 app.post('/admin/settings', hubAuth, async (req, res) => {

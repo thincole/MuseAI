@@ -2246,9 +2246,9 @@ def _check_disk_space_for_render(min_free_gb: float | None = None) -> str | None
         checked_roots: set[str] = set()
         paths_to_check = [CFG.media_dir, CFG.data_dir]
         try:
-            sp_cfg = _get_shopee_settings()
-            for k in ("out_dir", "out_dir_v2"):
-                p = str(sp_cfg.get(k) or "").strip()
+            eff_v1 = _resolve_shopee_out_dir()
+            eff_v2 = _resolve_shopee_v2_out_dir(base_out_dir=eff_v1)
+            for p in (eff_v1, eff_v2):
                 if p:
                     paths_to_check.append(p)
         except Exception:
@@ -2271,11 +2271,23 @@ def _check_disk_space_for_render(min_free_gb: float | None = None) -> str | None
             try:
                 free_gb = shutil.disk_usage(probe_p).free / (1024 ** 3)
                 if free_gb < thr:
-                    err_msg = (
-                        f"Ổ đĩa {drv} sắp đầy (còn {free_gb:.2f} GB < {thr:.1f} GB) — "
-                        f"tạm chặn nhận render mới để không đốt tài khoản!"
-                    )
-                    break
+                    # Nếu là ổ chứa media/data (< thr): thử dọn rác tạm nhanh 1 lần trước khi chặn render
+                    data_drv = os.path.splitdrive(os.path.abspath(CFG.data_dir))[0].upper()
+                    if drv == data_drv:
+                        last_auto_clean = float(_DISK_GUARD_CACHE.get("auto_clean_ts") or 0.0)
+                        if (now - last_auto_clean) >= 300.0:
+                            _DISK_GUARD_CACHE["auto_clean_ts"] = now
+                            try:
+                                cleanup_temp_files(min_age_minutes=5, dry_run=False)
+                                free_gb = shutil.disk_usage(probe_p).free / (1024 ** 3)
+                            except Exception:
+                                pass
+                    if free_gb < thr:
+                        err_msg = (
+                            f"Ổ đĩa {drv} sắp đầy (còn {free_gb:.2f} GB < {thr:.1f} GB) — "
+                            f"tạm chặn nhận render mới để không đốt tài khoản!"
+                        )
+                        break
             except OSError:
                 continue
         if min_free_gb is None:
@@ -2885,9 +2897,10 @@ def del_account(aid: str, _=Depends(admin_auth)):
 
 @app.post("/admin/accounts/bulk-delete")
 def bulk_delete_accounts(payload: dict = Body(default={}), _=Depends(admin_auth)):
-    """Xóa hàng loạt tài khoản theo chế độ: 'all' (tất cả), 'locked' (bị khoá), 'exhausted' (hết token)."""
+    """Xóa hàng loạt tài khoản theo chế độ: 'all', 'dead'/'locked' (chỉ TK chết thật, giữ lại TK 401 hết cookie),
+    'cookie_expired' (xóa riêng nhóm hết cookie 401), 'exhausted' (hết token)."""
     mode = str((payload or {}).get("mode") or "").strip().lower()
-    if mode not in ("all", "locked", "exhausted"):
+    if mode not in ("all", "locked", "dead", "cookie_expired", "exhausted"):
         raise HTTPException(400, f"Chế độ xóa không hợp lệ: {mode!r}")
     removed_ids = store.delete_accounts_by_mode(mode)
     for aid in removed_ids:
@@ -4499,11 +4512,14 @@ def _get_shopee_settings() -> dict:
         except Exception:
             pass
     default_settings["out_dir"] = shopee_engine.resolve_out_dir(
-        default_settings.get("out_dir")
+        default_settings.get("out_dir"),
+        allow_spillover=False,
     )
     raw_v2 = str(default_settings.get("out_dir_v2") or "").strip()
     derived_v2 = shopee_engine.derive_v2_out_dir(default_settings["out_dir"], round_num=2)
-    default_settings["out_dir_v2"] = shopee_engine.resolve_out_dir(raw_v2, fallback_dir=derived_v2) if raw_v2 else derived_v2
+    default_settings["out_dir_v2"] = shopee_engine.resolve_out_dir(
+        raw_v2, fallback_dir=derived_v2, allow_spillover=False
+    ) if raw_v2 else derived_v2
     default_settings["round_mode"] = _normalize_round_mode(default_settings.get("round_mode"))
     default_settings["jobs_per_account"] = normalize_jobs_per_account(
         default_settings.get("jobs_per_account", 1)
@@ -4536,6 +4552,12 @@ def get_shopee_ssd_staging(out_dir: str = "", refresh: bool = False):
     return shopee_engine.get_ssd_staging_info(out_dir=resolved, refresh=bool(refresh))
 
 
+@app.get("/api/shopee/offload-status")
+def get_shopee_offload_status(_=Depends(admin_auth)):
+    """Trạng thái tiến trình chuyển MP4 từ ổ đầy sang ổ dự phòng (VD: D: -> E:)."""
+    return shopee_engine.get_offload_status()
+
+
 def _apply_jobs_per_account(value) -> int:
     """Cấu hình số luồng video tối đa chạy đồng thời trên mỗi tài khoản (1 hoặc 2)."""
     n = store.set_max_jobs_per_account(value)
@@ -4553,12 +4575,14 @@ def save_shopee_settings(settings: dict):
     os.makedirs(CFG.data_dir, exist_ok=True)
     clean_settings = dict(settings)
     if "out_dir" in clean_settings:
-        clean_settings["out_dir"] = shopee_engine.resolve_out_dir(clean_settings.get("out_dir"))
+        clean_settings["out_dir"] = shopee_engine.resolve_out_dir(clean_settings.get("out_dir"), allow_spillover=False)
     if "out_dir_v2" in clean_settings:
         base_out = clean_settings.get("out_dir") or _get_shopee_settings().get("out_dir")
         derived_v2 = shopee_engine.derive_v2_out_dir(base_out, round_num=2)
         raw_v2 = str(clean_settings.get("out_dir_v2") or "").strip()
-        clean_settings["out_dir_v2"] = shopee_engine.resolve_out_dir(raw_v2, fallback_dir=derived_v2) if raw_v2 else derived_v2
+        clean_settings["out_dir_v2"] = shopee_engine.resolve_out_dir(
+            raw_v2, fallback_dir=derived_v2, allow_spillover=False
+        ) if raw_v2 else derived_v2
     if "round_mode" in clean_settings:
         clean_settings["round_mode"] = _normalize_round_mode(clean_settings.get("round_mode"))
     if "jobs_per_account" in clean_settings:
@@ -9689,10 +9713,14 @@ async def api_remote_command(payload: dict = Body(default={}), _=Depends(admin_a
         res = await asyncio.to_thread(_remote_cleanup_disk_sync, params)
         return {"ok": True, "action": action, "result": res}
 
+    if action == "offload_disk":
+        res = await asyncio.to_thread(_remote_offload_disk_sync, params)
+        return {"ok": bool(res.get("ok")), "action": action, "result": res}
+
     if action not in _REMOTE_UI_ACTIONS:
         raise HTTPException(
             400,
-            f"Lệnh không hợp lệ: '{action}'. Hỗ trợ: {sorted(_REMOTE_UI_ACTIONS | {'restart_app', 'upgrade_and_restart', 'shutdown_app', 'reconnect_vpn', 'cleanup_disk'})}",
+            f"Lệnh không hợp lệ: '{action}'. Hỗ trợ: {sorted(_REMOTE_UI_ACTIONS | {'restart_app', 'upgrade_and_restart', 'shutdown_app', 'reconnect_vpn', 'cleanup_disk', 'offload_disk'})}",
         )
 
     cmd = _enqueue_remote_ui_command(action, params)
@@ -9756,6 +9784,23 @@ def _remote_cleanup_disk_sync(params: dict | None = None) -> dict:
         dry_run=False,
     )
     return res if isinstance(res, dict) else {"ok": True}
+
+
+def _remote_offload_disk_sync(params: dict | None = None) -> dict:
+    """Chuyển an toàn các file MP4 đã xong từ ổ đĩa đầy (VD: D:\\PH_V2) sang ổ dự phòng (VD: E:\\PH_V2)."""
+    p = params if isinstance(params, dict) else {}
+    cfg = _get_shopee_settings()
+    src_dir = str(p.get("src_dir") or cfg.get("out_dir_v2") or cfg.get("out_dir") or "").strip()
+    dst_dir = str(p.get("dst_dir") or "").strip() or None
+    target_free_gb = float(p.get("target_free_gb") or 30.0)
+    max_gb = float(p.get("max_gb") or 60.0)
+    return shopee_engine.start_offload_output(
+        src_dir=src_dir,
+        dst_dir=dst_dir,
+        target_free_gb=target_free_gb,
+        max_gb=max_gb,
+        min_age_seconds=int(p.get("min_age_seconds") or 120),
+    )
 
 
 def _hub_relay_brief_capacity() -> dict:
@@ -9880,6 +9925,11 @@ def _hub_relay_exec_command(cmd: dict, post_ack) -> None:
             res = _remote_cleanup_disk_sync(params)
             freed = res.get("freed_mb", 0)
             post_ack(cmd_id, action, True, f"Đã dọn {freed} MB file tạm/cache", result=res)
+            return
+
+        if action == "offload_disk":
+            res = _remote_offload_disk_sync(params)
+            post_ack(cmd_id, action, bool(res.get("ok")), str(res.get("message") or "Đã kích hoạt chuyển MP4 sang ổ dự phòng"), result=res)
             return
 
         if action not in _REMOTE_UI_ACTIONS:

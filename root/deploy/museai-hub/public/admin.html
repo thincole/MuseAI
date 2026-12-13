@@ -146,7 +146,8 @@
       <button class="ok" onclick="importBatch()">Nhập & Bật ngay</button>
       <button class="sec" onclick="bulkEnable(true)">Bật tất cả</button>
       <button class="sec" onclick="bulkEnable(false)">Tắt tất cả</button>
-      <button class="err" onclick="bulkDelete('locked')">Xóa TK bị khóa</button>
+      <button class="warn" onclick="exportExpired()">Xuất TK hết cookie (401)</button>
+      <button class="err" onclick="bulkDelete('dead')">Xóa TK chết thật</button>
       <button class="err" onclick="bulkDelete('exhausted')">Xóa TK hết token</button>
     </div>
   </div>
@@ -159,7 +160,9 @@
         <option value="alive">Sẵn sàng</option>
         <option value="busy">Đang chạy</option>
         <option value="cooldown">Đang nghỉ 24h</option>
-        <option value="locked">Bị khóa</option>
+        <option value="cookie_expired">Hết cookie (401)</option>
+        <option value="dead">Chết thật (Muse ngắt)</option>
+        <option value="locked">Tất cả bị khóa</option>
         <option value="exhausted">Hết token</option>
         <option value="disabled">Đang tắt</option>
       </select>
@@ -204,7 +207,8 @@ async function loadStatus(){
     ['Slots rảnh / Tổng', `${d.available_slots} / ${d.total_slots}`, '#38bdf8'],
     ['Đang thuê', d.active_leases_count, '#a78bfa'],
     ['Nghỉ cooldown', d.cooldown_accounts ?? 0, '#fbbf24'],
-    ['Bị khóa', d.locked_accounts, '#f87171'],
+    ['Hết cookie (401)', d.cookie_expired_accounts ?? 0, '#fb923c'],
+    ['Chết thật', d.dead_accounts ?? 0, '#f87171'],
     ['Proxy Trung Tâm', d.hub_proxy_enabled ? `BẬT (${d.hub_proxy_count||0})` : `TẮT (${d.hub_proxy_count||0})`, d.hub_proxy_enabled ? '#34d399' : '#94a3b8'],
   ];
   document.getElementById('statsGrid').innerHTML = cards.map(([k,v,c]) =>
@@ -231,7 +235,8 @@ async function loadAccounts(page=1){
   document.getElementById('accBody').innerHTML = (d.accounts||[]).map(a => {
     let badge = '<span class="pill p-ok">Sẵn sàng</span>';
     if (!a.enabled) badge = '<span class="pill p-dim">Tắt</span>';
-    else if (a.muse_locked) badge = '<span class="pill p-err">Khóa</span>';
+    else if (a.lock_kind === 'cookie_expired') badge = '<span class="pill p-warn">Hết cookie 401</span>';
+    else if (a.muse_locked) badge = '<span class="pill p-err">Chết / Khóa</span>';
     else if (a.cooldown_remaining > 0) badge = '<span class="pill p-warn">Nghỉ</span>';
     else if (a.quota_exhausted) badge = '<span class="pill p-err">Hết token</span>';
     return `<tr>
@@ -254,7 +259,18 @@ async function delAcc(id){ if(!confirm('Xóa tài khoản này?')) return; await
 async function clearQuality(){ const r=await api('/admin/accounts/clear-quality',{method:'POST'}); toast(`Đã gỡ phạt ${r.cleared} TK`); refreshAll(); }
 async function resetAll(){ if(!confirm('Reset toàn bộ TK về sẵn sàng?')) return; const r=await api('/admin/accounts/reset-all',{method:'POST'}); toast(`Đã reset ${r.reset_count} TK`); refreshAll(); }
 async function bulkEnable(flag){ const r=await api('/admin/accounts/bulk-enable',{method:'POST', body:JSON.stringify({enabled:flag})}); toast(`${flag?'Bật':'Tắt'} ${r.count} TK`); refreshAll(); }
-async function bulkDelete(mode){ if(!confirm(`Xóa toàn bộ TK nhóm '${mode}'?`)) return; const r=await api('/admin/accounts/bulk-delete',{method:'POST', body:JSON.stringify({mode})}); toast(`Đã xóa ${r.deleted_count} TK`); refreshAll(); }
+async function bulkDelete(mode){
+  const label = mode === 'dead' ? 'CHẾT THẬT (tự giữ lại toàn bộ TK chỉ hết hạn cookie 401)' : `nhóm '${mode}'`;
+  if(!confirm(`Xóa toàn bộ TK ${label}?`)) return;
+  const r=await api('/admin/accounts/bulk-delete',{method:'POST', body:JSON.stringify({mode})});
+  const keep = r.protected_cookie_expired ? ` · đã bảo vệ ${r.protected_cookie_expired} TK 401` : '';
+  toast(`Đã xóa ${r.deleted_count} TK${keep}`);
+  refreshAll();
+}
+function exportExpired(){
+  const k = encodeURIComponent(keyEl.value.trim());
+  window.open(`/admin/accounts/export-expired?key=${k}`, '_blank');
+}
 async function saveSettings(){
   await api('/admin/settings',{method:'POST', body:JSON.stringify({max_jobs_per_account:+document.getElementById('cfgSlots').value, dispatch_mode:document.getElementById('cfgMode').value})});
   toast('Đã lưu cấu hình Hub'); loadStatus();

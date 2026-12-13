@@ -4247,14 +4247,26 @@
     return !!a && (quotaState(a.quota).state === "exhausted" || !!a.quota_exhausted);
   }
 
+  function _isCookieExpiredLock(a) {
+    if (!a || !a.muse_locked) return false;
+    const note = String(a.note || "").toLowerCase();
+    if (/(muse is disconnected|muse ngắt kết nối|tk chết|disabled|suspended|banned|gửi ticket)/.test(note)) {
+      return false;
+    }
+    if (/(cookie hết hạn|hết hạn cookie|http 401|thiếu cookie máy ảo|hatch_vml|lấy lại cookie|lấy cookie mới|phiên tk hết hạn|relogin|đăng nhập lại)/.test(note)) {
+      return true;
+    }
+    return a.has_vml === false;
+  }
+
   function _updateAccountDeleteButtons(accs) {
     const list = Array.isArray(accs) ? accs : [];
-    const lockedCount = list.filter(a => a.muse_locked).length;
+    const deadCount = list.filter(a => a.muse_locked && !_isCookieExpiredLock(a)).length;
     const exhaustedCount = list.filter(_isAccountExhaustedForDelete).length;
     const totalCount = list.length;
 
     const specs = [
-      ["btnDeleteLockedAccs", "🗑 Xóa TK bị khoá", lockedCount],
+      ["btnDeleteLockedAccs", "🗑 Xóa TK chết (Muse ngắt)", deadCount],
       ["btnDeleteExhaustedAccs", "🧹 Xóa TK hết token", exhaustedCount],
       ["btnDeleteAllAccs", "💣 Xóa tất cả", totalCount],
     ];
@@ -4308,12 +4320,16 @@
   }
 
   async function deleteLockedAccounts() {
-    const targets = (cachedAccounts || []).filter(a => a.muse_locked);
-    return _bulkDeleteAccounts("locked", targets, {
+    const allLocked = (cachedAccounts || []).filter(a => a.muse_locked);
+    const targets = allLocked.filter(a => !_isCookieExpiredLock(a));
+    const expiredOnly = allLocked.length - targets.length;
+    return _bulkDeleteAccounts("dead", targets, {
       btnId: "btnDeleteLockedAccs",
-      baseLabel: "🗑 Xóa TK bị khoá",
-      emptyMsg: "Hiện không có tài khoản nào đang bị khoá (Muse is disconnected)!",
-      confirmTitle: `Bạn có chắc muốn XÓA VĨNH VIỄN ${targets.length} tài khoản đang bị khoá khỏi hệ thống?`,
+      baseLabel: "🗑 Xóa TK chết (Muse ngắt)",
+      emptyMsg: expiredOnly > 0
+        ? `Không có TK chết thật! (${expiredOnly} TK đang khoá chỉ bị hết hạn cookie 401 — giữ lại để lấy lại cookie, không xóa).`
+        : "Hiện không có tài khoản nào chết thật (Muse is disconnected)!",
+      confirmTitle: `XÓA VĨNH VIỄN ${targets.length} tài khoản CHẾT THẬT (Muse ngắt kết nối)? (Tự động giữ lại ${expiredOnly} TK chỉ hết hạn cookie 401)`,
     });
   }
 

@@ -720,20 +720,65 @@ class Store:
                 return True
             return False
 
+    @staticmethod
+    def is_cookie_expired_lock(acc: dict) -> bool:
+        """True nếu TK đang bị khoá CHỈ vì hết hạn cookie / thiếu hatch_vml (còn sống, chỉ cần lấy lại cookie OTP).
+        Trả False nếu TK chết thật (Muse is disconnected / DISABLED / banned / suspended)."""
+        if not acc or not acc.get("muse_locked"):
+            return False
+        note = str(acc.get("note") or "").lower()
+        dead_markers = (
+            "muse is disconnected",
+            "muse ngắt kết nối",
+            "tk chết",
+            "disabled",
+            "suspended",
+            "banned",
+            "gửi ticket",
+        )
+        if any(m in note for m in dead_markers):
+            return False
+        expired_markers = (
+            "cookie hết hạn",
+            "hết hạn cookie",
+            "http 401",
+            "thiếu cookie máy ảo",
+            "hatch_vml",
+            "lấy lại cookie",
+            "lấy cookie mới",
+            "phiên tk hết hạn",
+            "relogin",
+            "đăng nhập lại",
+        )
+        if any(m in note for m in expired_markers):
+            return True
+        cookies = acc.get("cookies") or {}
+        if not cookies.get("hatch_vml"):
+            return True
+        return False
+
+    @classmethod
+    def is_permanently_dead_lock(cls, acc: dict) -> bool:
+        """True nếu TK bị khoá vì chết thật (Muse is disconnected / khoá bảo vệ), KHÔNG phải hết hạn cookie 401."""
+        return bool(acc and acc.get("muse_locked") and not cls.is_cookie_expired_lock(acc))
+
     def delete_accounts_by_mode(self, mode: str) -> list[str]:
-        """Xóa hàng loạt tài khoản theo chế độ: 'all', 'locked', 'exhausted'.
+        """Xóa hàng loạt tài khoản theo chế độ: 'all', 'dead'/'locked' (CHỈ TK chết thật, bảo vệ TK hết cookie 401),
+        'cookie_expired' (chỉ xóa TK 401 khi yêu cầu tường minh), 'exhausted'.
         Tự sao lưu kho hiện tại ra data/backups trước khi xóa và chỉ ghi đĩa 1 lần."""
         if self.is_hub_client():
             return []
         m = str(mode or "").strip().lower()
-        if m not in ("all", "locked", "exhausted"):
+        if m not in ("all", "locked", "dead", "cookie_expired", "exhausted"):
             raise ValueError(f"Unsupported delete mode: {mode!r}")
 
         def _matches(acc: dict) -> bool:
             if m == "all":
                 return True
-            if m == "locked":
-                return bool(acc.get("muse_locked"))
+            if m in ("locked", "dead"):
+                return self.is_permanently_dead_lock(acc)
+            if m == "cookie_expired":
+                return self.is_cookie_expired_lock(acc)
             return is_quota_exhausted_badge(acc) or account_exhausted(acc)
 
         with self._COND:
@@ -787,6 +832,8 @@ class Store:
                     continue
                 if (self._BUSY_COUNT.get(aid, 0) + self._hub_remote_busy(aid)) > 0:
                     continue
+                if self.is_cookie_expired_lock(a):
+                    continue  # Không xóa oan TK chỉ hết hạn cookie (HTTP 401) — vẫn còn sống để lấy lại cookie
                 if self.is_account_stale_no_success(a, hours, now_ts=now):
                     stale.append(a)
             if not stale:
