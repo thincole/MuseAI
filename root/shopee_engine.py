@@ -212,6 +212,7 @@ except (TypeError, ValueError):
 SPILLOVER_RECOVER_FREE_GB: float = SPILLOVER_MIN_FREE_GB + 6.0
 SPILLOVER_TARGET_MIN_FREE_GB: float = max(SPILLOVER_MIN_FREE_GB + 4.0, 16.0)
 SPILLOVER_SYS_TARGET_MIN_FREE_GB: float = 40.0
+SPILLOVER_APP_TARGET_MIN_FREE_GB: float = 50.0
 _SPILLOVER_LOCK = threading.Lock()
 _SPILLOVER_CACHE: dict[str, dict] = {}  # src_drive -> {ts, target_drive, src_free_gb, target_free_gb}
 _SPILLOVER_CACHE_TTL: float = 10.0
@@ -875,11 +876,19 @@ def _warn_out_dir_once(bad_path: str, reason: str, fallback: str) -> None:
     )
 
 
-def _pick_spillover_drive(src_drv: str, topo: dict[str, dict] | None = None) -> tuple[str | None, float]:
+def _pick_spillover_drive(
+    src_drv: str,
+    topo: dict[str, dict] | None = None,
+    app_drv: str | None = None,
+) -> tuple[str | None, float]:
     """Chọn ổ đĩa dự phòng khi ổ chính (VD: D:) sắp đầy.
     Ưu tiên: ổ dữ liệu không phải ổ hệ thống đứng kế tiếp theo bảng chữ cái (D: -> E: -> F: ...),
-    tiếp theo các ổ dữ liệu khác còn nhiều chỗ trống nhất; chỉ dùng C: làm lựa chọn cuối khi còn >= 40 GB."""
+    tiếp theo các ổ dữ liệu khác còn nhiều chỗ trống nhất; bảo vệ ổ chứa app_data/staging (>= 50 GB)
+    và ổ hệ thống C: (>= 40 GB) để không làm tràn ngược NVMe staging."""
     src_u = str(src_drv or "").upper()
+    if app_drv is None:
+        app_drv = _drive_key(os.path.dirname(os.path.abspath(__file__)))
+    app_u = str(app_drv or "").upper()
     if topo is None:
         topo = get_drive_topology(refresh=False)
         if not topo and sys.platform == "win32":
@@ -890,22 +899,41 @@ def _pick_spillover_drive(src_drv: str, topo: dict[str, dict] | None = None) -> 
         if not du or du == src_u or len(du) != 2 or not du.endswith(":"):
             continue
         is_sys = bool(info.get("is_system"))
+        is_app = bool(app_u and du == app_u)
         free_gb = float(info.get("free_gb") or 0.0)
-        min_need = SPILLOVER_SYS_TARGET_MIN_FREE_GB if is_sys else SPILLOVER_TARGET_MIN_FREE_GB
+        if is_sys:
+            min_need = SPILLOVER_SYS_TARGET_MIN_FREE_GB
+        elif is_app:
+            min_need = SPILLOVER_APP_TARGET_MIN_FREE_GB
+        else:
+            min_need = SPILLOVER_TARGET_MIN_FREE_GB
         if free_gb < min_need:
             continue
         if not os.path.exists(du + os.sep):
             continue
-        # Ưu tiên: (1) không phải ổ hệ thống, (2) chữ cái sau ổ nguồn (D->E->F), (3) gần ổ nguồn nhất nếu đứng sau, (4) trống nhiều hơn
+        # Ưu tiên: (1) không phải ổ hệ thống, (2) không phải ổ app/staging, (3) chữ cái sau ổ nguồn (D->E->F), (4) gần ổ nguồn nhất, (5) trống nhiều hơn
         after_src = 1 if (src_u and len(src_u) == 2 and du[0] > src_u[0]) else 0
         dist_score = -(ord(du[0]) - ord(src_u[0])) if after_src else 0
-        rank = (0 if is_sys else 1, after_src, dist_score, free_gb)
+        rank = (0 if is_sys else 1, 0 if is_app else 1, after_src, dist_score, free_gb)
         cands.append((rank, du, free_gb))
     if not cands:
         return None, 0.0
     cands.sort(key=lambda x: x[0], reverse=True)
     _, best_drv, best_free = cands[0]
     return best_drv, best_free
+
+
+def has_safe_spillover_drive(out_dir: str, app_dir: str | None = None) -> tuple[bool, str | None, float]:
+    """Kiểm tra có ổ đĩa dự phòng an toàn cho `out_dir` hay không (dùng cho Watchdog Disk-Guard)."""
+    if sys.platform != "win32" or not out_dir:
+        return False, None, 0.0
+    norm = os.path.normpath(out_dir)
+    if norm.startswith("\\\\"):
+        return False, None, 0.0
+    src_u = _drive_key(norm)
+    app_u = _drive_key(app_dir) if app_dir else _drive_key(os.path.dirname(os.path.abspath(__file__)))
+    tgt, free_gb = _pick_spillover_drive(src_u, app_drv=app_u)
+    return bool(tgt), tgt, round(float(free_gb or 0.0), 2)
 
 
 def _rewrite_drive_prefix(path: str, target_drv: str) -> str:

@@ -147,6 +147,7 @@
       <button class="sec" onclick="bulkEnable(true)">Bật tất cả</button>
       <button class="sec" onclick="bulkEnable(false)">Tắt tất cả</button>
       <button class="warn" onclick="exportExpired()">Xuất TK hết cookie (401)</button>
+      <button class="ok" onclick="refreshExpired401()">🔄 Tự lấy lại cookie 401</button>
       <button class="err" onclick="bulkDelete('dead')">Xóa TK chết thật</button>
       <button class="err" onclick="bulkDelete('exhausted')">Xóa TK hết token</button>
     </div>
@@ -270,6 +271,14 @@ async function bulkDelete(mode){
 function exportExpired(){
   const k = encodeURIComponent(keyEl.value.trim());
   window.open(`/admin/accounts/export-expired?key=${k}`, '_blank');
+}
+async function refreshExpired401(){
+  try{
+    const r = await api('/admin/accounts/refresh-expired',{method:'POST', body:JSON.stringify({threads:60, max_count:250})});
+    toast(r.message || 'Đã gửi lệnh lấy lại cookie 401');
+  }catch(e){
+    toast('Lỗi: ' + (e.message || e));
+  }
 }
 async function saveSettings(){
   await api('/admin/settings',{method:'POST', body:JSON.stringify({max_jobs_per_account:+document.getElementById('cfgSlots').value, dispatch_mode:document.getElementById('cfgMode').value})});

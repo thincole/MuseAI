@@ -278,6 +278,12 @@ def _is_proxy_transport_err(exc: Exception) -> bool:
     )
 
 
+def _is_region_unavailable_err(exc: Exception) -> bool:
+    """Nhận diện muse.ai/api/session trả status=unavailable (hay xảy ra trên tunnel VPN vùng bị Muse giới hạn như DE/EU)."""
+    low = str(exc or "").lower()
+    return "status=unavailable" in low
+
+
 def _lay_token_moi(
     cookie: str,
     han: float,
@@ -285,6 +291,8 @@ def _lay_token_moi(
     proxy_getter: Callable[[bool], str | None] | None = None,
     on_proxy_bad: Callable[[str], None] | None = None,
     proxy_out: list | None = None,
+    on_proxy_region_unavail: Callable[[str], None] | None = None,
+    on_proxy_ok: Callable[[str], None] | None = None,
 ) -> dict:
     lan_401 = 0
     lan = 0
@@ -298,6 +306,11 @@ def _lay_token_moi(
                 if st in ("unauthenticated", "logged_out", "signed_out"):
                     raise MuseLoi("phien", f"session status={st}")
                 raise MuseLoi("tam", f"may ao chua san (status={st})")
+            if on_proxy_ok and cur_proxy:
+                try:
+                    on_proxy_ok(cur_proxy)
+                except Exception:
+                    pass
             at = _http_json("auth", "POST", "https://muse.ai/api/auth/check", cookie, proxy=cur_proxy).get("access_token")
             if not at:
                 raise MuseLoi("tam", "auth/check khong co access_token")
@@ -335,7 +348,24 @@ def _lay_token_moi(
                 time.sleep(min(cool, max(0.0, han - time.time() - 0.5)))
                 continue
             rotated_live = False
-            if _is_proxy_transport_err(e):
+            if _is_region_unavailable_err(e):
+                if on_proxy_region_unavail and cur_proxy:
+                    try:
+                        on_proxy_region_unavail(cur_proxy)
+                    except Exception:
+                        pass
+                if proxy_getter:
+                    old_px = cur_proxy
+                    try:
+                        nxt = proxy_getter(True)
+                    except Exception:
+                        nxt = None
+                    if nxt and nxt != old_px:
+                        cur_proxy = nxt
+                        rotated_live = True
+                if not rotated_live:
+                    max_tries = min(max_tries, 2)
+            elif _is_proxy_transport_err(e):
                 if on_proxy_bad and cur_proxy:
                     try:
                         on_proxy_bad(cur_proxy)
@@ -368,6 +398,8 @@ def lay_token(
     proxy_getter: Callable[[bool], str | None] | None = None,
     on_proxy_bad: Callable[[str], None] | None = None,
     proxy_out: list | None = None,
+    on_proxy_region_unavail: Callable[[str], None] | None = None,
+    on_proxy_ok: Callable[[str], None] | None = None,
 ) -> dict:
     k = _khoa_tk(cookie)
     with _tok_lock:
@@ -383,6 +415,8 @@ def lay_token(
         proxy_getter=proxy_getter,
         on_proxy_bad=on_proxy_bad,
         proxy_out=proxy_out,
+        on_proxy_region_unavail=on_proxy_region_unavail,
+        on_proxy_ok=on_proxy_ok,
     )
     with _tok_lock:
         _tok_cache[k] = (time.time(), tok)
@@ -567,6 +601,8 @@ def mo_gateway(
     proxy: str | None = None,
     proxy_getter: Callable[[bool], str | None] | None = None,
     on_proxy_bad: Callable[[str], None] | None = None,
+    on_proxy_region_unavail: Callable[[str], None] | None = None,
+    on_proxy_ok: Callable[[str], None] | None = None,
 ) -> ProxiedGateway:
     lam_moi, lan_loi = False, 0
     cur_proxy = proxy_getter(False) if proxy_getter else proxy
@@ -580,6 +616,8 @@ def mo_gateway(
             proxy_getter=proxy_getter,
             on_proxy_bad=on_proxy_bad,
             proxy_out=px_out,
+            on_proxy_region_unavail=on_proxy_region_unavail,
+            on_proxy_ok=on_proxy_ok,
         )
         if px_out:
             cur_proxy = px_out[0]
@@ -805,6 +843,8 @@ def _cho_tep(
     on_proxy_bad: Callable[[str], None] | None = None,
     on_progress: Callable[[str], None] | None = None,
     cancel_event: threading.Event | None = None,
+    on_proxy_region_unavail: Callable[[str], None] | None = None,
+    on_proxy_ok: Callable[[str], None] | None = None,
 ):
     tra_loi, seq_cuoi, luc_moi = None, -1, time.time()
     reconnects = 0
@@ -833,7 +873,7 @@ def _cho_tep(
                 consec_err = 0
                 _dong(gw, force=True)
                 time.sleep(0.6 + 0.8 * random.random())
-                gw = mo_gateway(cookie, min(han, time.time() + 30.0), proxy=proxy, proxy_getter=proxy_getter, on_proxy_bad=on_proxy_bad)
+                gw = mo_gateway(cookie, min(han, time.time() + 30.0), proxy=proxy, proxy_getter=proxy_getter, on_proxy_bad=on_proxy_bad, on_proxy_region_unavail=on_proxy_region_unavail, on_proxy_ok=on_proxy_ok)
             continue
         s = max([int(e.get("seq") or 0) for e in evs] or [0])
         if s != seq_cuoi:
@@ -919,6 +959,8 @@ def tao_anh(
     on_proxy_bad: Callable[[str], None] | None = None,
     on_progress: Callable[[str], None] | None = None,
     cancel_event: threading.Event | None = None,
+    on_proxy_region_unavail: Callable[[str], None] | None = None,
+    on_proxy_ok: Callable[[str], None] | None = None,
 ) -> KetQuaAnh:
     t0 = time.time()
     c0 = time.thread_time()
@@ -931,12 +973,13 @@ def tao_anh(
     wall_s = 0.0
     cpu_s = 0.0
     try:
-        gw = mo_gateway(cookie, min(han, t0 + 45), proxy=proxy, proxy_getter=proxy_getter, on_proxy_bad=on_proxy_bad)
+        gw = mo_gateway(cookie, min(han, t0 + 45), proxy=proxy, proxy_getter=proxy_getter, on_proxy_bad=on_proxy_bad, on_proxy_region_unavail=on_proxy_region_unavail, on_proxy_ok=on_proxy_ok)
         sid = _mo_phien(gw)
         _gui(gw, sid, ([muc_anh(*anh_tham_chieu)] if anh_tham_chieu else []) + [muc_chu(prompt)])
         muc, gw = _cho_tep(
             gw, cookie, sid, "images", han, nhip=2.5, giay_im=15.0,
             proxy=proxy, proxy_getter=proxy_getter, on_proxy_bad=on_proxy_bad, on_progress=on_progress, cancel_event=cancel_event,
+            on_proxy_region_unavail=on_proxy_region_unavail, on_proxy_ok=on_proxy_ok,
         )
         b = None
         for dl_try in range(2):
@@ -946,7 +989,7 @@ def tao_anh(
             except Exception:
                 if dl_try == 0 and time.time() + 12.0 < han:
                     _dong(gw, force=True)
-                    gw = mo_gateway(cookie, min(han, time.time() + 25.0), proxy=proxy, proxy_getter=proxy_getter, on_proxy_bad=on_proxy_bad)
+                    gw = mo_gateway(cookie, min(han, time.time() + 25.0), proxy=proxy, proxy_getter=proxy_getter, on_proxy_bad=on_proxy_bad, on_proxy_region_unavail=on_proxy_region_unavail, on_proxy_ok=on_proxy_ok)
                     continue
                 raise
         w, h, fmt = kich_thuoc_anh(b or b"")
@@ -988,6 +1031,8 @@ def tao_video(
     on_proxy_bad: Callable[[str], None] | None = None,
     on_progress: Callable[[str], None] | None = None,
     cancel_event: threading.Event | None = None,
+    on_proxy_region_unavail: Callable[[str], None] | None = None,
+    on_proxy_ok: Callable[[str], None] | None = None,
 ) -> KetQuaVideo:
     t0 = time.time()
     c0 = time.thread_time()
@@ -1001,12 +1046,13 @@ def tao_video(
     wall_s = 0.0
     cpu_s = 0.0
     try:
-        gw = mo_gateway(cookie, min(han, t0 + 75), proxy=proxy, proxy_getter=proxy_getter, on_proxy_bad=on_proxy_bad)
+        gw = mo_gateway(cookie, min(han, t0 + 75), proxy=proxy, proxy_getter=proxy_getter, on_proxy_bad=on_proxy_bad, on_proxy_region_unavail=on_proxy_region_unavail, on_proxy_ok=on_proxy_ok)
         sid = _mo_phien(gw)
         _gui(gw, sid, ([muc_anh(*anh_tham_chieu)] if anh_tham_chieu else []) + [muc_chu(prompt)])
         muc, gw = _cho_tep(
             gw, cookie, sid, "videos", han, nhip=4.5, giay_im=55.0,
             proxy=proxy, proxy_getter=proxy_getter, on_proxy_bad=on_proxy_bad, on_progress=on_progress, cancel_event=cancel_event,
+            on_proxy_region_unavail=on_proxy_region_unavail, on_proxy_ok=on_proxy_ok,
         )
         dich.parent.mkdir(parents=True, exist_ok=True)
         tam = dich.with_suffix(".part")
@@ -1025,7 +1071,7 @@ def tao_video(
                 tam.unlink(missing_ok=True)
                 if dl_try == 0:
                     _dong(gw, force=True)
-                    gw = mo_gateway(cookie, time.time() + 30.0, proxy=proxy, proxy_getter=proxy_getter, on_proxy_bad=on_proxy_bad)
+                    gw = mo_gateway(cookie, time.time() + 30.0, proxy=proxy, proxy_getter=proxy_getter, on_proxy_bad=on_proxy_bad, on_proxy_region_unavail=on_proxy_region_unavail, on_proxy_ok=on_proxy_ok)
                     continue
                 raise
         with open(tam, "rb") as f:

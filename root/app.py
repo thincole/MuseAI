@@ -333,6 +333,20 @@ def _run_noise_generation(
         except Exception:
             pass
 
+    def on_proxy_region_unavail(bad_px: str) -> None:
+        try:
+            import proxy_manager
+            proxy_manager.record_proxy_region_unavail(bad_px, threshold=4, quarantine_s=1800.0)
+        except Exception:
+            pass
+
+    def on_proxy_ok(ok_px: str) -> None:
+        try:
+            import proxy_manager
+            proxy_manager.record_proxy_region_ok(ok_px)
+        except Exception:
+            pass
+
     ref_pair = _noise_mod.parse_reference_image(reference_image, proxy=proxy) if reference_image else None
     t_noise0 = time.monotonic()
     _prog_val = [25]
@@ -366,6 +380,8 @@ def _run_noise_generation(
                 proxy_getter=proxy_getter,
                 on_proxy_bad=on_proxy_bad,
                 on_progress=_noise_prog if on_progress else None,
+                on_proxy_region_unavail=on_proxy_region_unavail,
+                on_proxy_ok=on_proxy_ok,
             )
             return {
                 "path": str(kq.duong),
@@ -388,6 +404,8 @@ def _run_noise_generation(
             proxy_getter=proxy_getter,
             on_proxy_bad=on_proxy_bad,
             on_progress=_noise_prog if on_progress else None,
+            on_proxy_region_unavail=on_proxy_region_unavail,
+            on_proxy_ok=on_proxy_ok,
         )
         ext_map = {"webp": ".webp", "png": ".png", "jpg": ".jpg", "jpeg": ".jpg"}
         ext = ext_map.get((kq.dinh_dang or "").lower(), ".webp")
@@ -1441,6 +1459,8 @@ def _classify_fail(err_str: str, refusal: bool = False) -> str:
         return "Lỗi mạng/SSL/VPN"
     if "ngắt kết nối" in s or "disconnected" in s or "Something went wrong" in s or "xác thực" in s:
         return "Phiên/TK hỏng"
+    if "status=unavailable" in s.lower() or "may ao chua san" in s.lower():
+        return "VM chưa sẵn/vùng chặn"
     if "Giới hạn tần suất IP" in s or "HTTP 429" in s or "-> 429" in s:
         return "Giới hạn tần suất IP (429)"
     if "thời gian" in s or "超时" in s:
@@ -9717,10 +9737,14 @@ async def api_remote_command(payload: dict = Body(default={}), _=Depends(admin_a
         res = await asyncio.to_thread(_remote_offload_disk_sync, params)
         return {"ok": bool(res.get("ok")), "action": action, "result": res}
 
+    if action == "refresh_expired_cookies":
+        res = await asyncio.to_thread(_remote_refresh_expired_cookies_sync, params)
+        return {"ok": bool(res.get("ok_started", True)), "action": action, "result": res}
+
     if action not in _REMOTE_UI_ACTIONS:
         raise HTTPException(
             400,
-            f"Lệnh không hợp lệ: '{action}'. Hỗ trợ: {sorted(_REMOTE_UI_ACTIONS | {'restart_app', 'upgrade_and_restart', 'shutdown_app', 'reconnect_vpn', 'cleanup_disk', 'offload_disk'})}",
+            f"Lệnh không hợp lệ: '{action}'. Hỗ trợ: {sorted(_REMOTE_UI_ACTIONS | {'restart_app', 'upgrade_and_restart', 'shutdown_app', 'reconnect_vpn', 'cleanup_disk', 'offload_disk', 'refresh_expired_cookies'})}",
         )
 
     cmd = _enqueue_remote_ui_command(action, params)
@@ -9803,6 +9827,44 @@ def _remote_offload_disk_sync(params: dict | None = None) -> dict:
     )
 
 
+def _remote_refresh_expired_cookies_sync(params: dict | None = None) -> dict:
+    """Lấy lại cookie 0-Chrome cho các TK hết hạn (HTTP 401) trên Master Hub mà không ảnh hưởng luồng tạo video."""
+    import cookie_refresher
+    p = params if isinstance(params, dict) else {}
+    threads = max(1, min(100, int(p.get("threads") or 60)))
+    max_count = max(1, min(1000, int(p.get("max_count") or 250)))
+    hub_url = str(p.get("hub_url") or "").strip() or None
+    hub_key = str(p.get("hub_key") or "").strip() or None
+    return cookie_refresher.refresh_expired_hub_cookies(
+        hub_url=hub_url,
+        hub_key=hub_key,
+        threads=threads,
+        max_count=max_count,
+    )
+
+
+@app.get("/api/hub/refresh-expired/status")
+async def api_hub_refresh_expired_status(_=Depends(admin_auth)):
+    import cookie_refresher
+    return cookie_refresher.get_refresh_status()
+
+
+@app.post("/api/hub/refresh-expired")
+async def api_hub_refresh_expired(payload: dict | None = None, _=Depends(admin_auth)):
+    import cookie_refresher
+    cur = cookie_refresher.get_refresh_status()
+    if cur.get("running"):
+        return {"ok": True, "already_running": True, "status": cur}
+    p = payload if isinstance(payload, dict) else {}
+    threading.Thread(
+        target=_remote_refresh_expired_cookies_sync,
+        args=(p,),
+        daemon=True,
+        name="cookie-refresher-401",
+    ).start()
+    return {"ok": True, "started": True, "message": "Đã khởi chạy refresh cookie 401 (0-Chrome) nền"}
+
+
 def _hub_relay_brief_capacity() -> dict:
     try:
         import tempfile as _tf
@@ -9836,6 +9898,13 @@ def _hub_relay_brief_capacity() -> dict:
 
         sp_cfg = _get_shopee_settings()
         out_dir = str(sp_cfg.get("out_dir_v2") if sp_cfg.get("round_mode") == "v2" else sp_cfg.get("out_dir") or "")
+        has_spill, spill_drv, spill_free_gb = False, None, 0.0
+        try:
+            import shopee_engine
+            if out_dir and hasattr(shopee_engine, "has_safe_spillover_drive"):
+                has_spill, spill_drv, spill_free_gb = shopee_engine.has_safe_spillover_drive(out_dir, app_dir=CFG.data_dir)
+        except Exception:
+            pass
         return {
             "cpu_pct": cap.get("cpu_pct"),
             "ram_available_gb": cap.get("ram_available_gb"),
@@ -9856,6 +9925,9 @@ def _hub_relay_brief_capacity() -> dict:
             "disk_free_temp_gb": _free_gb(_tf.gettempdir()),
             "disk_free_out_gb": _free_gb(out_dir) if out_dir else None,
             "out_dir": out_dir,
+            "has_spillover_drive": bool(has_spill),
+            "spillover_target_drive": spill_drv or "",
+            "spillover_target_free_gb": spill_free_gb,
         }
     except Exception:
         return {}
@@ -9932,6 +10004,17 @@ def _hub_relay_exec_command(cmd: dict, post_ack) -> None:
             post_ack(cmd_id, action, bool(res.get("ok")), str(res.get("message") or "Đã kích hoạt chuyển MP4 sang ổ dự phòng"), result=res)
             return
 
+        if action == "refresh_expired_cookies":
+            def _run_refresh_bg():
+                try:
+                    res = _remote_refresh_expired_cookies_sync(params)
+                    ok_flag = bool(res.get("ok_started", True)) and not res.get("error")
+                    post_ack(cmd_id, action, ok_flag, str(res.get("message") or "Đã hoàn tất refresh cookie 401"), result=res)
+                except Exception as exc_bg:
+                    post_ack(cmd_id, action, False, f"Lỗi refresh cookie 401: {exc_bg}")
+            threading.Thread(target=_run_refresh_bg, daemon=True, name="hub-cmd-refresh-401").start()
+            return
+
         if action not in _REMOTE_UI_ACTIONS:
             post_ack(cmd_id, action, False, f"Lệnh không hỗ trợ: {action}")
             return
@@ -9943,7 +10026,8 @@ def _hub_relay_exec_command(cmd: dict, post_ack) -> None:
             return
 
         local_cmd = _enqueue_remote_ui_command(action, params)
-        deadline = time.monotonic() + 14.0
+        wait_s = 28.0 if action in ("start_batch", "load_products") else 14.0
+        deadline = time.monotonic() + wait_s
         ack = None
         while time.monotonic() < deadline:
             ack = _find_remote_ack(local_cmd["id"])

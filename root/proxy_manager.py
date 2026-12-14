@@ -1728,6 +1728,7 @@ def register_vpn_reconnect_callback(fn) -> None:
 
 _BAD_PROXIES_LOCK = threading.Lock()
 _BAD_PROXIES_UNTIL: dict[str, float] = {}
+_REGION_UNAVAIL_STREAK: dict[str, int] = {}
 
 
 def _norm_proxy_quarantine_key(proxy_str: str | None) -> str:
@@ -1759,11 +1760,55 @@ def mark_proxy_healthy(proxy_str: str | None) -> None:
         return
     with _BAD_PROXIES_LOCK:
         _BAD_PROXIES_UNTIL.pop(key, None)
+        _REGION_UNAVAIL_STREAK.pop(key, None)
+
+
+def record_proxy_region_unavail(
+    proxy_str: str | None,
+    threshold: int = 4,
+    quarantine_s: float = 1800.0,
+) -> bool:
+    """Ghi nhận proxy/tunnel VPN trả `status=unavailable` từ muse.ai/api/session (VD: IP vùng EU/DE bị Muse chặn).
+    1 lần lỗi chỉ xoay luồng sang tunnel khác; chạm `threshold` lần liên tiếp không thành công -> cách ly `quarantine_s` giây."""
+    key = _norm_proxy_quarantine_key(proxy_str)
+    if not key:
+        return False
+    lim = max(2, int(threshold or 4))
+    dur = max(120.0, float(quarantine_s or 1800.0))
+    quarantined = False
+    with _BAD_PROXIES_LOCK:
+        cnt = _REGION_UNAVAIL_STREAK.get(key, 0) + 1
+        _REGION_UNAVAIL_STREAK[key] = cnt
+        if cnt >= lim:
+            until = time.monotonic() + dur
+            prev = _BAD_PROXIES_UNTIL.get(key, 0.0)
+            if until > prev:
+                _BAD_PROXIES_UNTIL[key] = until
+            _REGION_UNAVAIL_STREAK[key] = 0
+            quarantined = True
+    if quarantined:
+        logger.warning(
+            "🚫 [VPN Region Guard] Proxy/Tunnel %s liên tiếp trả status=unavailable (%d lần) -> tự cách ly %.0f phút!",
+            key,
+            lim,
+            dur / 60.0,
+        )
+    return quarantined
+
+
+def record_proxy_region_ok(proxy_str: str | None) -> None:
+    """Reset bộ đếm status=unavailable khi proxy/tunnel gọi muse.ai/api/session nhận vm_id thành công."""
+    key = _norm_proxy_quarantine_key(proxy_str)
+    if not key:
+        return
+    with _BAD_PROXIES_LOCK:
+        _REGION_UNAVAIL_STREAK.pop(key, None)
 
 
 def clear_unhealthy_proxies() -> None:
     with _BAD_PROXIES_LOCK:
         _BAD_PROXIES_UNTIL.clear()
+        _REGION_UNAVAIL_STREAK.clear()
 
 
 def filter_healthy_proxies(proxies: list[str], exclude: str | None = None) -> list[str]:

@@ -278,13 +278,17 @@ const state = {
     zero_vpm_minutes: 6,
     max_restarts_per_hour: 2,
     min_disk_gb: 3.0,
+    out_disk_guard_gb: 16.0,
+    auto_refresh_401_threshold: 20,
+    auto_refresh_401_cooldown_s: 900,
     save_queue_stuck_threshold: 80,
     offline_alert_minutes: 3,
     node_enabled: {},          // client_id -> boolean (auto-true once seen running unless explicitly false)
-    paused_nodes: {},          // client_id -> timestamp (set when manually stopped via UI)
+    paused_nodes: {},          // client_id -> timestamp (set when manually stopped via UI or Disk-Guard)
   },
   autoHealRuntime: new Map(),  // client_id -> per-node timers/counters
   autoHealLogs: [],            // last 80 auto-heal events
+  lastAutoRefresh401: 0,       // timestamp of last 0-Chrome cookie 401 refresh dispatch
 };
 
 function normalizeProxyList(raw) {
@@ -1849,6 +1853,66 @@ app.get('/admin/accounts/export-expired', hubAuth, (_req, res) => {
   res.type('text/plain; charset=utf-8').send(lines.join('\n') + (lines.length ? '\n' : ''));
 });
 
+function parseSemverTuple(ver) {
+  const m = String(ver || '').match(/(\d+)\.(\d+)\.(\d+)/);
+  return m ? [parseInt(m[1], 10), parseInt(m[2], 10), parseInt(m[3], 10)] : [0, 0, 0];
+}
+
+function versionAtLeast(ver, minTuple) {
+  const cur = parseSemverTuple(ver);
+  for (let i = 0; i < 3; i++) {
+    if (cur[i] !== minTuple[i]) return cur[i] > minTuple[i];
+  }
+  return true;
+}
+
+function pickBestRefreshNode(now) {
+  const cands = [];
+  for (const [cid, n] of state.remoteNodes.entries()) {
+    if (now - (n.last_seen || 0) > 18) continue;
+    if (!versionAtLeast(n.version, [1, 3, 23])) continue;
+    const c = n.capacity || {};
+    const cpu = Number.isFinite(Number(c.cpu_pct)) ? Number(c.cpu_pct) : 50;
+    const inflight = Number(c.in_flight || 0);
+    cands.push({ cid, cpu, inflight });
+  }
+  if (cands.length === 0) return null;
+  cands.sort((a, b) => a.cpu - b.cpu || a.inflight - b.inflight || a.cid.localeCompare(b.cid));
+  return cands[0].cid;
+}
+
+app.post('/admin/accounts/refresh-expired', hubAuth, async (req, res) => {
+  const b = req.body || {};
+  const now = nowSec();
+  let expiredCount = 0;
+  for (const a of state.accounts.values()) {
+    if (isCookieExpiredLock(a)) expiredCount++;
+  }
+  if (expiredCount === 0) {
+    return res.json({ ok: true, dispatched: false, expired_count: 0, message: 'Không có tài khoản hết cookie (401) nào cần lấy lại' });
+  }
+  let targetCid = String(b.client_id || '').trim();
+  if (!targetCid) targetCid = pickBestRefreshNode(now) || '';
+  if (!targetCid) {
+    return res.status(400).json({ detail: 'Chưa có máy trạm v1.3.23+ nào đang online để chạy refresh cookie 0-Chrome' });
+  }
+  const threads = Math.max(10, Math.min(100, parseInt(b.threads, 10) || 60));
+  const maxCount = Math.max(10, Math.min(1000, parseInt(b.max_count, 10) || 250));
+  state.lastAutoRefresh401 = now;
+  const cmd = enqueueRemoteCommandForNode(targetCid, 'refresh_expired_cookies', {
+    params: { threads, max_count: maxCount },
+    issued_by: 'admin',
+  });
+  return res.json({
+    ok: true,
+    dispatched: true,
+    client_id: targetCid,
+    expired_count: expiredCount,
+    cmd,
+    message: `Đã gửi lệnh tự lấy lại cookie 0-Chrome cho ${expiredCount} TK 401 tới máy ${targetCid}`,
+  });
+});
+
 app.post('/admin/accounts/bulk-delete', hubAuth, async (req, res) => {
   const mode = String((req.body || {}).mode || '').trim().toLowerCase();
   const maxHours = Math.max(1, Number((req.body || {}).max_hours || 50));
@@ -1949,6 +2013,8 @@ const REMOTE_ALLOWED_ACTIONS = new Set([
   'shutdown_app',
   'reconnect_vpn',
   'cleanup_disk',
+  'offload_disk',
+  'refresh_expired_cookies',
 ]);
 
 function applyAutoHealConfigPatch(patch) {
@@ -1961,6 +2027,9 @@ function applyAutoHealConfigPatch(patch) {
   if (patch.zero_vpm_minutes !== undefined) cfg.zero_vpm_minutes = Math.max(2, Math.min(30, parseInt(patch.zero_vpm_minutes, 10) || 6));
   if (patch.max_restarts_per_hour !== undefined) cfg.max_restarts_per_hour = Math.max(0, Math.min(10, parseInt(patch.max_restarts_per_hour, 10) || 2));
   if (patch.min_disk_gb !== undefined) cfg.min_disk_gb = Math.max(1.0, Math.min(50.0, Number(patch.min_disk_gb) || 3.0));
+  if (patch.out_disk_guard_gb !== undefined) cfg.out_disk_guard_gb = Math.max(5.0, Math.min(100.0, Number(patch.out_disk_guard_gb) || 16.0));
+  if (patch.auto_refresh_401_threshold !== undefined) cfg.auto_refresh_401_threshold = Math.max(5, Math.min(500, parseInt(patch.auto_refresh_401_threshold, 10) || 20));
+  if (patch.auto_refresh_401_cooldown_s !== undefined) cfg.auto_refresh_401_cooldown_s = Math.max(180, Math.min(7200, parseInt(patch.auto_refresh_401_cooldown_s, 10) || 900));
   if (patch.save_queue_stuck_threshold !== undefined) cfg.save_queue_stuck_threshold = Math.max(20, Math.min(500, parseInt(patch.save_queue_stuck_threshold, 10) || 80));
   if (patch.offline_alert_minutes !== undefined) cfg.offline_alert_minutes = Math.max(1, Math.min(30, parseInt(patch.offline_alert_minutes, 10) || 3));
   if (patch.node_enabled && typeof patch.node_enabled === 'object') {
@@ -2132,11 +2201,33 @@ async function runAutoHealTick() {
 
   if (!cfg.enabled) return;
 
-  // Count healthy accounts right now so we NEVER false-restart machines when account pool is cooling down
+  // Count healthy accounts and HTTP-401 cookie-expired accounts
   cleanupExpiredLeases(now);
   let aliveCount = 0;
+  let expired401Count = 0;
   for (const a of state.accounts.values()) {
     if (isAccountHealthy(a, now, true)) aliveCount++;
+    else if (isCookieExpiredLock(a)) expired401Count++;
+  }
+
+  // 0) Auto-Refresh HTTP-401 expired cookies (0-Chrome) delegated to the lowest-CPU online v1.3.23+ workstation
+  const refThresh = Math.max(5, parseInt(cfg.auto_refresh_401_threshold, 10) || 20);
+  const refCool = Math.max(180, parseInt(cfg.auto_refresh_401_cooldown_s, 10) || 900);
+  if (expired401Count >= refThresh && now - (state.lastAutoRefresh401 || 0) >= refCool) {
+    const bestCid = pickBestRefreshNode(now);
+    if (bestCid) {
+      state.lastAutoRefresh401 = now;
+      enqueueRemoteCommandForNode(bestCid, 'refresh_expired_cookies', {
+        params: { threads: 60, max_count: 250 },
+        issued_by: 'auto_heal',
+      });
+      await recordHealEvent(
+        bestCid,
+        'COOKIE_401_REFRESH',
+        'refresh_expired_cookies',
+        `Phát hiện ${expired401Count} TK hết cookie (401) >= ${refThresh} -> tự giao máy ${bestCid} lấy lại cookie 0-Chrome.`
+      );
+    }
   }
 
   for (const [cid, n] of state.remoteNodes.entries()) {
@@ -2176,6 +2267,27 @@ async function runAutoHealTick() {
       rt.last_reason = `Ổ sắp đầy (${lowDisks.join(', ')})`;
       enqueueRemoteCommandForNode(cid, 'cleanup_disk', { issued_by: 'auto_heal' });
       await recordHealEvent(cid, 'LOW_DISK', 'cleanup_disk', `Ổ trống thấp (${lowDisks.join(', ')}) -> tự chạy dọn temp/cache/media mồ côi.`);
+    }
+
+    // 2b) Disk-Guard: khi ổ lưu video đích sắp đầy và KHÔNG còn ổ dự phòng spillover (hoặc tụt <= 10 GB khẩn cấp)
+    // -> tự dừng lịch sự + nhả SP về DB + tạm ngưng Auto-Heal máy này + báo Telegram (không để tràn ngược sang NVMe D: / lỗi 507!)
+    const outGuardGb = Math.max(5.0, Number(cfg.out_disk_guard_gb || 16.0));
+    const noSpillover = c.has_spillover_drive === false;
+    const criticalOutDisk = u.running && Number.isFinite(dOut) && dOut > 0 && ((noSpillover && dOut <= outGuardGb) || dOut <= 10.0);
+    if (criticalOutDisk) {
+      rt.last_disk_fix = now;
+      rt.last_action = 'stop_batch_disk_guard';
+      rt.last_reason = `Disk-Guard: ổ đích ${c.out_dir || '?'} còn ${dOut}GB`;
+      state.autoHeal.paused_nodes[cid] = now;
+      await saveAutoHealConfig();
+      enqueueRemoteCommandForNode(cid, 'stop_batch', { force: false, issued_by: 'auto_heal' });
+      await recordHealEvent(
+        cid,
+        'OUT_DISK_GUARD',
+        'stop_batch',
+        `Ổ đích ${c.out_dir || '?'} chỉ còn ${dOut} GB trống (${noSpillover ? 'không còn ổ dự phòng spillover' : 'mức khẩn cấp <=10GB'}) -> tự dừng lịch sự, nhả SP chờ về DB và tạm khóa Auto-Heal để tránh đầy cứng/507. Dọn ổ xong bấm Chạy lại!`
+      );
+      continue;
     } else if (Number.isFinite(dOut) && dOut > 0 && dOut < cfg.min_disk_gb && now - rt.last_disk_fix >= 1200) {
       rt.last_disk_fix = now;
       await recordHealEvent(cid, 'LOW_OUT_DISK', 'alert', `Ổ lưu video (${c.out_dir || '?'}) chỉ còn ${dOut} GB trống — hãy dọn hoặc đổi thư mục xuất!`);
@@ -2202,17 +2314,30 @@ async function runAutoHealTick() {
     }
 
     // 4) ProtonVPN tunnel drop or 429 storm auto-reconnect
+    // Chỉ reconnect khi MẤT HẲN local_vpn (rơi về hub_proxy) hoặc tụt >= 50% số tunnel (VD <= 1/4, <= 2/5) liên tục >= 90s.
+    // KHÔNG xé sập 3/4 hoặc 4/5 tunnel đang chạy ngon lành!
     const expVpn = Number(c.expected_vpn_tunnels || 0);
     const curPxCnt = Number(c.proxy_count || 0);
     const rate429 = Number(c.rate_429_5m || 0);
     const fail5m = Number(c.fail_5m || 0);
-    const vpnDropped = expVpn >= 2 && (c.proxy_mode === 'local_vpn' ? curPxCnt < expVpn : false);
+    const lostLocalVpn = expVpn >= 1 && c.proxy_mode !== 'local_vpn';
+    const severeDrop = expVpn >= 2 && c.proxy_mode === 'local_vpn' && curPxCnt <= Math.floor(expVpn / 2);
+    const vpnDroppedNow = lostLocalVpn || severeDrop;
+    if (vpnDroppedNow) {
+      if (!rt.vpn_bad_since) rt.vpn_bad_since = now;
+    } else {
+      rt.vpn_bad_since = 0;
+    }
+    const vpnDropped = vpnDroppedNow && rt.vpn_bad_since > 0 && now - rt.vpn_bad_since >= 90;
     const storm429 = c.proxy_mode === 'local_vpn' && rate429 >= 0.45 && fail5m >= 40;
-    if ((vpnDropped || storm429) && now - rt.last_vpn_fix >= 480) {
+    if ((vpnDropped || storm429) && now - rt.last_vpn_fix >= 900) {
       rt.last_vpn_fix = now;
+      rt.vpn_bad_since = 0;
       rt.last_action = 'reconnect_vpn';
       const why = vpnDropped
-        ? `Tụt tunnel VPN (${curPxCnt}/${expVpn})`
+        ? (lostLocalVpn
+            ? `Mất local VPN (rơi về ${c.proxy_mode || 'hub_proxy'}, kỳ vọng ${expVpn} tunnel)`
+            : `Tụt nặng tunnel VPN (${curPxCnt}/${expVpn})`)
         : `Bão HTTP 429 (${Math.round(rate429 * 100)}% / ${fail5m} lỗi 5p)`;
       rt.last_reason = why;
       enqueueRemoteCommandForNode(cid, 'reconnect_vpn', { issued_by: 'auto_heal' });
@@ -2427,6 +2552,10 @@ app.post('/api/hub/remote/ack', hubAuth, (req, res) => {
     });
     if (state.remoteHistory.length > 100) {
       state.remoteHistory.splice(0, state.remoteHistory.length - 100);
+    }
+    if (String(b.action || '') === 'refresh_expired_cookies') {
+      const icon = b.ok ? '✅' : '⚠️';
+      sendTelegramAlert(`${icon} [MuseAI Auto-Refresh 401]\nMáy: ${cid || 'unknown'}\nKết quả: ${String(b.message || 'Xong')}`).catch(() => {});
     }
   }
   return res.json({ ok: true });

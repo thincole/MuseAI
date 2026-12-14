@@ -5187,9 +5187,12 @@
         appendShopeeLog(`🛡️ Blacklist: Đã tự động phát hiện và loại bỏ ${data.blacklisted_count} sản phẩm vi phạm chính sách / từ khóa cấm!`);
       }
       showToast(`Đã nhận ${shopeeClaimedProducts.length} sản phẩm từ Database!${data.blacklisted_count ? ` (Đã chặn ${data.blacklisted_count} SP vi phạm)` : ''}`, "success");
+      const pendCnt = shopeeClaimedProducts.filter((p) => p && p._status !== "completed" && p._status !== "skipped").length;
+      return { ok: true, count: shopeeClaimedProducts.length, pending: pendCnt, error: "" };
     } catch (e) {
       appendShopeeLog(`❌ Lỗi nhận sản phẩm: ${e.message}`);
       showToast(`Không thể nhận SP: ${e.message}`, "danger");
+      return { ok: false, count: 0, pending: 0, error: e && e.message ? e.message : String(e) };
     } finally {
       btn.disabled = false;
       btn.innerText = "📥 Nhận SP";
@@ -8405,29 +8408,50 @@
           await _sendRemoteAck({ cmd_id: cmdId, action, ok: true, message: "Batch đã đang chạy (đã áp dụng cấu hình luồng mới)" });
           return;
         }
-        const pendingCnt = Array.isArray(shopeeClaimedProducts)
+        const _countPending = () => (Array.isArray(shopeeClaimedProducts)
           ? shopeeClaimedProducts.filter((p) => p && p._status !== "completed" && p._status !== "skipped").length
-          : 0;
+          : 0);
+        let pendingCnt = _countPending();
         const needLoad = params.auto_load !== false && (pendingCnt === 0 || !!params.force_reload);
+        let lastClaimErr = "";
         if (needLoad) {
-          await claimShopeeProducts();
+          for (let attempt = 1; attempt <= 3; attempt++) {
+            const cr = await claimShopeeProducts();
+            pendingCnt = _countPending();
+            if (cr && cr.ok && pendingCnt > 0) {
+              lastClaimErr = "";
+              break;
+            }
+            lastClaimErr = (cr && cr.error) ? cr.error : "DB không trả về SP chờ";
+            if (attempt < 3) {
+              appendShopeeLog(`↻ [Remote] Tải SP lần ${attempt}/3 chưa có dữ liệu (${lastClaimErr}) -> thử lại sau 2.5s...`, "#fbbf24");
+              await bgSleep(2500);
+            }
+          }
         }
         const cnt = Array.isArray(shopeeClaimedProducts) ? shopeeClaimedProducts.length : 0;
-        if (cnt === 0) {
-          await _sendRemoteAck({ cmd_id: cmdId, action, ok: false, message: "Không có sản phẩm nào để chạy sau khi tải" });
+        if (pendingCnt === 0) {
+          const detail = lastClaimErr ? ` (${lastClaimErr})` : "";
+          await _sendRemoteAck({
+            cmd_id: cmdId,
+            action,
+            ok: false,
+            message: `Không có sản phẩm chờ để chạy sau khi tải${detail}`,
+            result: { claimed_count: cnt, pending: 0, running: false },
+          });
           return;
         }
         // Chạy batch nền (không await kết thúc cả batch, chỉ ack ngay sau khi đã khởi động)
         startShopeeBatch({ skipConfirm: true }).catch((e) => {
           appendShopeeLog(`❌ [Remote] Lỗi startShopeeBatch: ${e && e.message ? e.message : e}`);
         });
-        await bgSleep(400);
+        await bgSleep(450);
         await _sendRemoteAck({
           cmd_id: cmdId,
           action,
           ok: !!isShopeeBatchRunning,
-          message: isShopeeBatchRunning ? `Đã khởi chạy batch với ${cnt} SP` : "Không thể khởi chạy batch",
-          result: { claimed_count: cnt, running: !!isShopeeBatchRunning },
+          message: isShopeeBatchRunning ? `Đã khởi chạy batch với ${pendingCnt} SP chờ (tổng ${cnt})` : "Không thể khởi chạy batch",
+          result: { claimed_count: cnt, pending: pendingCnt, running: !!isShopeeBatchRunning },
         });
         return;
       }
