@@ -13,6 +13,8 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const dns = require('dns');
+const http = require('http');
 const https = require('https');
 const express = require('express');
 const cors = require('cors');
@@ -23,6 +25,8 @@ const HUB_API_KEY = String(process.env.MUSE2API_KEY || process.env.MUSE_HUB_KEY 
 const ADMIN_KEY = String(process.env.MUSE2API_ADMIN_KEY || process.env.PHONESIGN_SECRET || 'ThinAPTM').trim();
 const SHOPEE_API_KEY = String(process.env.SHOPEE_API_KEY || 'shopee_secret_2026').trim();
 const PUBLIC_BASE = String(process.env.MUSE2API_PUBLIC_BASE || 'https://hub.aptm.io.vn').replace(/\/$/, '');
+const HUB_TITLE = String(process.env.MUSE_HUB_TITLE || 'MuseAI Account Hub').trim();
+const HUB_BADGE = String(process.env.MUSE_HUB_BADGE || 'Samsung Master · 24/7').trim();
 
 const TERMUX_PG_SOCK_DIR = '/data/data/com.termux/files/usr/tmp';
 const PG_HOST = process.env.PGHOST || (fs.existsSync(path.join(TERMUX_PG_SOCK_DIR, '.s.PGSQL.5432')) ? TERMUX_PG_SOCK_DIR : '127.0.0.1');
@@ -269,11 +273,14 @@ const state = {
   remoteCmdQueues: new Map(),  // client_id -> Array<RemoteCmd>
   remoteHistory: [],           // recent command acks (max 100)
 
-  // Watchdog Auto-Heal 24/7 + Telegram Bot alerts (persisted in hub_settings:auto_heal_config)
+  // Watchdog Auto-Heal 24/7 + Telegram Bot + Bark iOS Critical Alarm (persisted in hub_settings:auto_heal_config)
   autoHeal: {
     enabled: true,
     telegram_bot_token: '',
     telegram_chat_id: '',
+    bark_key: '',
+    bark_server: 'https://api.day.app',
+    bark_sound: 'alarm',
     min_alive_accounts: 120,
     zero_vpm_minutes: 6,
     max_restarts_per_hour: 2,
@@ -1241,6 +1248,8 @@ app.get('/api/hub/config', (_req, res) => {
     is_server: true,
     owns_hub_ip: true,
     hub_server: PUBLIC_BASE,
+    hub_title: HUB_TITLE,
+    hub_badge: HUB_BADGE,
     client_id: 'SAMSUNG-MASTER',
     computer_name: 'SAMSUNG-MASTER',
   });
@@ -2017,12 +2026,36 @@ const REMOTE_ALLOWED_ACTIONS = new Set([
   'refresh_expired_cookies',
 ]);
 
+function parseBarkInput(rawVal) {
+  const s = String(rawVal || '').trim();
+  if (!s) return { key: '', server: '' };
+  if (/^https?:\/\//i.test(s)) {
+    try {
+      const u = new URL(s);
+      const segs = u.pathname.split('/').filter(Boolean);
+      return { server: `${u.protocol}//${u.host}`, key: segs[0] || '' };
+    } catch (_) {}
+  }
+  return { key: s.replace(/^\/+|\/+$/g, '').split('/')[0] || '', server: '' };
+}
+
 function applyAutoHealConfigPatch(patch) {
   if (!patch || typeof patch !== 'object') return;
   const cfg = state.autoHeal;
   if (patch.enabled !== undefined) cfg.enabled = Boolean(patch.enabled);
   if (patch.telegram_bot_token !== undefined) cfg.telegram_bot_token = String(patch.telegram_bot_token || '').trim();
   if (patch.telegram_chat_id !== undefined) cfg.telegram_chat_id = String(patch.telegram_chat_id || '').trim();
+  if (patch.bark_key !== undefined) {
+    const parsed = parseBarkInput(patch.bark_key);
+    cfg.bark_key = parsed.key;
+    if (parsed.server) cfg.bark_server = parsed.server;
+  }
+  if (patch.bark_server !== undefined && String(patch.bark_server || '').trim()) {
+    cfg.bark_server = String(patch.bark_server).trim().replace(/\/+$/, '');
+  }
+  if (patch.bark_sound !== undefined && String(patch.bark_sound || '').trim()) {
+    cfg.bark_sound = String(patch.bark_sound).trim().slice(0, 40);
+  }
   if (patch.min_alive_accounts !== undefined) cfg.min_alive_accounts = Math.max(10, Math.min(2000, parseInt(patch.min_alive_accounts, 10) || 120));
   if (patch.zero_vpm_minutes !== undefined) cfg.zero_vpm_minutes = Math.max(2, Math.min(30, parseInt(patch.zero_vpm_minutes, 10) || 6));
   if (patch.max_restarts_per_hour !== undefined) cfg.max_restarts_per_hour = Math.max(0, Math.min(10, parseInt(patch.max_restarts_per_hour, 10) || 2));
@@ -2068,6 +2101,33 @@ function enqueueRemoteCommandForNode(cid, action, opts = {}) {
   return cmd;
 }
 
+// Termux/Android su-shell lacks /etc/resolv.conf -> default dns.lookup fails with ENOTFOUND.
+// Fall back to explicit public IPv4 resolvers (1.1.1.1 / 8.8.8.8) so Telegram & Bark work 24/7.
+const _fallbackDnsResolver = new dns.Resolver();
+try { _fallbackDnsResolver.setServers(['1.1.1.1', '8.8.8.8', '9.9.9.9']); } catch (_) {}
+
+function externalDnsLookup(hostname, options, callback) {
+  let opts = options;
+  let cb = callback;
+  if (typeof opts === 'function') {
+    cb = opts;
+    opts = {};
+  }
+  const wantAll = Boolean(opts && opts.all);
+  dns.lookup(hostname, { family: 4, all: wantAll }, (err, address, family) => {
+    if (!err && address && (!wantAll || address.length > 0)) {
+      return wantAll ? cb(null, address) : cb(null, address, family || 4);
+    }
+    _fallbackDnsResolver.resolve4(hostname, (rErr, addrs) => {
+      if (rErr || !addrs || addrs.length === 0) {
+        return cb(err || rErr || new Error(`DNS ENOTFOUND ${hostname}`));
+      }
+      if (wantAll) return cb(null, addrs.map((a) => ({ address: a, family: 4 })));
+      return cb(null, addrs[0], 4);
+    });
+  });
+}
+
 function telegramApiRequest(botToken, method, bodyObj = null) {
   return new Promise((resolve) => {
     const tok = String(botToken || '').trim();
@@ -2079,6 +2139,7 @@ function telegramApiRequest(botToken, method, bodyObj = null) {
         path: `/bot${encodeURIComponent(tok)}/${method}`,
         method: postData ? 'POST' : 'GET',
         timeout: 10000,
+        lookup: externalDnsLookup,
         headers: postData
           ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(postData) }
           : {},
@@ -2098,6 +2159,87 @@ function telegramApiRequest(botToken, method, bodyObj = null) {
     req.on('timeout', () => { req.destroy(); resolve({ ok: false, error: 'Telegram timeout' }); });
     req.on('error', (e) => resolve({ ok: false, error: e.message }));
     if (postData) req.write(postData);
+    req.end();
+  });
+}
+
+const CRITICAL_ALARM_RULES = new Set([
+  'OFFLINE',
+  'OUT_DISK_GUARD',
+  'LOW_OUT_DISK',
+  'SAVE_QUEUE_STUCK',
+  'ZERO_VPM_STAGE2',
+  'MUSE_OUTAGE',
+  'CRITICAL_ALARM',
+]);
+const INFO_ONLY_RULES = new Set(['COOKIE_401_REFRESH']);
+
+function classifyRuleSeverity(rule) {
+  const r = String(rule || '').toUpperCase();
+  if (CRITICAL_ALARM_RULES.has(r)) return 'critical';
+  if (INFO_ONLY_RULES.has(r)) return 'info';
+  return 'warning';
+}
+
+function sendBarkAlert({ title, body, severity = 'critical', sound = '', group = 'MuseAI', url = '' } = {}) {
+  return new Promise((resolve) => {
+    const cfg = state.autoHeal;
+    const key = String(cfg.bark_key || '').trim();
+    if (!key) return resolve({ ok: false, error: 'Chưa cấu hình Bark Key' });
+    const srvRaw = String(cfg.bark_server || 'https://api.day.app').trim().replace(/\/+$/, '');
+    let u;
+    try {
+      u = new URL(`${srvRaw}/push`);
+    } catch (_) {
+      return resolve({ ok: false, error: `Bark server không hợp lệ: ${srvRaw}` });
+    }
+    const isCrit = severity === 'critical';
+    const payload = {
+      device_key: key,
+      title: String(title || '🚨 MuseAI Hub Cảnh báo').slice(0, 160),
+      body: String(body || '').slice(0, 1800),
+      group: String(group || (isCrit ? 'MuseAI-Alarm' : 'MuseAI-Warn')),
+      sound: String(sound || (isCrit ? (cfg.bark_sound || 'alarm') : 'bell')),
+      level: isCrit ? 'critical' : 'timeSensitive',
+      isArchive: 1,
+      url: url || `${PUBLIC_BASE}/admin`,
+    };
+    if (isCrit) {
+      payload.volume = 10;
+      payload.call = 1; // Continuous 30s alarm ringtone on iOS Bark
+    }
+    const postData = JSON.stringify(payload);
+    const mod = u.protocol === 'http:' ? http : https;
+    const req = mod.request(
+      {
+        hostname: u.hostname,
+        port: u.port || (u.protocol === 'http:' ? 80 : 443),
+        path: u.pathname + (u.search || ''),
+        method: 'POST',
+        timeout: 10000,
+        lookup: externalDnsLookup,
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Length': Buffer.byteLength(postData),
+        },
+      },
+      (resp) => {
+        let raw = '';
+        resp.on('data', (chunk) => { raw += chunk; });
+        resp.on('end', () => {
+          try {
+            const j = JSON.parse(raw || '{}');
+            const ok = resp.statusCode >= 200 && resp.statusCode < 300 && (j.code === 200 || j.code === undefined);
+            resolve({ ok, code: j.code || resp.statusCode, message: j.message || raw.slice(0, 120) });
+          } catch (_) {
+            resolve({ ok: resp.statusCode >= 200 && resp.statusCode < 300, code: resp.statusCode, message: raw.slice(0, 120) });
+          }
+        });
+      }
+    );
+    req.on('timeout', () => { req.destroy(); resolve({ ok: false, error: 'Bark timeout' }); });
+    req.on('error', (e) => resolve({ ok: false, error: e.message }));
+    req.write(postData);
     req.end();
   });
 }
@@ -2137,10 +2279,21 @@ async function sendTelegramAlert(text) {
   return Boolean(r && r.ok);
 }
 
-async function recordHealEvent(cid, rule, action, message, notifyTg = true) {
+async function recordHealEvent(cid, rule, action, message, notifyTg = true, severityOverride = null) {
+  const sev = severityOverride || classifyRuleSeverity(rule);
   let tgSent = false;
+  let barkSent = false;
+  const icon = sev === 'critical' ? '🚨' : (sev === 'warning' ? '⚠️' : '🛡️');
   if (notifyTg) {
-    tgSent = await sendTelegramAlert(`🛡️ [MuseAI Auto-Heal]\nMáy: ${cid}\nSự cố: ${rule}\nXử lý: ${action}\nChi tiết: ${message}`);
+    tgSent = await sendTelegramAlert(`${icon} [MuseAI ${sev === 'critical' ? 'BÁO ĐỘNG' : 'Auto-Heal'}]\nMáy: ${cid}\nSự cố: ${rule}\nXử lý: ${action}\nChi tiết: ${message}`);
+    if (sev !== 'info' && state.autoHeal.bark_key) {
+      const br = await sendBarkAlert({
+        title: `${icon} [${cid}] ${rule}`,
+        body: `${action}: ${message}`,
+        severity: sev,
+      });
+      barkSent = Boolean(br && br.ok);
+    }
   }
   state.autoHealLogs.push({
     ts: nowSec(),
@@ -2148,12 +2301,14 @@ async function recordHealEvent(cid, rule, action, message, notifyTg = true) {
     rule,
     action,
     message,
+    severity: sev,
     tg_sent: tgSent,
+    bark_sent: barkSent,
   });
   if (state.autoHealLogs.length > 80) {
     state.autoHealLogs.splice(0, state.autoHealLogs.length - 80);
   }
-  console.log(`[AutoHeal] ${cid} | ${rule} -> ${action}: ${message} (tg=${tgSent})`);
+  console.log(`[AutoHeal] ${cid} | ${rule} (${sev}) -> ${action}: ${message} (tg=${tgSent}, bark=${barkSent})`);
 }
 
 function getHealRuntime(cid) {
@@ -2440,6 +2595,10 @@ app.get('/admin/autoheal', hubAuth, (_req, res) => {
       telegram_bot_token_set: Boolean(cfg.telegram_bot_token),
       telegram_bot_token_masked: cfg.telegram_bot_token ? `${cfg.telegram_bot_token.slice(0, 10)}...${cfg.telegram_bot_token.slice(-6)}` : '',
       telegram_chat_id: cfg.telegram_chat_id || '',
+      bark_key_set: Boolean(cfg.bark_key),
+      bark_key_masked: cfg.bark_key ? `${cfg.bark_key.slice(0, 4)}...${cfg.bark_key.slice(-4)}` : '',
+      bark_server: cfg.bark_server || 'https://api.day.app',
+      bark_sound: cfg.bark_sound || 'alarm',
       min_alive_accounts: cfg.min_alive_accounts,
       zero_vpm_minutes: cfg.zero_vpm_minutes,
       max_restarts_per_hour: cfg.max_restarts_per_hour,
@@ -2465,11 +2624,56 @@ app.post('/admin/autoheal/config', hubAuth, async (req, res) => {
   }
   const patch = Object.assign({}, b);
   delete patch.node_toggle;
-  // Don't overwrite token with blank unless explicitly cleared
+  // Don't overwrite token/key with blank unless explicitly cleared
   if (patch.telegram_bot_token === '') delete patch.telegram_bot_token;
+  if (patch.bark_key === '') delete patch.bark_key;
   applyAutoHealConfigPatch(patch);
   await saveAutoHealConfig();
-  return res.json({ ok: true, enabled: state.autoHeal.enabled, telegram_chat_id: state.autoHeal.telegram_chat_id });
+  return res.json({
+    ok: true,
+    enabled: state.autoHeal.enabled,
+    telegram_chat_id: state.autoHeal.telegram_chat_id,
+    bark_key_set: Boolean(state.autoHeal.bark_key),
+  });
+});
+
+app.post('/admin/autoheal/test-bark', hubAuth, async (req, res) => {
+  const b = req.body || {};
+  if (b.bark_key && String(b.bark_key).trim()) {
+    const parsed = parseBarkInput(b.bark_key);
+    if (parsed.key) state.autoHeal.bark_key = parsed.key;
+    if (parsed.server) state.autoHeal.bark_server = parsed.server;
+    await saveAutoHealConfig();
+  }
+  if (b.bark_sound && String(b.bark_sound).trim()) {
+    state.autoHeal.bark_sound = String(b.bark_sound).trim().slice(0, 40);
+    await saveAutoHealConfig();
+  }
+  if (!state.autoHeal.bark_key) {
+    return res.status(400).json({ ok: false, detail: 'Chưa nhập Bark Key / URL (cài app Bark trên iPhone rồi dán Key vào ô Bark)' });
+  }
+  const sev = b.critical === false ? 'warning' : 'critical';
+  const r = await sendBarkAlert({
+    title: `🚨 [MuseAI Hub] Test Báo Động ${sev === 'critical' ? 'KHẨN CẤP (30s)' : 'Cảnh báo'}`,
+    body: `Kết nối Bark iOS thành công! Host: ${PUBLIC_BASE} · ${state.accounts.size} TK. Khi có sự cố nặng, iPhone sẽ tự hú chuông + rung xuyên Im lặng.`,
+    severity: sev,
+  });
+  if (!r || !r.ok) {
+    return res.status(400).json({ ok: false, detail: `Gửi Bark thất bại: ${(r && (r.error || r.message)) || 'unknown'}` });
+  }
+  return res.json({ ok: true, severity: sev, bark_server: state.autoHeal.bark_server, sound: state.autoHeal.bark_sound });
+});
+
+app.post('/admin/autoheal/alarm', hubAuth, async (req, res) => {
+  const b = req.body || {};
+  const cid = String(b.client_id || 'FLEET').trim();
+  const rule = String(b.rule || 'CRITICAL_ALARM').trim();
+  const action = String(b.action || 'alert').trim();
+  const message = String(b.message || 'Phát hiện sự cố nghiêm trọng trên hệ thống MuseAI').trim();
+  const sev = b.severity === 'warning' ? 'warning' : (b.severity === 'info' ? 'info' : 'critical');
+  await recordHealEvent(cid, rule, action, message, true, sev);
+  const last = state.autoHealLogs[state.autoHealLogs.length - 1] || {};
+  return res.json({ ok: true, severity: sev, tg_sent: Boolean(last.tg_sent), bark_sent: Boolean(last.bark_sent) });
 });
 
 app.post('/admin/autoheal/test-telegram', hubAuth, async (req, res) => {
