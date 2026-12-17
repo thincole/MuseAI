@@ -9,16 +9,29 @@ from __future__ import annotations
 import email.utils
 import json
 import re
+import threading
 import time
 import urllib.parse
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Callable
 
 DONGVAN_API_MESSAGES = "https://tools.dongvanfb.net/api/get_messages_oauth2"
 DONGVAN_API_CODE = "https://tools.dongvanfb.net/api/get_code_oauth2"
 SMAIL1S_API_MESSAGES = "https://smail1s.com/get_messages"
 TEMPMAIL_PLUS_API_MAILS = "https://tempmail.plus/api/mails"
+MONTEAM_API_BASES = (
+    "http://mail.monteam.net:8025",
+    "http://23.172.120.194:8025",
+)
+TUAN89_API_BASE = "https://tuan89.site/api/temp-mail/inbox"
+LAY2FA_API_BASE = "https://lay2fa.xyz/api/tempmail/inbox"
+TINYHOST_API_BASE = "https://tinyhost.shop/api/email"
+MAILAPI_ROOT_DOMAINS = ("nguyenmaucole.io.vn", "aptm.io.vn")
+MAILAPI_ADMIN_INBOX = "admin@nguyenmaucole.io.vn"
+MAILAPI_URL = "https://tempmail-backend.thincole.workers.dev/api/emails?address="
+_MAILAPI_ADMIN_LOCK = threading.Lock()
+_MAILAPI_ADMIN_CACHE: tuple[float, list[dict] | None] = (0.0, None)
 TEMPMAIL_PLUS_DOMAINS = (
     "@merepost.com",
     "@mailto.plus",
@@ -156,6 +169,213 @@ def format_smail1s_oauth_data(acc_line: str, fallback_email: str = "") -> str | 
             return "|".join(parts)
         return "|".join([email] + parts[1:])
     return f"{email}|x|{rt}|{cid}"
+
+
+def is_mailapi_account(acc_line: str = "", email: str = "") -> bool:
+    em = _extract_clean_email(acc_line, email)
+    if "@" not in em:
+        return False
+    dom = em.rsplit("@", 1)[1].strip().lower()
+    return any(dom == root or dom.endswith("." + root) for root in MAILAPI_ROOT_DOMAINS)
+
+
+def _mailapi_fetch_raw(address: str, timeout: float = 15.0) -> list[dict] | None:
+    addr = str(address or "").strip().lower()
+    if not addr:
+        return None
+    data = _get_json(MAILAPI_URL + urllib.parse.quote(addr), timeout=timeout)
+    return data if isinstance(data, list) else None
+
+
+def _mailapi_fetch_admin_cached(timeout: float = 15.0, ttl: float = 1.5, force: bool = False) -> list[dict] | None:
+    global _MAILAPI_ADMIN_CACHE
+    now = time.monotonic()
+    with _MAILAPI_ADMIN_LOCK:
+        ts, cached = _MAILAPI_ADMIN_CACHE
+        if not force and cached is not None and (now - ts) < ttl:
+            return list(cached)
+    fresh = _mailapi_fetch_raw(MAILAPI_ADMIN_INBOX, timeout=timeout)
+    with _MAILAPI_ADMIN_LOCK:
+        if fresh is not None:
+            _MAILAPI_ADMIN_CACHE = (time.monotonic(), fresh)
+            return list(fresh)
+        ts, cached = _MAILAPI_ADMIN_CACHE
+        if cached is not None and (time.monotonic() - ts) < 15.0:
+            return list(cached)
+    return None
+
+
+def _mailapi_received_ts(mail: dict) -> float | None:
+    raw = str(mail.get("received_at") or mail.get("created_at") or "").strip()
+    if not raw:
+        return None
+    try:
+        s = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+        dt = datetime.fromisoformat(s.replace(" ", "T") if "T" not in s and len(s) >= 19 else s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _mailapi_belongs_to_email(mail: dict, target_email: str, from_admin: bool) -> bool:
+    if not isinstance(mail, dict):
+        return False
+    target = str(target_email or "").strip().lower()
+    if not target:
+        return False
+    subj = str(mail.get("subject") or "").strip()
+    subj_low = subj.lower()
+    snd_low = str(mail.get("sender") or "").strip().lower()
+    rec_low = str(mail.get("recipient") or "").strip().lower()
+    if "shopee" in snd_low or "shopee" in subj_low or "delivery status notification" in subj_low:
+        return False
+    m_tag = re.match(r"^\[([A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+)\]", subj)
+    if m_tag:
+        return m_tag.group(1).strip().lower() == target
+    if not from_admin:
+        return True
+    if rec_low == target:
+        return True
+    body_low = str(mail.get("body_html") or mail.get("body") or "").lower()
+    return target in subj_low or target in body_low
+
+
+def mailapi_fetch_messages(acc_line: str, email: str = "", timeout: float = 15.0) -> list[dict] | None:
+    target = _extract_clean_email(acc_line, email)
+    if not target:
+        return None
+    admin_raw = _mailapi_fetch_admin_cached(timeout=timeout)
+    direct_raw = None if target == MAILAPI_ADMIN_INBOX else _mailapi_fetch_raw(target, timeout=timeout)
+    if admin_raw is None and direct_raw is None:
+        return None
+    merged: list[dict] = []
+    seen_ids: set[str] = set()
+    for src_list, is_admin in ((admin_raw or [], True), (direct_raw or [], False)):
+        for m in src_list:
+            if not _mailapi_belongs_to_email(m, target, from_admin=is_admin):
+                continue
+            mid = str(m.get("id") or "")
+            if mid and mid in seen_ids:
+                continue
+            if mid:
+                seen_ids.add(mid)
+            merged.append(m)
+    merged.sort(key=lambda item: (_mailapi_received_ts(item) or 0.0, int(item.get("id") or 0) if str(item.get("id") or "").isdigit() else 0), reverse=True)
+    return merged
+
+
+def _mailapi_extract_otp(mail: dict) -> str | None:
+    if not isinstance(mail, dict):
+        return None
+    subject = re.sub(r"^\s*\[[^\]]+\]\s*", "", str(mail.get("subject") or ""))
+    body = str(mail.get("body_html") or mail.get("body") or "")
+    body = re.sub(r"(?is)<(style|script)\b.*?</\1>", " ", body)
+    body = re.sub(r"(?s)<[^>]+>", " ", body)
+    body = re.sub(r"&nbsp;|&#160;", " ", body)
+    text = re.sub(r"#[0-9a-fA-F]{3,8}\b", " ", subject + " " + body)
+    m = re.search(
+        r"(?:use\s+code|login\s+code|security\s+code|dùng\s+mã|mã\s+xác\s+nhận|mã|code)\D{0,40}?(\d{6})\b",
+        text,
+        re.IGNORECASE,
+    )
+    if not m:
+        m = re.search(r"(?<!\d)(\d{6})(?!\d)", text)
+    return m.group(1) if m else None
+
+
+def is_monteam_account(acc_line: str = "", email: str = "") -> bool:
+    """Kiểm tra tài khoản dùng dịch vụ OTP Monteam (http://mail.monteam.net:8025)."""
+    target = f"{acc_line} {email}".lower()
+    return (
+        "monteam.net" in target
+        or "23.172.120.194:8025" in target
+        or bool(re.search(r"https?://[^|\s]+:8025", target))
+    )
+
+
+def _extract_clean_email(acc_line: str, fallback_email: str = "") -> str:
+    em = str(fallback_email or "").strip().strip('"\'').lower()
+    if "@" in em and not em.startswith("http"):
+        return em
+    m_url = re.search(r"email=([^&|\s]+)", acc_line or "")
+    if m_url:
+        dec = urllib.parse.unquote(m_url.group(1)).strip().strip('"\'').lower()
+        if "@" in dec:
+            return dec
+    first = (acc_line or "").split("|")[0].strip().strip('"\'').lower()
+    if "@" in first and not first.startswith("http"):
+        return first
+    m = re.search(r"([a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+)", acc_line or "")
+    return m.group(1).strip().lower() if m else em
+
+
+def monteam_fetch_messages(acc_line: str, email: str = "", timeout: float = 10.0) -> list[dict] | None:
+    """Gọi GET http://mail.monteam.net:8025/api/email/{domain}/{user}/?page=1&limit=20."""
+    clean_email = _extract_clean_email(acc_line, email)
+    if "@" not in clean_email:
+        return None
+    user, dom = clean_email.split("@", 1)
+    if not user or not dom:
+        return None
+    bases: list[str] = []
+    for part in str(acc_line or "").split("|"):
+        m_orig = re.search(r"(https?://[^/\s]+:8025)", part.strip(), re.IGNORECASE)
+        if m_orig:
+            b = m_orig.group(1).rstrip("/")
+            if b not in bases:
+                bases.append(b)
+    for b in MONTEAM_API_BASES:
+        if b not in bases:
+            bases.append(b)
+    path = f"/api/email/{urllib.parse.quote(dom)}/{urllib.parse.quote(user)}/?page=1&limit=20"
+    for base in bases:
+        data = _get_json(f"{base}{path}", timeout=timeout)
+        if isinstance(data, dict) and isinstance(data.get("emails"), list):
+            matched = []
+            for m in data["emails"]:
+                if not isinstance(m, dict):
+                    continue
+                to_addr = str(m.get("to") or "").strip().lower()
+                if to_addr and to_addr != clean_email:
+                    continue
+                matched.append(m)
+            return matched
+    return None
+
+
+def _monteam_extract_otp(mail: dict) -> str | None:
+    if not isinstance(mail, dict):
+        return None
+    for k in ("otp", "otp_code", "code"):
+        val = str(mail.get(k) or "").strip()
+        if val and re.fullmatch(r"\d{5,8}", val):
+            return val
+    corpus = f"{mail.get('subject') or ''}\n{mail.get('body') or mail.get('html') or mail.get('text') or ''}"
+    m_ls = re.search(r"letter-spacing[^>]*>\s*(\d{5,8})\s*<", corpus, re.IGNORECASE)
+    if m_ls:
+        return m_ls.group(1)
+    m_phr = re.search(r"\b(\d{5,8})\b\s+(?:is\s+your|là\s+mã)", corpus, re.IGNORECASE)
+    if m_phr:
+        return m_phr.group(1)
+    return extract_mail_otp(mail)
+
+
+def is_tuan89_account(acc_line: str = "", email: str = "") -> bool:
+    target = f"{acc_line} {email}".lower()
+    return "tuan89.site" in target or "@tuan89" in target
+
+
+def tuan89_fetch_messages(acc_line: str, email: str = "", timeout: float = 10.0) -> list[dict] | None:
+    clean_email = _extract_clean_email(acc_line, email)
+    if "@" not in clean_email:
+        return None
+    data = _get_json(f"{TUAN89_API_BASE}?email={urllib.parse.quote(clean_email)}", timeout=timeout)
+    if isinstance(data, dict) and data.get("success"):
+        msgs = data.get("messages")
+        return msgs if isinstance(msgs, list) else []
+    return None
 
 
 def is_tempmailplus_account(acc_line: str = "", email: str = "") -> bool:
@@ -348,10 +568,10 @@ def mail_msg_sigs(mail: dict) -> list[str]:
     if not isinstance(mail, dict):
         return []
     sigs: list[str] = []
-    uid = str(mail.get("uid") or mail.get("id") or mail.get("mail_id") or "").strip()
+    uid = str(mail.get("uid") or mail.get("id") or mail.get("_id") or mail.get("mail_id") or "").strip()
     if uid:
         sigs.append(f"uid:{uid}")
-    raw_dt = str(mail.get("date") or mail.get("time") or "").strip()
+    raw_dt = str(mail.get("date") or mail.get("time") or mail.get("created_at") or mail.get("received_at") or "").strip()
     parsed_dt = parse_mail_time(raw_dt)
     dt_norm = parsed_dt.strftime("%Y-%m-%d %H:%M") if parsed_dt else raw_dt
     subj = str(mail.get("subject") or "").strip()
@@ -430,7 +650,13 @@ def snapshot_mailbox(
     Hỗ trợ TempMail.Plus (@merepost.com), DongVanFB OAuth2 và dự phòng Smail1s.
     """
     msgs: list[dict] | None = None
-    if is_tempmailplus_account(acc_line, email):
+    if is_mailapi_account(acc_line, email):
+        msgs = mailapi_fetch_messages(acc_line, email, timeout=15.0)
+    elif is_monteam_account(acc_line, email):
+        msgs = monteam_fetch_messages(acc_line, email, timeout=10.0)
+    elif is_tuan89_account(acc_line, email):
+        msgs = tuan89_fetch_messages(acc_line, email, timeout=10.0)
+    elif is_tempmailplus_account(acc_line, email):
         tm_creds = parse_tempmailplus_creds(acc_line, email)
         if tm_creds:
             msgs = tempmailplus_fetch_messages(tm_creds[0], tm_creds[1], timeout=12.0)
@@ -455,7 +681,12 @@ def snapshot_mailbox(
         for sig in mail_msg_sigs(mail):
             seen.add(sig)
         if remember_otp_fn is not None:
-            old_c = extract_mail_otp(mail)
+            if is_mailapi_account(acc_line, email):
+                old_c = _mailapi_extract_otp(mail)
+            elif is_monteam_account(acc_line, email):
+                old_c = _monteam_extract_otp(mail)
+            else:
+                old_c = extract_mail_otp(mail)
             if old_c:
                 remember_otp_fn(old_c)
     return seen
@@ -549,6 +780,66 @@ def fetch_otp_dongvan_or_smail1s(
 
     def _running() -> bool:
         return True if is_running_fn is None else bool(is_running_fn())
+
+    # Hòm thư MailAPI (@aptm.io.vn, @nguyenmaucole.io.vn -> tempmail-backend.thincole.workers.dev)
+    if is_mailapi_account(acc_line, email):
+        for attempt in range(1, attempts + 1):
+            if not _running():
+                return None, ""
+            if on_status:
+                on_status(f"Đang lấy OTP MailAPI aptm/nguyenmaucole (lần {attempt}/{attempts})...")
+            msgs = mailapi_fetch_messages(acc_line, email, timeout=15.0)
+            if isinstance(msgs, list):
+                for mail in msgs:
+                    sigs = mail_msg_sigs(mail)
+                    if seen is not None and any(s in seen for s in sigs):
+                        continue
+                    code = _mailapi_extract_otp(mail)
+                    if code and code not in used:
+                        return code, "mailapi"
+            if attempt < attempts and _running():
+                time.sleep(interval_sec)
+        return None, ""
+
+    # Hòm thư Monteam (@monteam.net -> http://mail.monteam.net:8025 / 23.172.120.194:8025)
+    if is_monteam_account(acc_line, email):
+        for attempt in range(1, attempts + 1):
+            if not _running():
+                return None, ""
+            if on_status:
+                on_status(f"Đang lấy OTP Monteam :8025 (lần {attempt}/{attempts})...")
+            if on_log and attempt == 1:
+                on_log(f"Đang đọc OTP qua API Monteam :8025 ({email})...")
+            msgs = monteam_fetch_messages(acc_line, email, timeout=10.0)
+            if isinstance(msgs, list):
+                for mail in msgs:
+                    sigs = mail_msg_sigs(mail)
+                    if seen is not None and any(s in seen for s in sigs):
+                        continue
+                    code = _monteam_extract_otp(mail)
+                    if code and code not in used:
+                        return code, "monteam"
+            if attempt < attempts and _running():
+                time.sleep(interval_sec)
+        return None, ""
+
+    # Hòm thư Tuan89 (@tuan89.site)
+    if is_tuan89_account(acc_line, email):
+        for attempt in range(1, attempts + 1):
+            if not _running():
+                return None, ""
+            msgs = tuan89_fetch_messages(acc_line, email, timeout=10.0)
+            if isinstance(msgs, list):
+                for mail in msgs:
+                    sigs = mail_msg_sigs(mail)
+                    if seen is not None and any(s in seen for s in sigs):
+                        continue
+                    code = _monteam_extract_otp(mail)
+                    if code and code not in used:
+                        return code, "tuan89"
+            if attempt < attempts and _running():
+                time.sleep(interval_sec)
+        return None, ""
 
     # Hòm thư TempMail.Plus (@merepost.com, tempmail.plus, ...)
     if is_tempmailplus_account(acc_line, email):

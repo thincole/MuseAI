@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>Access Portal</title>
+<style>
+  :root { --bg:#0b1120; --card:#131c31; --bd:#24324c; --txt:#e2e8f0; --dim:#94a3b8; --err:#f87171; }
+  * { box-sizing:border-box; }
+  body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--txt); padding:16px; }
+  .box { width:100%; max-width:360px; background:var(--card); border:1px solid var(--bd); border-radius:12px; padding:22px; }
+  h1 { margin:0 0 6px; font-size:18px; }
+  p { margin:0 0 16px; font-size:12.5px; color:var(--dim); }
+  form { display:flex; flex-direction:column; gap:10px; }
+  input { background:#0f172a; color:var(--txt); border:1px solid var(--bd); border-radius:8px; padding:10px 12px; font-size:14px; width:100%; }
+  button { background:#1d4ed8; color:#fff; border:none; border-radius:8px; padding:10px 14px; font-size:13.5px; font-weight:600; cursor:pointer; }
+  button:disabled { opacity:.6; cursor:not-allowed; }
+  #errMsg { min-height:18px; font-size:12.5px; color:var(--err); }
+</style>
+</head>
+<body>
+<div class="box">
+  <h1>Sign In</h1>
+  <p>Nhập khóa truy cập quản trị để tiếp tục.</p>
+  <form id="loginForm" autocomplete="off">
+    <input id="accessKey" type="password" placeholder="Access Key..." autocomplete="current-password" required autofocus>
+    <button id="loginBtn" type="submit">Đăng nhập</button>
+    <div id="errMsg" role="alert"></div>
+  </form>
+</div>
+<script src="/login.js" defer></script>
+</body>
+</html>

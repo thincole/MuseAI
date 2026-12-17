@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
 <title>MuseAI Account Hub — Samsung Master</title>
 <style>
   :root { --bg:#0b1120; --card:#131c31; --bd:#24324c; --txt:#e2e8f0; --dim:#94a3b8; --pri:#38bdf8; --ok:#22c55e; --warn:#f59e0b; --err:#ef4444; }
@@ -21,6 +22,7 @@
   input, select, textarea { background:#0f172a; color:var(--txt); border:1px solid var(--bd); border-radius:7px; padding:7px 10px; font-size:13px; }
   button { background:#1d4ed8; color:#fff; border:none; border-radius:7px; padding:7px 12px; font-size:12.5px; font-weight:600; cursor:pointer; }
   button:hover { opacity:.9; }
+  button:disabled { opacity:.4; cursor:not-allowed; }
   button.sec { background:#1e293b; border:1px solid var(--bd); color:var(--txt); }
   button.ok { background:#15803d; }
   button.warn { background:#b45309; }
@@ -34,6 +36,9 @@
   .p-err { background:rgba(239,68,68,.18); color:#f87171; }
   .p-dim { background:rgba(148,163,184,.16); color:#cbd5e1; }
   .tbl-wrap { overflow-x:auto; }
+  .sub-meta { font-size:11px; color:var(--dim); }
+  .note-cell { max-width:260px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .log-box { font-size:11.5px; color:var(--dim); font-family:ui-monospace,Consolas,monospace; background:#0b1120; border:1px solid #1e293b; border-radius:7px; padding:7px 9px; overflow-y:auto; }
   #toast { position:fixed; bottom:18px; right:18px; background:#0f172a; border:1px solid var(--pri); padding:10px 14px; border-radius:8px; display:none; font-size:13px; z-index:99; }
 </style>
 </head>
@@ -42,9 +47,9 @@
   <header>
     <h1><span id="hubTitleTxt">MuseAI Account Hub</span> <span id="hubBadgeTxt" class="badge">Samsung Master · 24/7</span></h1>
     <div class="row">
-      <input id="apiKey" type="password" placeholder="Hub Key..." style="width:190px">
-      <button onclick="saveKey()">Lưu Key</button>
-      <button class="sec" onclick="refreshAll()">Tải lại</button>
+      <span id="authRoleBadge" class="pill p-ok">🔒 HttpOnly Session</span>
+      <button id="btnRefreshAll" class="sec" type="button">Tải lại</button>
+      <button id="btnLogout" class="err" type="button">Đăng xuất</button>
     </div>
   </header>
 
@@ -60,13 +65,13 @@
         <label style="font-size:12px;color:var(--dim);display:flex;align-items:center;gap:5px;cursor:pointer">
           <input type="checkbox" id="remoteAutoStartChk" checked> Tự tải SP &amp; chạy lại sau Restart/Update
         </label>
-        <button class="ok" onclick="sendFleetCmd('ALL','start_batch')">▶ Chạy tất cả</button>
-        <button class="warn" onclick="sendFleetCmd('ALL','stop_batch')">⏹ Dừng tất cả</button>
-        <button onclick="sendFleetCmd('ALL','upgrade_and_restart')">⬆ Update &amp; Restart tất cả</button>
+        <button class="ok" type="button" data-fleet-cid="ALL" data-fleet-act="start_batch">▶ Chạy tất cả</button>
+        <button class="warn" type="button" data-fleet-cid="ALL" data-fleet-act="stop_batch">⏹ Dừng tất cả</button>
+        <button type="button" data-fleet-cid="ALL" data-fleet-act="upgrade_and_restart">⬆ Update &amp; Restart tất cả</button>
       </div>
     </div>
     <div id="remoteNodesBox" class="tbl-wrap" style="font-size:12.5px;color:var(--dim)">Đang tải danh sách máy trạm...</div>
-    <div id="remoteLogBox" style="margin-top:8px;font-size:11.5px;color:var(--dim);font-family:ui-monospace,Consolas,monospace;background:#0b1120;border:1px solid #1e293b;border-radius:7px;padding:7px 9px;max-height:110px;overflow-y:auto;display:none"></div>
+    <div id="remoteLogBox" class="log-box" style="margin-top:8px;max-height:110px;display:none"></div>
   </div>
 
   <div class="card">
@@ -79,24 +84,24 @@
         <label style="font-size:12.5px;display:flex;align-items:center;gap:6px;cursor:pointer">
           <input type="checkbox" id="ahEnabled" checked> Bật tự giám sát &amp; tự sửa lỗi
         </label>
-        <button class="ok" onclick="saveAutoHealCfg()">Lưu cấu hình</button>
+        <button id="btnSaveAutoHeal" class="ok" type="button">Lưu cấu hình</button>
       </div>
     </div>
     <div class="row" style="margin-bottom:8px;font-size:12px;color:var(--dim)">
       <input id="ahBotToken" type="password" placeholder="Telegram Bot Token (để trống = giữ nguyên)" style="flex:1;min-width:220px">
       <input id="ahChatId" placeholder="Chat ID (tự lấy sau khi nhắn /start)" style="width:185px">
-      <button class="sec" onclick="testAutoHealTg(true)">🔍 Tự lấy Chat ID</button>
-      <button onclick="testAutoHealTg(false)">📨 Test Telegram</button>
+      <button id="btnDiscoverTg" class="sec" type="button">🔍 Tự lấy Chat ID</button>
+      <button id="btnTestTg" type="button">📨 Test Telegram</button>
     </div>
     <div class="row" style="margin-bottom:8px;font-size:12px;color:var(--dim)">
-      <input id="ahBarkKey" type="password" placeholder="Bark Key hoặc URL https://api.day.app/KEY (để trống = giữ nguyên)" style="flex:1;min-width:240px">
+      <input id="ahBarkKey" type="password" placeholder="Bark Key thuần hoặc https://api.day.app/KEY (chỉ chấp nhận api.day.app)" style="flex:1;min-width:240px">
       <select id="ahBarkSound" title="Nhạc chuông báo động Bark">
         <option value="alarm">🔔 Chuông: Alarm (báo động)</option>
         <option value="calypso">🎵 Calypso</option>
         <option value="minuet">🎵 Minuet</option>
         <option value="bell">🔔 Bell</option>
       </select>
-      <button class="err" onclick="testAutoHealBark(true)">🚨 Test Báo Động iPhone</button>
+      <button id="btnTestBark" class="err" type="button">🚨 Test Báo Động iPhone</button>
     </div>
     <div class="row" style="margin-bottom:8px;font-size:12px;color:var(--dim)">
       <label>Min TK sống: <input id="ahMinAlive" type="number" value="120" style="width:68px;padding:4px 6px"></label>
@@ -104,21 +109,21 @@
       <label>Max Restart/h: <input id="ahMaxRst" type="number" value="2" style="width:52px;padding:4px 6px"></label>
       <label>Min đĩa (GB): <input id="ahMinDisk" type="number" step="0.5" value="3" style="width:56px;padding:4px 6px"></label>
     </div>
-    <div id="ahLogBox" style="font-size:11.5px;color:var(--dim);font-family:ui-monospace,Consolas,monospace;background:#0b1120;border:1px solid #1e293b;border-radius:7px;padding:7px 9px;max-height:130px;overflow-y:auto">Chưa có sự kiện Auto-Heal nào.</div>
+    <div id="ahLogBox" class="log-box" style="max-height:130px">Chưa có sự kiện Auto-Heal nào.</div>
   </div>
 
   <div class="card">
     <div class="row" style="justify-content:space-between;margin-bottom:8px;">
-      <b>Máy trạm đang kết nối & Tốc độ</b>
+      <b>Máy trạm đang kết nối &amp; Tốc độ</b>
       <div class="row">
         <label style="font-size:12px;color:var(--dim)">Slot/TK:
-          <select id="cfgSlots" onchange="saveSettings()"><option value="1">1</option><option value="2">2</option></select>
+          <select id="cfgSlots"><option value="1">1</option><option value="2">2</option></select>
         </label>
         <label style="font-size:12px;color:var(--dim)">Chia TK:
-          <select id="cfgMode" onchange="saveSettings()"><option value="even">even</option><option value="smart">smart</option><option value="concentrate">concentrate</option></select>
+          <select id="cfgMode"><option value="even">even</option><option value="smart">smart</option><option value="concentrate">concentrate</option></select>
         </label>
-        <button class="warn" onclick="clearQuality()">Gỡ phạt Quality</button>
-        <button class="sec" onclick="resetAll()">Reset toàn bộ TK</button>
+        <button id="btnClearQuality" class="warn" type="button">Gỡ phạt Quality</button>
+        <button id="btnResetAll" class="sec" type="button">Reset toàn bộ TK</button>
       </div>
     </div>
     <div id="clientsBox" class="tbl-wrap" style="font-size:12.5px;color:var(--dim)">Đang tải...</div>
@@ -134,39 +139,39 @@
         <label style="font-size:12.5px;display:flex;align-items:center;gap:6px;cursor:pointer">
           <input type="checkbox" id="hubProxyEnabled"> Bật phát Proxy cho toàn dàn
         </label>
-        <button class="ok" onclick="saveHubProxies()">Lưu & Áp dụng ngay</button>
+        <button id="btnSaveProxies" class="ok" type="button">Lưu &amp; Áp dụng ngay</button>
       </div>
     </div>
     <div style="font-size:12px;color:var(--dim);margin-bottom:6px">
       <b>Chế độ Hybrid (v1.3.17+):</b> Máy trạm nào <b>đang bật ProtonVPN / Proxy cục bộ</b> sẽ ưu tiên dùng VPN/Proxy riêng tốc độ cao của máy đó; máy lẻ ở xa <b>tắt Proxy cục bộ</b> (hoặc khi VPN rớt) sẽ tự động ăn kho proxy US trung tâm này. Dán mỗi dòng 1 proxy (<code>host:port:user:pass</code> hoặc <code>http://...</code> / <code>socks5://...</code>).
     </div>
-    <textarea id="hubProxyTxt" rows="4" style="width:100%" placeholder="phoenix.tunproxy.net:46719:user:pass"></textarea>
+    <textarea id="hubProxyTxt" rows="4" style="width:100%" placeholder="host:port:user:pass"></textarea>
   </div>
 
   <div class="card">
     <div class="row" style="justify-content:space-between;margin-bottom:8px;">
       <b>Nhập Cookie hàng loạt (email|cookie mỗi dòng)</b>
       <div class="row">
-        <button class="sec" onclick="exportAccs('txt')">Xuất TXT</button>
-        <button class="sec" onclick="exportAccs('json')">Xuất JSON</button>
+        <button class="sec" type="button" data-export-fmt="txt">Xuất TXT</button>
+        <button class="sec" type="button" data-export-fmt="json">Xuất JSON</button>
       </div>
     </div>
-    <textarea id="batchTxt" rows="3" style="width:100%" placeholder="user@domain.com|hatch_sess=...; hatch_vml=..."></textarea>
+    <textarea id="batchTxt" rows="3" style="width:100%" placeholder="user@domain.com|cookie_header..."></textarea>
     <div class="row" style="margin-top:8px">
-      <button class="ok" onclick="importBatch()">Nhập & Bật ngay</button>
-      <button class="sec" onclick="bulkEnable(true)">Bật tất cả</button>
-      <button class="sec" onclick="bulkEnable(false)">Tắt tất cả</button>
-      <button class="warn" onclick="exportExpired()">Xuất TK hết cookie (401)</button>
-      <button class="ok" onclick="refreshExpired401()">🔄 Tự lấy lại cookie 401</button>
-      <button class="err" onclick="bulkDelete('dead')">Xóa TK chết thật</button>
-      <button class="err" onclick="bulkDelete('exhausted')">Xóa TK hết token</button>
+      <button id="btnImportBatch" class="ok" type="button">Nhập &amp; Bật ngay</button>
+      <button class="sec" type="button" data-bulk-enable="1">Bật tất cả</button>
+      <button class="sec" type="button" data-bulk-enable="0">Tắt tất cả</button>
+      <button id="btnExportExpired" class="warn" type="button">Xuất TK hết cookie (401)</button>
+      <button id="btnRefresh401" class="ok" type="button">🔄 Tự lấy lại cookie 401</button>
+      <button class="err" type="button" data-bulk-delete="dead">Xóa TK chết thật</button>
+      <button class="err" type="button" data-bulk-delete="exhausted">Xóa TK hết token</button>
     </div>
   </div>
 
   <div class="card">
     <div class="row" style="margin-bottom:10px">
-      <input id="q" placeholder="Tìm email / ghi chú..." style="flex:1;min-width:180px" onkeydown="if(event.key==='Enter')loadAccounts(1)">
-      <select id="filter" onchange="loadAccounts(1)">
+      <input id="q" placeholder="Tìm email / ghi chú..." style="flex:1;min-width:180px">
+      <select id="filter">
         <option value="all">Tất cả</option>
         <option value="alive">Sẵn sàng</option>
         <option value="busy">Đang chạy</option>
@@ -177,7 +182,7 @@
         <option value="exhausted">Hết token</option>
         <option value="disabled">Đang tắt</option>
       </select>
-      <button onclick="loadAccounts(1)">Lọc</button>
+      <button id="btnFilterAccs" type="button">Lọc</button>
       <span id="pageInfo" style="font-size:12px;color:var(--dim)"></span>
     </div>
     <div class="tbl-wrap">
@@ -187,387 +192,12 @@
       </table>
     </div>
     <div class="row" style="margin-top:10px;justify-content:flex-end">
-      <button class="sec" onclick="loadAccounts(Math.max(1,curPage-1))">← Trước</button>
-      <button class="sec" onclick="loadAccounts(curPage+1)">Sau →</button>
+      <button id="btnPrevPage" class="sec" type="button">← Trước</button>
+      <button id="btnNextPage" class="sec" type="button">Sau →</button>
     </div>
   </div>
 </div>
 <div id="toast"></div>
-<script>
-let curPage = 1;
-const keyEl = document.getElementById('apiKey');
-keyEl.value = localStorage.getItem('muse_hub_key') || '';
-fetch('/api/hub/config').then(r=>r.json()).then(cfg=>{
-  if(cfg && cfg.hub_title){
-    document.getElementById('hubTitleTxt').textContent = cfg.hub_title;
-    document.title = cfg.hub_title + ' — ' + (cfg.hub_badge || 'Samsung Master');
-  }
-  if(cfg && cfg.hub_badge){
-    const b = document.getElementById('hubBadgeTxt');
-    b.textContent = cfg.hub_badge;
-    if(/#2|team\s*2|hub\s*2/i.test((cfg.hub_title||'') + ' ' + cfg.hub_badge)){
-      b.style.color = '#fbbf24'; b.style.borderColor = '#b45309'; b.style.background = 'rgba(245,158,11,.15)';
-    }
-  }
-}).catch(()=>{});
-function saveKey(){ localStorage.setItem('muse_hub_key', keyEl.value.trim()); toast('Đã lưu Key'); refreshAll(); }
-function hdrs(){ const k = keyEl.value.trim(); return k ? {'X-Hub-Key': k, 'Content-Type':'application/json'} : {'Content-Type':'application/json'}; }
-function toast(msg){ const t=document.getElementById('toast'); t.textContent=msg; t.style.display='block'; clearTimeout(t._tm); t._tm=setTimeout(()=>t.style.display='none',3000); }
-async function api(path, opt={}){
-  const r = await fetch(path, Object.assign({headers: hdrs()}, opt));
-  const d = await r.json().catch(()=>({}));
-  if(!r.ok) throw new Error(d.detail || d.error || ('HTTP ' + r.status));
-  return d;
-}
-function fmtSec(s){ if(!s||s<=0) return '-'; const h=Math.floor(s/3600), m=Math.floor((s%3600)/60); return h>0 ? `${h}h${m}p` : `${m}p${s%60}s`; }
-
-async function loadStatus(){
-  const d = await api('/api/hub/status');
-  document.getElementById('cfgSlots').value = String(d.max_slots_per_account || 1);
-  document.getElementById('cfgMode').value = d.account_dispatch_mode || 'even';
-  const cards = [
-    ['Tổng TK', d.total_accounts, '#e2e8f0'],
-    ['Sẵn sàng', d.alive_accounts, '#4ade80'],
-    ['Slots rảnh / Tổng', `${d.available_slots} / ${d.total_slots}`, '#38bdf8'],
-    ['Đang thuê', d.active_leases_count, '#a78bfa'],
-    ['Nghỉ cooldown', d.cooldown_accounts ?? 0, '#fbbf24'],
-    ['Hết cookie (401)', d.cookie_expired_accounts ?? 0, '#fb923c'],
-    ['Chết thật', d.dead_accounts ?? 0, '#f87171'],
-    ['Proxy Trung Tâm', d.hub_proxy_enabled ? `BẬT (${d.hub_proxy_count||0})` : `TẮT (${d.hub_proxy_count||0})`, d.hub_proxy_enabled ? '#34d399' : '#94a3b8'],
-  ];
-  document.getElementById('statsGrid').innerHTML = cards.map(([k,v,c]) =>
-    `<div class="stat"><div class="k">${k}</div><div class="v" style="color:${c}">${v}</div></div>`
-  ).join('');
-
-  const cls = Object.entries(d.connected_clients || {});
-  if (!cls.length) {
-    document.getElementById('clientsBox').textContent = 'Chưa có máy trạm nào kết nối.';
-  } else {
-    document.getElementById('clientsBox').innerHTML =
-      '<table><thead><tr><th>Máy trạm</th><th>IP</th><th>Lần cuối</th><th>Tổng thuê</th><th>OK / Lỗi</th></tr></thead><tbody>' +
-      cls.map(([id,c]) => `<tr><td><b>${id}</b></td><td>${c.ip||'-'}</td><td>${c.active_seconds_ago}s trước</td><td>${c.total_leases}</td><td><span style="color:#4ade80">${c.success_count}</span> / <span style="color:#f87171">${c.error_count}</span></td></tr>`).join('') +
-      '</tbody></table>';
-  }
-}
-
-async function loadAccounts(page=1){
-  curPage = page;
-  const q = encodeURIComponent(document.getElementById('q').value.trim());
-  const flt = encodeURIComponent(document.getElementById('filter').value);
-  const d = await api(`/admin/accounts?page=${page}&page_size=60&filter=${flt}&q=${q}`);
-  document.getElementById('pageInfo').textContent = `Trang ${d.page} · ${d.total} TK`;
-  document.getElementById('accBody').innerHTML = (d.accounts||[]).map(a => {
-    let badge = '<span class="pill p-ok">Sẵn sàng</span>';
-    if (!a.enabled) badge = '<span class="pill p-dim">Tắt</span>';
-    else if (a.lock_kind === 'cookie_expired') badge = '<span class="pill p-warn">Hết cookie 401</span>';
-    else if (a.muse_locked) badge = '<span class="pill p-err">Chết / Khóa</span>';
-    else if (a.cooldown_remaining > 0) badge = '<span class="pill p-warn">Nghỉ</span>';
-    else if (a.quota_exhausted) badge = '<span class="pill p-err">Hết token</span>';
-    return `<tr>
-      <td><b>${a.label}</b><div style="font-size:11px;color:var(--dim)">${a.id} · ${a.cookie_count} ck</div></td>
-      <td>${badge}</td>
-      <td><b>${a.success_count}</b> / ${a.use_count}${a.quality_rate!==null ? ` <span style="color:var(--dim)">(${a.quality_rate}%)</span>`:''}</td>
-      <td>${fmtSec(a.cooldown_remaining)} · slot ${a.busy_slots}</td>
-      <td style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${(a.note||'').replace(/"/g,'&quot;')}">${a.note||'-'}</td>
-      <td class="row">
-        <button class="sec" onclick="patchAcc('${a.id}',{enabled:${!a.enabled}})">${a.enabled?'Tắt':'Bật'}</button>
-        ${a.muse_locked ? `<button class="ok" onclick="patchAcc('${a.id}',{muse_locked:false,clear_cooldown:true})">Mở</button>` : ''}
-        <button class="err" onclick="delAcc('${a.id}')">Xóa</button>
-      </td>
-    </tr>`;
-  }).join('');
-}
-
-async function patchAcc(id, body){ await api(`/admin/accounts/${id}`, {method:'PATCH', body:JSON.stringify(body)}); toast('Đã cập nhật'); refreshAll(); }
-async function delAcc(id){ if(!confirm('Xóa tài khoản này?')) return; await api(`/admin/accounts/${id}`, {method:'DELETE'}); toast('Đã xóa'); refreshAll(); }
-async function clearQuality(){ const r=await api('/admin/accounts/clear-quality',{method:'POST'}); toast(`Đã gỡ phạt ${r.cleared} TK`); refreshAll(); }
-async function resetAll(){ if(!confirm('Reset toàn bộ TK về sẵn sàng?')) return; const r=await api('/admin/accounts/reset-all',{method:'POST'}); toast(`Đã reset ${r.reset_count} TK`); refreshAll(); }
-async function bulkEnable(flag){ const r=await api('/admin/accounts/bulk-enable',{method:'POST', body:JSON.stringify({enabled:flag})}); toast(`${flag?'Bật':'Tắt'} ${r.count} TK`); refreshAll(); }
-async function bulkDelete(mode){
-  const label = mode === 'dead' ? 'CHẾT THẬT (tự giữ lại toàn bộ TK chỉ hết hạn cookie 401)' : `nhóm '${mode}'`;
-  if(!confirm(`Xóa toàn bộ TK ${label}?`)) return;
-  const r=await api('/admin/accounts/bulk-delete',{method:'POST', body:JSON.stringify({mode})});
-  const keep = r.protected_cookie_expired ? ` · đã bảo vệ ${r.protected_cookie_expired} TK 401` : '';
-  toast(`Đã xóa ${r.deleted_count} TK${keep}`);
-  refreshAll();
-}
-function exportExpired(){
-  const k = encodeURIComponent(keyEl.value.trim());
-  window.open(`/admin/accounts/export-expired?key=${k}`, '_blank');
-}
-async function refreshExpired401(){
-  try{
-    const r = await api('/admin/accounts/refresh-expired',{method:'POST', body:JSON.stringify({threads:60, max_count:250})});
-    toast(r.message || 'Đã gửi lệnh lấy lại cookie 401');
-  }catch(e){
-    toast('Lỗi: ' + (e.message || e));
-  }
-}
-async function saveSettings(){
-  await api('/admin/settings',{method:'POST', body:JSON.stringify({max_jobs_per_account:+document.getElementById('cfgSlots').value, dispatch_mode:document.getElementById('cfgMode').value})});
-  toast('Đã lưu cấu hình Hub'); loadStatus();
-}
-async function importBatch(){
-  const txt = document.getElementById('batchTxt').value.trim();
-  if(!txt) return toast('Chưa dán danh sách cookie');
-  const r = await api('/api/hub/import',{method:'POST', body:JSON.stringify({batch:txt, enabled:true})});
-  document.getElementById('batchTxt').value = '';
-  toast(`Đã nhập ${r.added_count} TK`); refreshAll();
-}
-function exportAccs(fmt){
-  const k = encodeURIComponent(keyEl.value.trim());
-  window.open(`/api/hub/export?format=${fmt}&alive_only=false&key=${k}`, '_blank');
-}
-async function loadHubProxies(){
-  const d = await api('/admin/proxies');
-  const en = !!d.enabled;
-  const cnt = d.count || 0;
-  document.getElementById('hubProxyEnabled').checked = en;
-  document.getElementById('hubProxyTxt').value = (d.proxies || []).join('\n');
-  const b = document.getElementById('hubProxyBadge');
-  b.textContent = en ? `ĐANG BẬT · ${cnt} proxy` : `ĐANG TẮT · ${cnt} proxy`;
-  b.className = 'pill ' + (en && cnt > 0 ? 'p-ok' : 'p-dim');
-}
-async function saveHubProxies(){
-  const enabled = document.getElementById('hubProxyEnabled').checked;
-  const proxies = document.getElementById('hubProxyTxt').value;
-  const r = await api('/admin/proxies', {method:'POST', body:JSON.stringify({enabled, proxies})});
-  toast(`Đã lưu ${r.count} proxy (${r.enabled ? 'ĐANG BẬT' : 'ĐANG TẮT'})`);
-  await Promise.all([loadHubProxies(), loadStatus()]);
-}
-
-const remoteThreadDrafts = new Map();
-function escHtml(s){ return String(s==null?'':s).replace(/[&<>"']/g, m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m])); }
-function fmtTs(ts){ if(!ts) return '-'; const d=new Date(ts*1000); return d.toTimeString().slice(0,8); }
-function getNodeThreadVal(cid, fallback){
-  if (remoteThreadDrafts.has(cid)) return remoteThreadDrafts.get(cid);
-  const el = document.getElementById('rthr_' + cid);
-  if (el && el.value) return parseInt(el.value, 10) || fallback || 300;
-  return fallback || 300;
-}
-
-async function loadRemoteNodes(){
-  try {
-    const d = await api('/admin/remote/nodes');
-    const nodes = d.nodes || [];
-    const readyCnt = nodes.filter(n => n.remote_ready).length;
-    const badge = document.getElementById('remoteFleetBadge');
-    badge.textContent = `${readyCnt}/${nodes.length} máy sẵn sàng điều khiển`;
-    badge.className = 'pill ' + (readyCnt > 0 ? 'p-ok' : 'p-warn');
-
-    const box = document.getElementById('remoteNodesBox');
-    if (!nodes.length) {
-      box.textContent = 'Chưa có máy trạm nào kết nối Hub.';
-    } else {
-      const activeId = document.activeElement ? document.activeElement.id : '';
-      if (activeId && activeId.startsWith('rthr_')) return; // không ghi đè khi đang gõ số luồng
-      box.innerHTML = '<table><thead><tr><th>Máy trạm</th><th>Trạng thái</th><th>Hiệu suất / Tài nguyên</th><th>Luồng</th><th>Điều khiển nhanh</th></tr></thead><tbody>' +
-        nodes.map(n => {
-          const cid = n.client_id;
-          const u = n.ui_state || {};
-          const c = n.capacity || {};
-          const curThr = Number(u.threads) || Number(c.in_flight) || 300;
-          const thrVal = remoteThreadDrafts.has(cid) ? remoteThreadDrafts.get(cid) : curThr;
-          const stPill = !n.online
-            ? `<span class="pill p-dim">Offline (${n.last_seen_ago_s}s)</span>`
-            : (!n.remote_ready
-                ? `<span class="pill p-warn">Cần lên v1.3.16</span>`
-                : (u.running
-                    ? `<span class="pill p-ok">Đang chạy</span>`
-                    : `<span class="pill p-dim">Đang dừng</span>`));
-          const uiSub = n.remote_ready
-            ? `<div style="font-size:11px;color:var(--dim)">UI: ${n.ui_connected?'Kết nối':'Chưa mở'} · SP: ${u.completed||0}/${u.claimed_count||0} (lỗi ${u.failed||0})</div>`
-            : `<div style="font-size:11px;color:var(--dim)">Lease Hub: ${n.active_leases} · chạy update.bat 1 lần</div>`;
-          const pxTag = c.proxy_mode
-            ? (c.proxy_mode === 'local_vpn'
-                ? ` · <span style="color:#38bdf8">VPN riêng (${c.proxy_count||0})</span>`
-                : (c.proxy_mode === 'hub_proxy'
-                    ? ` · <span style="color:#34d399">Hub Proxy (${c.proxy_count||0})</span>`
-                    : ` · ${escHtml(c.proxy_mode)} (${c.proxy_count||0})`))
-            : '';
-          const ahOn = !!n.auto_heal_active;
-          const ahBtn = n.remote_ready
-            ? `<button class="${ahOn ? 'ok' : 'sec'}" title="Bật/tắt tự sửa lỗi cho máy này" onclick="toggleNodeAutoHeal('${escHtml(cid)}',${!ahOn})">🛡️ ${ahOn ? 'Heal:ON' : 'Heal:OFF'}</button>`
-            : '';
-          const saveWarn = (c.save_running >= 50) ? ` · <span style="color:#f87171">kẹt lưu ${c.save_running}</span>` : '';
-          const perf = n.remote_ready
-            ? `<b>${c.goodput_vpm ?? 0} vid/p</b> · ${c.in_flight ?? n.active_leases} luồng${pxTag}${saveWarn}<div style="font-size:11px;color:var(--dim)">CPU ${c.cpu_pct ?? '-'}% · RAM ${c.ram_available_gb ?? '-'}GB · FF ${c.ffmpeg_active ?? 0}/${c.ffmpeg_limit ?? '-'} · Đĩa ${c.disk_free_app_gb ?? '-'}GB</div>`
-            : `Lease: ${n.active_leases}`;
-          const dis = n.remote_ready ? '' : 'disabled style="opacity:.4;cursor:not-allowed"';
-          return `<tr>
-            <td><b>${escHtml(cid)}</b> <span class="badge">${escHtml(n.version || '?')}</span><div style="font-size:11px;color:var(--dim)">${escHtml(n.ip || '-')} · ${n.last_seen_ago_s}s trước</div></td>
-            <td>${stPill}${uiSub}</td>
-            <td>${perf}</td>
-            <td><input id="rthr_${escHtml(cid)}" type="number" min="1" max="1500" value="${thrVal}" oninput="remoteThreadDrafts.set('${escHtml(cid)}', parseInt(this.value,10)||100)" style="width:74px;padding:5px 7px"></td>
-            <td class="row" style="gap:5px">
-              ${ahBtn}
-              <button class="sec" ${dis} onclick="sendFleetCmd('${escHtml(cid)}','load_products')">📥 Tải SP</button>
-              <button class="ok" ${dis} onclick="sendFleetCmd('${escHtml(cid)}','start_batch')">▶ Chạy</button>
-              <button class="warn" ${dis} onclick="sendFleetCmd('${escHtml(cid)}','stop_batch')">⏹ Dừng</button>
-              <button class="err" ${dis} onclick="sendFleetCmd('${escHtml(cid)}','stop_batch',{force:true})">⚡ Gấp</button>
-              <button class="sec" ${dis} onclick="sendFleetCmd('${escHtml(cid)}','set_threads')">⚙ Luồng</button>
-              <button class="sec" ${dis} onclick="sendFleetCmd('${escHtml(cid)}','reconnect_vpn')">🔌 VPN</button>
-              <button class="sec" ${dis} onclick="sendFleetCmd('${escHtml(cid)}','cleanup_disk')">🧹 Đĩa</button>
-              <button class="sec" ${dis} onclick="sendFleetCmd('${escHtml(cid)}','restart_app')">🔄 Restart</button>
-              <button ${dis} onclick="sendFleetCmd('${escHtml(cid)}','upgrade_and_restart')">⬆ Update</button>
-              <button class="err" ${dis} onclick="sendFleetCmd('${escHtml(cid)}','shutdown_app')">⏻</button>
-            </td>
-          </tr>`;
-        }).join('') + '</tbody></table>';
-    }
-
-    const logBox = document.getElementById('remoteLogBox');
-    const logs = d.recent_results || [];
-    if (logs.length) {
-      logBox.style.display = 'block';
-      logBox.innerHTML = logs.slice(0, 8).map(r => {
-        const col = r.ok ? '#4ade80' : '#f87171';
-        return `<div>[${fmtTs(r.acked_at)}] <b>${escHtml(r.client_id)}</b> · ${escHtml(r.action)} · <span style="color:${col}">${r.ok?'OK':'LỖI'}</span> — ${escHtml(r.message||'-')}</div>`;
-      }).join('');
-    }
-  } catch (e) {
-    document.getElementById('remoteNodesBox').textContent = 'Lỗi tải trạng thái máy trạm: ' + e.message;
-  }
-}
-
-async function sendFleetCmd(cid, action, extra={}){
-  if (action === 'shutdown_app' && !confirm(`Tắt hẳn MuseAI trên ${cid}? (Cần mở lại thủ công hoặc qua SSH)`)) return;
-  if (action === 'upgrade_and_restart' && cid === 'ALL' && !confirm('Cập nhật GitHub và khởi động lại TẤT CẢ máy trạm đang online?')) return;
-  const autoRestart = !!document.getElementById('remoteAutoStartChk')?.checked;
-  const thr = cid === 'ALL' ? undefined : getNodeThreadVal(cid, 300);
-  const body = { client_id: cid, action, params: Object.assign({}, extra), wait_ms: 12000 };
-  if (action === 'start_batch') {
-    body.params.auto_load = true;
-    body.params.skip_check_clips = true;
-    if (thr) body.params.threads = thr;
-  } else if (action === 'set_threads' && thr) {
-    body.params.threads = thr;
-  } else if (action === 'restart_app' || action === 'upgrade_and_restart') {
-    body.wait_ms = action === 'upgrade_and_restart' ? 16000 : 8000;
-    if (autoRestart) {
-      body.auto_start = { auto_load: true, skip_check_clips: true };
-      if (thr) body.auto_start.threads = thr;
-    }
-  }
-  toast(`Đang gửi lệnh ${action} → ${cid}...`);
-  try {
-    const r = await api('/admin/remote/command', {method:'POST', body:JSON.stringify(body)});
-    const ackVals = Object.values(r.acks || {});
-    if (ackVals.length) {
-      toast(ackVals.map(a => `${a.client_id}: ${a.message || (a.ok?'OK':'Lỗi')}`).join(' | '));
-    } else {
-      toast(`Đã gửi lệnh ${action} tới ${(r.targets||[cid]).join(', ')}`);
-    }
-    setTimeout(() => { loadRemoteNodes().catch(()=>{}); loadStatus().catch(()=>{}); }, 1200);
-  } catch (e) {
-    toast('Lỗi: ' + e.message);
-  }
-}
-
-async function loadAutoHeal(){
-  try {
-    const d = await api('/admin/autoheal');
-    const c = d.config || {};
-    const act = document.activeElement ? document.activeElement.id : '';
-    document.getElementById('ahEnabled').checked = !!c.enabled;
-    if (act !== 'ahChatId') document.getElementById('ahChatId').value = c.telegram_chat_id || '';
-    if (act !== 'ahMinAlive') document.getElementById('ahMinAlive').value = c.min_alive_accounts ?? 120;
-    if (act !== 'ahZeroMin') document.getElementById('ahZeroMin').value = c.zero_vpm_minutes ?? 6;
-    if (act !== 'ahMaxRst') document.getElementById('ahMaxRst').value = c.max_restarts_per_hour ?? 2;
-    if (act !== 'ahMinDisk') document.getElementById('ahMinDisk').value = c.min_disk_gb ?? 3;
-    if (c.telegram_bot_token_set) {
-      document.getElementById('ahBotToken').placeholder = `Đã lưu Bot (${c.telegram_bot_token_masked}) — nhập mới để đổi`;
-    }
-    if (c.bark_key_set) {
-      document.getElementById('ahBarkKey').placeholder = `Đã lưu Bark Key (${c.bark_key_masked}) — nhập mới để đổi`;
-    }
-    if (act !== 'ahBarkSound' && c.bark_sound) {
-      const sel = document.getElementById('ahBarkSound');
-      if (sel) sel.value = c.bark_sound;
-    }
-    const b = document.getElementById('ahBadge');
-    const tgSt = c.telegram_chat_id ? 'TG: OK' : (c.telegram_bot_token_set ? 'TG: chờ /start' : 'TG: chưa cài');
-    const barkSt = c.bark_key_set ? 'Bark: 🚨 BẬT' : 'Bark: chưa cài';
-    b.textContent = (c.enabled ? 'ĐANG BẬT' : 'ĐANG TẮT') + ' · ' + tgSt + ' · ' + barkSt;
-    b.className = 'pill ' + (c.enabled ? ((c.telegram_chat_id || c.bark_key_set) ? 'p-ok' : 'p-warn') : 'p-dim');
-
-    const box = document.getElementById('ahLogBox');
-    const logs = d.logs || [];
-    if (!logs.length) {
-      box.textContent = 'Chưa có sự kiện Auto-Heal nào.';
-    } else {
-      box.innerHTML = logs.slice(0, 15).map(l =>
-        `<div>[${fmtTs(l.ts)}] <b>${escHtml(l.client_id)}</b> · <span style="color:#fbbf24">${escHtml(l.rule)}</span> → <b>${escHtml(l.action)}</b> ${l.bark_sent?'🚨':''}${l.tg_sent?'📨':''} — ${escHtml(l.message)}</div>`
-      ).join('');
-    }
-  } catch (_) {}
-}
-
-async function saveAutoHealCfg(){
-  const body = {
-    enabled: document.getElementById('ahEnabled').checked,
-    telegram_chat_id: document.getElementById('ahChatId').value.trim(),
-    min_alive_accounts: +document.getElementById('ahMinAlive').value || 120,
-    zero_vpm_minutes: +document.getElementById('ahZeroMin').value || 6,
-    max_restarts_per_hour: +document.getElementById('ahMaxRst').value || 2,
-    min_disk_gb: +document.getElementById('ahMinDisk').value || 3,
-  };
-  const tok = document.getElementById('ahBotToken').value.trim();
-  if (tok) body.telegram_bot_token = tok;
-  const barkKey = document.getElementById('ahBarkKey').value.trim();
-  if (barkKey) body.bark_key = barkKey;
-  const barkSound = document.getElementById('ahBarkSound')?.value;
-  if (barkSound) body.bark_sound = barkSound;
-  await api('/admin/autoheal/config', {method:'POST', body:JSON.stringify(body)});
-  document.getElementById('ahBotToken').value = '';
-  document.getElementById('ahBarkKey').value = '';
-  toast('Đã lưu cấu hình Auto-Heal (Telegram + Bark)');
-  await Promise.all([loadAutoHeal(), loadRemoteNodes()]);
-}
-
-async function toggleNodeAutoHeal(cid, on){
-  await api('/admin/autoheal/config', {method:'POST', body:JSON.stringify({node_toggle:{client_id:cid, enabled:on}})});
-  toast(`Auto-Heal ${cid}: ${on ? 'BẬT' : 'TẮT'}`);
-  await Promise.all([loadRemoteNodes(), loadAutoHeal()]);
-}
-
-async function testAutoHealTg(discover){
-  const body = { discover: !!discover };
-  const tok = document.getElementById('ahBotToken').value.trim();
-  const cid = document.getElementById('ahChatId').value.trim();
-  if (tok) body.telegram_bot_token = tok;
-  if (cid && !discover) body.telegram_chat_id = cid;
-  try {
-    const r = await api('/admin/autoheal/test-telegram', {method:'POST', body:JSON.stringify(body)});
-    toast(`Telegram OK! Chat ID: ${r.chat_id}`);
-    await loadAutoHeal();
-  } catch (e) {
-    toast(e.message);
-  }
-}
-
-async function testAutoHealBark(critical){
-  const body = { critical: critical !== false };
-  const bk = document.getElementById('ahBarkKey').value.trim();
-  const bs = document.getElementById('ahBarkSound')?.value;
-  if (bk) body.bark_key = bk;
-  if (bs) body.bark_sound = bs;
-  try {
-    const r = await api('/admin/autoheal/test-bark', {method:'POST', body:JSON.stringify(body)});
-    document.getElementById('ahBarkKey').value = '';
-    toast(`🚨 Đã bắn báo động Bark (${r.sound}) tới iPhone!`);
-    await loadAutoHeal();
-  } catch (e) {
-    toast(e.message);
-  }
-}
-
-async function refreshAll(){
-  try { await Promise.all([loadStatus(), loadRemoteNodes(), loadAutoHeal(), loadAccounts(curPage), loadHubProxies()]); }
-  catch(e){ toast(e.message); }
-}
-refreshAll();
-setInterval(() => { loadStatus().catch(()=>{}); loadRemoteNodes().catch(()=>{}); loadAutoHeal().catch(()=>{}); }, 5000);
-</script>
+<script src="/admin/app.js" defer></script>
 </body>
 </html>

@@ -114,22 +114,40 @@ _RE_HET = re.compile(
     r"(?:额度|配额|限额)[^\n]{0,20}(?:已用完|耗尽|未恢复|没恢复|还没恢复|恢复后)|"
     r"(?:用完|耗尽|达到)[^\n]{0,25}(?:视频|生成)[^\n]{0,15}(?:额度|配额|上限|限制)|"
     r"每日[^\n]{0,20}(?:视频|配额|额度)[^\n]{0,20}(?:用完|耗尽|上限|限制)|"
-    r"24\s*小时[^\n]{0,25}(?:视频|配额|额度|限额)[^\n]{0,20}(?:用完|耗尽|上限|限制|未恢复|没恢复)|"
+    r"(?:24\s*小时|7\s*天|每周|本周)[^\n]{0,25}(?:视频|配额|额度|限额)[^\n]{0,20}(?:用完|耗尽|上限|限制|未恢复|没恢复|达到)|"
     r"次数.{0,6}(?:用完|用尽)|触达\s*429\s*限流|"
     r"429[^\n]{0,20}(?:限流|额度|配额|quota|limit|giới hạn|hạn mức)|"
     r"đã\s*hết\s*mức\s*sử\s*dụng|out\s*of\s*usage|"
     r"hết\s*(?:hạn\s*mức|hạn\s*ngạch|giới\s*hạn|mức\s*sử\s*dụng|quota|lượt\s*(?:tạo|video))|"
-    r"(?:đạt|chạm|vượt|hết|lỗi|báo)\s*giới\s*hạn\s*(?:(?:tạo\s*)?video|24\s*giờ|24h|hàng\s*ngày)|"
-    r"giới\s*hạn\s*(?:tạo\s*)?video\s*(?:trong\s*)?(?:24\s*(?:giờ|h)|hàng\s*ngày|trong\s*ngày|hôm\s*nay)|"
-    r"(?:hạn\s*mức|hạn\s*ngạch|giới\s*hạn|quota)[^\n]{0,55}(?:đã\s*hết|vẫn\s*đang\s*hết|đang\s*hết|cạn\s*kiệt|chưa\s*khôi\s*phục|vượt\s*quá)|"
-    r"trong\s*24\s*giờ\s*qua[^\n]{0,30}(?:đã\s*hết|đang\s*hết)|"
+    r"(?:đạt|chạm|vượt|hết|lỗi|báo|do|chặn\s*bởi)[^\n]{0,25}(?:giới\s*hạn|hạn\s*mức|hạn\s*ngạch)\s*(?:(?:tạo\s*)?video|sử\s*dụng|24\s*giờ|24h|hàng\s*ngày|7\s*ngày|hàng\s*tuần|theo\s*tuần)|"
+    r"giới\s*hạn\s*(?:tạo\s*video|video|sử\s*dụng)?\s*(?:trong\s*|của\s*)?(?:24\s*(?:giờ|h)|hàng\s*ngày|trong\s*ngày|ngày|hôm\s*nay|7\s*ngày|hàng\s*tuần|theo\s*tuần|tuần)|"
+    r"(?:hạn\s*mức|hạn\s*ngạch|giới\s*hạn|quota)[^\n]{0,65}(?:đã\s*hết|vẫn\s*đang\s*(?:hết|đóng|áp\s*dụng|chặn|chạm)|đang\s*(?:hết|đóng|áp\s*dụng|chặn|chạm)|cạn\s*kiệt|chưa\s*khôi\s*phục|chưa\s*mở\s*lại|vượt\s*quá|bị\s*chặn|đã\s*đạt|vừa\s*chạm|sẽ\s*reset|có\s*thể\s*đã\s*reset)|"
+    r"(?:trong\s*|của\s*)?(?:24\s*giờ|7\s*ngày)\s*(?:qua|gần\s*nhất)?[^\n]{0,35}(?:đã\s*(?:hết|đạt|chạm)|đang\s*(?:hết|chạm|chặn)|bị\s*chặn|vẫn\s*đang\s*(?:chặn|chạm))|"
+    r"dung\s*lượng\s*tạo\s*video[^\n]{0,35}(?:đang\s*cạn|đã\s*cạn|cạn|hết)|"
+    r"(?:đã\s*(?:xếp|lưu|thêm|ghi)[^\n]{0,100}(?:vào\s*|cuối\s*|trong\s*)?hàng\s*(?:chờ|đợi)|trong\s*hàng\s*(?:chờ|đợi)\s*(?:ở\s*)?(?:vị\s*trí|mục)|vào\s*hàng\s*(?:chờ|đợi),?\s*chưa\s*tạo\s*video|xếp\s*thứ\s*\d+\s*trong\s*hàng\s*(?:chờ|đợi))|"
     r"daily_budget_exhausted|video_daily_budget_exhausted|video\s*budget|"
-    r"(?:24-hour|daily)\s+video\s+(?:generation\s+)?(?:limit|quota)|"
-    r"video\s+limit[^\n]{0,35}(?:reached|exhausted|đã\s*đạt|đạt|hết|chạm)|generation\s+limit\s+reached|"
+    r"(?:24-hour|daily|7-day|7\s*days?|last\s*7\s*days?|past\s*7\s*days?|weekly)\s*(?:\([^)]{0,20}\)\s*)?(?:video[\s-]+|usage\s+)?(?:generation\s+)?(?:limit|quota|cap)|"
+    r"weekly\s+usage\s+is\s+at\s+100%|"
+    r"(?:video[\s-]+|usage\s+)?(?:generation\s+)?(?:limit|quota)\s*(?:\([^)]{0,20}\)\s*)?(?:for\s+the\s+|in\s+the\s+|over\s+the\s+|is\s+still\s+in\s+effect)?(?:(?:last|past)\s+7\s*days?|7-day|7\s*days?)|"
+    r"limit\s+for\s+the\s+(?:last|past)\s+7\s*days?|"
+    r"video[\s-]+(?:generation\s+)?limit[^\n]{0,65}(?:reached|exhausted|blocked|hit|naabot|confirmed|7-day|7\s*days?|7\s*araw|đã\s*đạt|đạt|hết|chạm|đang\s*đóng|đang\s*áp\s*dụng)|generation\s+limit\s+reached|after\s+the\s+limit\s+resets|"
+    r"over\s+(?:its|your|the)\s+7-day\s+(?:video[\s-]+)?limit|"
     r"quota\s+(?:is\s+)?(?:exhausted|maxed|reached|used up)|out\s+of\s+credits|token\s+limit|"
+    r"(?:saved\s+and\s+queued|queued\s+this\s+one|queued\s+(?:as\s+)?#\d+|^queued,\s|in\s+the\s+(?:pending|missing|retry)\s+queue|joins\s+your\s+retry\s+queue|to\s+your\s+product-video\s+queue|undelivered\s+(?:product\s+)?videos?\s+ahead|retry\s+the\s+queue\s+in\s+order\s+when\s+the\s+limit)|"
+    r"(?:queued|added[^\n]{0,40}queue)\s*(?:for|to)\s*retry[^\n]{0,80}(?:limit|quota|reset|capacity)|"
     r"Scheduled task[\s\S]{0,120}(?:视频|额度|配额|video|quota|tomorrow|will finish|will generate)",
     re.I,
 )
+
+_RE_HET_TUAN = re.compile(
+    r"7\s*(?:ngày|days?|day|araw|天)|7-day|hàng\s*tuần|theo\s*tuần|weekly|每周|本周|last\s*7\s*days?|past\s*7\s*days?|nakaraang\s*7\s*araw",
+    re.I,
+)
+
+
+def la_han_muc_tuan(txt: str) -> bool:
+    s = re.sub(r"[*_`]+", "", txt or "")
+    return bool(_RE_HET_TUAN.search(s))
 
 _RE_VUNG = re.compile(
     r"区域暂不支持|地区.{0,6}不支持|区域不可用|地区不可用|国家或地区不可用|"
@@ -169,7 +187,7 @@ _RE_DANG_TAO = re.compile(
 
 
 def phan_loai_van_ban(txt: str) -> str:
-    s = txt or ""
+    s = re.sub(r"[*_`]+", "", txt or "")
     if _RE_HET.search(s):
         return "het_han_muc"
     if _RE_VUNG.search(s):

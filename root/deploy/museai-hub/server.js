@@ -23,6 +23,7 @@ const { Pool } = require('pg');
 const PORT = parseInt(process.env.MUSE_HUB_PORT || '18610', 10) || 18610;
 const HUB_API_KEY = String(process.env.MUSE2API_KEY || process.env.MUSE_HUB_KEY || 'm2a_museai_video_studio_2026').trim();
 const ADMIN_KEY = String(process.env.MUSE2API_ADMIN_KEY || process.env.PHONESIGN_SECRET || 'ThinAPTM').trim();
+const READONLY_KEY = String(process.env.MUSE2API_READONLY_KEY || '').trim();
 const SHOPEE_API_KEY = String(process.env.SHOPEE_API_KEY || 'shopee_secret_2026').trim();
 const PUBLIC_BASE = String(process.env.MUSE2API_PUBLIC_BASE || 'https://hub.aptm.io.vn').replace(/\/$/, '');
 const HUB_TITLE = String(process.env.MUSE_HUB_TITLE || 'MuseAI Account Hub').trim();
@@ -36,15 +37,41 @@ const PG_PASSWORD = process.env.PGPASSWORD || 'postgres123';
 const HUB_DB_NAME = process.env.MUSE_HUB_DB || 'museai_hub';
 const SHOPEE_DB_NAME = process.env.SHOPEE_DB_NAME || 'shopee_db';
 
+const SESSION_COOKIE_NAME = 'muse_hub_session';
+const SESSION_TTL_SEC = 30 * 86400;
+const SESSION_SECRET = crypto
+  .createHash('sha256')
+  .update(`museai-hub-session-v1:${ADMIN_KEY}:${HUB_API_KEY}:${HUB_DB_NAME}`)
+  .digest();
+const BARK_ALLOWED_HOST = 'api.day.app';
+const BARK_ALLOWED_SOUNDS = new Set([
+  'alarm', 'anticipate', 'bell', 'birdsong', 'bloom', 'calypso', 'chime',
+  'choo', 'descent', 'electronic', 'fanfare', 'glass', 'gotosleep',
+  'healthnotification', 'horn', 'ladder', 'mailsent', 'minuet',
+  'multiwayinvitation', 'newmail', 'newsflash', 'noir', 'paymentsuccess',
+  'shake', 'sherwoodforest', 'silence', 'spell', 'suspense', 'telegraph',
+  'tiptoes', 'typewriters', 'update',
+]);
+
 const ESSENTIAL_COOKIES = ['hatch_sess', 'hatch_gw', 'hatch_vml', 'hatch_native_auth_device'];
 const VML_TTL = 2 * 86400;
 const STUCK_COOLDOWN_AFTER = 2;
 const STUCK_COOLDOWN_SECONDS = Math.max(60, parseInt(process.env.MUSE2API_STUCK_COOLDOWN_MIN || '60', 10) * 60);
-const QUOTA_COOLDOWN_TIERS = String(process.env.MUSE2API_QUOTA_COOLDOWN_HOURS || '2,4,6')
+const QUOTA_COOLDOWN_TIERS = String(process.env.MUSE2API_QUOTA_COOLDOWN_HOURS || '6,12,24')
   .split(',')
   .map((s) => Math.max(300, Math.round(parseFloat(s.trim()) * 3600)))
   .filter((n) => Number.isFinite(n) && n > 0);
-if (QUOTA_COOLDOWN_TIERS.length === 0) QUOTA_COOLDOWN_TIERS.push(7200, 14400, 21600);
+if (QUOTA_COOLDOWN_TIERS.length === 0) QUOTA_COOLDOWN_TIERS.push(21600, 43200, 86400);
+
+const UNREACHABLE_OTP_DOMAINS = String(
+  process.env.MUSE2API_SKIP_REFRESH_DOMAINS !== undefined
+    ? process.env.MUSE2API_SKIP_REFRESH_DOMAINS
+    : '@monteam.net'
+)
+  .split(',')
+  .map((s) => s.trim().toLowerCase())
+  .filter(Boolean)
+  .map((s) => (s.startsWith('@') ? s : `@${s}`));
 
 const QUALITY_WINDOW = 12;
 const QUALITY_MIN_SAMPLES = 6;
@@ -212,16 +239,43 @@ function isTailscaleIp(ip) {
   return second >= 64 && second <= 127;
 }
 
+function isLocalProxySocket(req) {
+  const directIp = String(req.socket?.remoteAddress || '').replace(/^::ffff:/, '');
+  return directIp === '127.0.0.1' || directIp === '::1';
+}
+
 function isProxiedRequest(req) {
   return Boolean(req.headers['cf-connecting-ip'] || req.headers['cf-ray'] || req.headers['x-forwarded-for']);
 }
 
 function getRealClientIp(req) {
-  const cfIp = String(req.headers['cf-connecting-ip'] || '').trim();
-  if (cfIp) return cfIp;
-  const xff = String(req.headers['x-forwarded-for'] || '').trim();
-  if (xff) return xff.split(',')[0].trim();
-  return String(req.socket?.remoteAddress || 'unknown').replace(/^::ffff:/, '');
+  const directIp = String(req.socket?.remoteAddress || 'unknown').replace(/^::ffff:/, '');
+  // Only trust reverse-proxy IP headers when the TCP socket actually comes from local cloudflared/proxy
+  if (directIp === '127.0.0.1' || directIp === '::1') {
+    const cfIp = String(req.headers['cf-connecting-ip'] || '').trim();
+    if (cfIp) return cfIp.slice(0, 64);
+    const xff = String(req.headers['x-forwarded-for'] || '').trim();
+    if (xff) return xff.split(',')[0].trim().slice(0, 64);
+  }
+  return directIp.slice(0, 64);
+}
+
+function sanitizeClientId(raw) {
+  const cleaned = String(raw || '').trim().replace(/[^A-Za-z0-9._-]/g, '').slice(0, 64);
+  return cleaned;
+}
+
+function isPrivateIpv4(ip) {
+  const parts = String(ip || '').trim().split('.').map((n) => parseInt(n, 10));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+  const [a, b] = parts;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT / Tailscale
+  if (a >= 224) return true; // multicast / reserved
+  return false;
 }
 
 function timingSafeEquals(a, b) {
@@ -230,6 +284,120 @@ function timingSafeEquals(a, b) {
   const bb = Buffer.from(String(b), 'utf8');
   if (ba.length !== bb.length) return false;
   return crypto.timingSafeEqual(ba, bb);
+}
+
+function parseCookies(req) {
+  const hdr = String(req.headers.cookie || '');
+  const out = {};
+  if (!hdr) return out;
+  for (const part of hdr.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const k = part.slice(0, idx).trim();
+    const v = part.slice(idx + 1).trim();
+    if (k) {
+      try {
+        out[k] = decodeURIComponent(v);
+      } catch (_) {
+        out[k] = v;
+      }
+    }
+  }
+  return out;
+}
+
+function signSessionToken(role = 'admin', ttlSec = SESSION_TTL_SEC) {
+  const exp = Math.floor(Date.now() / 1000) + ttlSec;
+  const nonce = crypto.randomBytes(12).toString('hex');
+  const payload = Buffer.from(JSON.stringify({ r: role, e: exp, n: nonce }), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifySessionToken(token) {
+  const s = String(token || '').trim();
+  const dot = s.indexOf('.');
+  if (dot <= 0 || dot >= s.length - 1) return null;
+  const payload = s.slice(0, dot);
+  const sig = s.slice(dot + 1);
+  const expected = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('base64url');
+  if (!timingSafeEquals(sig, expected)) return null;
+  try {
+    const obj = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+    if (!obj || typeof obj !== 'object') return null;
+    if (!obj.e || obj.e < Math.floor(Date.now() / 1000)) return null;
+    if (obj.r !== 'admin' && obj.r !== 'readonly') return null;
+    return obj;
+  } catch (_) {
+    return null;
+  }
+}
+
+function getSessionFromReq(req) {
+  const cks = parseCookies(req);
+  return verifySessionToken(cks[SESSION_COOKIE_NAME]);
+}
+
+function isHttpsReq(req) {
+  if (req.secure) return true;
+  const proto = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
+  if (proto.includes('https')) return true;
+  if (req.headers['cf-visitor'] && String(req.headers['cf-visitor']).includes('https')) return true;
+  if (req.headers['cf-connecting-ip'] || req.headers['cf-ray']) return true;
+  return false;
+}
+
+function setSessionCookie(req, res, token, maxAgeSec = SESSION_TTL_SEC) {
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Strict',
+    `Max-Age=${maxAgeSec}`,
+  ];
+  if (isHttpsReq(req)) parts.push('Secure');
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function clearSessionCookie(req, res) {
+  const parts = [
+    `${SESSION_COOKIE_NAME}=`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Strict',
+    'Max-Age=0',
+  ];
+  if (isHttpsReq(req)) parts.push('Secure');
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+// Per-IP sliding-window brute-force protection for auth failures
+const AUTH_RATE_WINDOW_SEC = 15 * 60;
+const AUTH_MAX_FAILURES = 10;
+const authFailuresByIp = new Map(); // ip -> number[]
+
+function checkAuthRateLimit(ip) {
+  const now = nowSec();
+  const arr = (authFailuresByIp.get(ip) || []).filter((ts) => now - ts < AUTH_RATE_WINDOW_SEC);
+  if (arr.length === 0) authFailuresByIp.delete(ip);
+  else authFailuresByIp.set(ip, arr);
+  return arr.length < AUTH_MAX_FAILURES;
+}
+
+function recordAuthFailure(ip) {
+  const now = nowSec();
+  const arr = (authFailuresByIp.get(ip) || []).filter((ts) => now - ts < AUTH_RATE_WINDOW_SEC);
+  arr.push(now);
+  authFailuresByIp.set(ip, arr);
+  if (authFailuresByIp.size > 5000) {
+    for (const [k, v] of authFailuresByIp.entries()) {
+      if (!v.length || now - v[v.length - 1] >= AUTH_RATE_WINDOW_SEC) authFailuresByIp.delete(k);
+    }
+  }
+}
+
+function clearAuthFailures(ip) {
+  authFailuresByIp.delete(ip);
 }
 
 // ==================== IN-MEMORY STATE + PG SYNC ====================
@@ -615,9 +783,8 @@ function qualityRate(aid) {
 function effectiveLimit(aid, baseLimit, now = nowSec()) {
   const { rate } = qualityRate(aid);
   if (rate === null || rate >= 0.5) return baseLimit;
-  if (rate >= 0.15) return Math.min(baseLimit, 1);
-  if (now - (state.outcomeTs.get(aid) || 0) >= QUALITY_PROBE_AFTER) return Math.min(baseLimit, 1);
-  return 0;
+  // Never freeze healthy accounts to 0 slots during Muse peak congestion; cap to 1 slot and let smart scoring deprioritize.
+  return Math.min(baseLimit, 1);
 }
 
 function isAccountHealthy(acc, now = nowSec(), skipExhausted = null) {
@@ -662,10 +829,13 @@ function recordVmOk(aid, durationS) {
   state.lastFailTs.delete(aid);
 }
 
-function recordQuotaExhausted(aid) {
+function recordQuotaExhausted(aid, isWeekly = false) {
   const n = (state.quotaStreak.get(aid) || 0) + 1;
   state.quotaStreak.set(aid, n);
-  const sec = QUOTA_COOLDOWN_TIERS[Math.min(n - 1, QUOTA_COOLDOWN_TIERS.length - 1)];
+  const effectiveIdx = isWeekly
+    ? Math.min(Math.max(n, 2) - 1, QUOTA_COOLDOWN_TIERS.length - 1)
+    : Math.min(n - 1, QUOTA_COOLDOWN_TIERS.length - 1);
+  const sec = QUOTA_COOLDOWN_TIERS[effectiveIdx];
   const until = nowSec() + sec;
   state.cooldownUntil.set(aid, Math.max(state.cooldownUntil.get(aid) || 0, until));
   markDirty(aid);
@@ -707,14 +877,16 @@ function purgeRuntime(aid) {
 }
 
 function registerClientActivity(clientId, ip, taskType = '') {
-  if (!clientId) return;
+  const safeCid = sanitizeClientId(clientId);
+  if (!safeCid) return;
+  const safeIp = String(ip || '').trim().replace(/[^0-9a-fA-F:.,-]/g, '').slice(0, 64);
   const now = nowSec();
-  const isTs = isTailscaleIp(ip);
-  let c = state.clients.get(clientId);
+  const isTs = isTailscaleIp(safeIp);
+  let c = state.clients.get(safeCid);
   if (!c) {
     c = {
-      client_id: clientId,
-      ip,
+      client_id: safeCid,
+      ip: safeIp,
       first_seen: now,
       last_seen: now,
       total_leases: 0,
@@ -723,10 +895,10 @@ function registerClientActivity(clientId, ip, taskType = '') {
       last_task_type: taskType,
       is_tailscale: isTs,
     };
-    state.clients.set(clientId, c);
+    state.clients.set(safeCid, c);
   } else {
     c.last_seen = now;
-    if (ip) c.ip = ip;
+    if (safeIp) c.ip = safeIp;
     c.is_tailscale = isTs;
     if (taskType) c.last_task_type = taskType;
   }
@@ -831,6 +1003,22 @@ function applyAccountFeedback(aid, clientId, fb) {
   ];
   const isNetworkFb = Boolean(fb.network_error) || netNeedles.some((k) => errLow.includes(k));
 
+  const errNorm = errMsg.replace(/[*_`]+/g, '');
+  const errNormLow = errNorm.toLowerCase();
+  const isTextOnlyFb = errNormLow.includes('chỉ phản hồi văn bản') || errNormLow.includes('chỉ trả văn bản');
+  const isTimeoutFb = Boolean(fb.timeout_fail) || errNormLow.includes('hết thời gian chờ');
+  const isWeeklyQuotaText =
+    /(?:7\s*(?:ngày|days?|day|araw|天)|7-day|hàng\s*tuần|theo\s*tuần|weekly|每周|本周)/i.test(errNorm) &&
+    /(?:giới\s*hạn|hạn\s*mức|hạn\s*ngạch|limit|quota|usage|chặn|hết|đạt|chạm|cạn|queued|hàng\s*(?:chờ|đợi)|100%)/i.test(errNorm);
+  const isQueuedLimitText =
+    /(?:dung\s*lượng\s*tạo\s*video[^\n]{0,30}cạn|(?:vào|trong|cuối)\s*hàng\s*(?:chờ|đợi)[^\n]{0,60}(?:vị\s*trí|mục|chưa\s*tạo|giới\s*hạn|hạn\s*mức|7\s*ngày|tuần)|(?:pending|missing|retry)\s+queue|saved\s+and\s+queued|queued\s+(?:as\s+)?#\d+)/i.test(errNorm);
+  const isQuotaFb =
+    Boolean(fb.quota_exhausted) ||
+    status === 'quota_exhausted' ||
+    isWeeklyQuotaText ||
+    isQueuedLimitText ||
+    (!isIp429 && ['hết hạn ngạch', 'hết hạn mức', 'video_daily_budget', 'daily_budget', 'giới hạn tạo video', 'giới hạn video'].some((k) => errNormLow.includes(k)));
+
   if (fb.vm_ok) {
     acc.ok = true;
     acc.last_keepalive = nowInt();
@@ -839,7 +1027,7 @@ function applyAccountFeedback(aid, clientId, fb) {
     acc.note = errMsg.includes('Noise OK') ? `${prefix}${errMsg}`.slice(0, 300) : 'Phiên hợp lệ · Sẵn sàng';
     recordVmOk(aid, fb.duration_s);
     markDirty(aid);
-  } else if (!isIp429 && !isNetworkFb && fb.outcome_ok !== undefined && fb.outcome_ok !== null) {
+  } else if (!isIp429 && !isNetworkFb && !isQuotaFb && !isTextOnlyFb && !isTimeoutFb && fb.outcome_ok !== undefined && fb.outcome_ok !== null) {
     recordOutcome(aid, Boolean(fb.outcome_ok));
   }
 
@@ -847,13 +1035,8 @@ function applyAccountFeedback(aid, clientId, fb) {
   if (fb.attach_fail) state.attachStreak.set(aid, (state.attachStreak.get(aid) || 0) + 1);
   if (fb.timeout_fail) recordTimeout(aid);
 
-  const isQuotaFb =
-    Boolean(fb.quota_exhausted) ||
-    status === 'quota_exhausted' ||
-    (!isIp429 && ['hết hạn ngạch', 'hết hạn mức', 'video_daily_budget', 'daily_budget'].some((k) => errLow.includes(k)));
-
   if (isQuotaFb) {
-    recordQuotaExhausted(aid);
+    recordQuotaExhausted(aid, isWeeklyQuotaText);
   } else if (fb.cooldown_seconds) {
     const cd = Number(fb.cooldown_seconds);
     if (Number.isFinite(cd) && cd > 0) {
@@ -998,6 +1181,16 @@ function isCookieExpiredLock(acc) {
   }
   const ck = acc.cookies || {};
   return !ck.hatch_vml;
+}
+
+function isUnreachableOtpDomain(label) {
+  const low = String(label || '').trim().toLowerCase();
+  if (!low || UNREACHABLE_OTP_DOMAINS.length === 0) return false;
+  return UNREACHABLE_OTP_DOMAINS.some((d) => low.endsWith(d));
+}
+
+function isRefreshableExpired401(acc) {
+  return Boolean(isCookieExpiredLock(acc) && !isUnreachableOtpDomain(acc.label));
 }
 
 function isDeadLock(acc) {
@@ -1169,56 +1362,148 @@ async function getMachineSpeeds() {
   return speedCache.pending;
 }
 
-// ==================== EXPRESS APP & AUTH ====================
+// ==================== EXPRESS APP & SECURITY MIDDLEWARE ====================
 const app = express();
-app.use(cors());
+app.disable('x-powered-by');
+
+// Strict security headers on every response (no XSS inline script execution, no framing, no sniffing)
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Permissions-Policy', 'geolocation=(), microphone=(), camera=()');
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+  if (isHttpsReq(req)) {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
+  if (req.path === '/' || req.path === '/admin' || req.path.startsWith('/api/') || req.path.startsWith('/admin/')) {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    res.setHeader('Pragma', 'no-cache');
+  }
+  next();
+});
+
+// Tight CORS: allow same-origin + explicit local/muse extension origins only (no wildcard '*')
+const ALLOWED_CORS_ORIGINS = new Set([
+  PUBLIC_BASE,
+  `http://127.0.0.1:${PORT}`,
+  `http://localhost:${PORT}`,
+  `http://192.168.1.81:${PORT}`,
+  'https://muse.ai',
+]);
+app.use(cors({
+  origin(origin, cb) {
+    if (!origin) return cb(null, true); // non-browser / curl / Python workers
+    if (ALLOWED_CORS_ORIGINS.has(origin) || origin.startsWith('chrome-extension://')) {
+      return cb(null, true);
+    }
+    return cb(null, false);
+  },
+  credentials: true,
+  methods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-Hub-Key', 'X-API-Key', 'X-Client-Id', 'X-Requested-With'],
+}));
 app.use(express.json({ limit: '50mb' }));
 
 function extractKey(req) {
+  // Query-string `?key=` intentionally DISABLED to prevent key leaks in browser history, Referer & Cloudflare logs.
   const xHub = String(req.headers['x-hub-key'] || '').trim();
   if (xHub) return xHub;
   const xApi = String(req.headers['x-api-key'] || '').trim();
   if (xApi) return xApi;
-  const qKey = String(req.query.key || '').trim();
-  if (qKey) return qKey;
   const auth = String(req.headers.authorization || '').trim();
   if (auth.toLowerCase().startsWith('bearer ')) return auth.slice(7).trim();
   return '';
 }
 
-function hubAuth(req, res, next) {
-  const directIp = String(req.socket?.remoteAddress || '').replace(/^::ffff:/, '');
-  if (!isProxiedRequest(req) && (directIp === '127.0.0.1' || directIp === '::1' || isTailscaleIp(directIp))) {
-    return next();
+function checkCookieCsrf(req) {
+  const m = String(req.method || 'GET').toUpperCase();
+  if (m === 'GET' || m === 'HEAD' || m === 'OPTIONS') return true;
+  if (String(req.headers['x-requested-with'] || '').trim().toLowerCase() === 'fetch') return true;
+  const origin = String(req.headers.origin || '').trim();
+  const host = String(req.headers.host || '').trim();
+  if (origin && host) {
+    try {
+      const u = new URL(origin);
+      if (u.host.toLowerCase() === host.toLowerCase()) return true;
+    } catch (_) {}
   }
-  const cand = extractKey(req);
-  if (timingSafeEquals(cand, HUB_API_KEY) || timingSafeEquals(cand, ADMIN_KEY)) {
-    return next();
-  }
-  return res.status(401).json({
-    detail: "API Key không hợp lệ. Vui lòng cung cấp key trong Header 'Authorization: Bearer <key>' hoặc 'X-Hub-Key'.",
-  });
+  return false;
 }
 
-function speedAuth(req, res, next) {
-  const directIp = String(req.socket?.remoteAddress || '').replace(/^::ffff:/, '');
-  if (!isProxiedRequest(req) && (directIp === '127.0.0.1' || directIp === '::1' || isTailscaleIp(directIp))) {
-    return next();
+function resolveAuthRole(req) {
+  const sess = getSessionFromReq(req);
+  if (sess && sess.r) {
+    if (!checkCookieCsrf(req)) return { role: null, csrfFailed: true };
+    return { role: sess.r, via: 'cookie' };
   }
   const cand = extractKey(req);
-  if (
-    timingSafeEquals(cand, HUB_API_KEY) ||
-    timingSafeEquals(cand, ADMIN_KEY) ||
-    timingSafeEquals(cand, SHOPEE_API_KEY)
-  ) {
-    return next();
-  }
-  return res.status(401).json({ detail: 'API Key không hợp lệ' });
+  if (!cand) return { role: null };
+  if (timingSafeEquals(cand, ADMIN_KEY)) return { role: 'admin', via: 'key' };
+  if (timingSafeEquals(cand, HUB_API_KEY)) return { role: 'worker', via: 'key' };
+  if (READONLY_KEY && timingSafeEquals(cand, READONLY_KEY)) return { role: 'readonly', via: 'key' };
+  if (timingSafeEquals(cand, SHOPEE_API_KEY)) return { role: 'speed', via: 'key' };
+  return { role: null, invalidKey: true };
 }
 
-// ==================== PUBLIC & WEB ADMIN UI ====================
-app.get('/health', (_req, res) => {
-  res.json({
+function requireRole(allowedRoles) {
+  const allowSet = new Set(allowedRoles);
+  return function authMiddleware(req, res, next) {
+    const ip = getRealClientIp(req);
+    if (!checkAuthRateLimit(ip)) {
+      return res.status(429).json({ detail: 'Quá nhiều lần xác thực thất bại. Vui lòng thử lại sau 15 phút.' });
+    }
+    const auth = resolveAuthRole(req);
+    if (auth.csrfFailed) {
+      return res.status(403).json({ detail: 'Yêu cầu không hợp lệ (CSRF header missing)' });
+    }
+    if (auth.role && allowSet.has(auth.role)) {
+      req.authRole = auth.role;
+      return next();
+    }
+    if (auth.role && !allowSet.has(auth.role)) {
+      return res.status(403).json({
+        detail: `Quyền '${auth.role}' không đủ truy cập chức năng quản trị này. Vui lòng dùng Admin Key.`,
+      });
+    }
+    if (auth.invalidKey) recordAuthFailure(ip);
+    return res.status(401).json({
+      detail: 'Chưa xác thực hoặc khóa không hợp lệ.',
+    });
+  };
+}
+
+// 4-Tier RBAC:
+// - adminAuth   : Admin Key or HttpOnly admin session cookie (Fleet Control, Export, Accounts CRUD, Proxies write, Auto-Heal)
+// - monitorAuth : Admin or Readonly key/session (Read-only Fleet Nodes & Status monitoring)
+// - hubAuth     : Worker Key or Admin (Runtime lease/heartbeat/release/report/checkin/ack + refresher read/push)
+// - speedAuth   : Speed Widget / Readonly / Worker / Admin (/api/hub/machine-speeds)
+const adminAuth = requireRole(['admin']);
+const monitorAuth = requireRole(['admin', 'readonly']);
+const hubAuth = requireRole(['admin', 'worker']);
+const speedAuth = requireRole(['admin', 'readonly', 'worker', 'speed']);
+
+// ==================== PUBLIC LOGIN GATE & AUTH-GATED ADMIN UI ====================
+const HTML_CSP = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data:",
+  "connect-src 'self'",
+  "object-src 'none'",
+  "frame-ancestors 'none'",
+  "base-uri 'none'",
+  "form-action 'self'",
+].join('; ');
+
+app.get('/health', (req, res) => {
+  const directLocal = isLocalProxySocket(req) && !isProxiedRequest(req);
+  const auth = resolveAuthRole(req);
+  if (!directLocal && !auth.role) {
+    return res.json({ status: 'ok' });
+  }
+  return res.json({
     status: 'ok',
     service: 'museai-hub',
     host: 'samsung-master',
@@ -1228,18 +1513,75 @@ app.get('/health', (_req, res) => {
   });
 });
 
-const adminHtmlPath = path.join(__dirname, 'public', 'admin.html');
-app.get('/', (_req, res) => {
-  if (fs.existsSync(adminHtmlPath)) return res.sendFile(adminHtmlPath);
-  return res.json({ service: 'MuseAI Account Hub (Samsung Master)', admin: '/admin', health: '/health' });
+app.post('/api/auth/login', (req, res) => {
+  const ip = getRealClientIp(req);
+  if (!checkAuthRateLimit(ip)) {
+    return res.status(429).json({ ok: false, detail: 'Quá nhiều lần đăng nhập sai. Vui lòng thử lại sau 15 phút.' });
+  }
+  const key = String((req.body || {}).key || '').trim();
+  if (!key) {
+    return res.status(400).json({ ok: false, detail: 'Vui lòng nhập khóa truy cập.' });
+  }
+  let role = null;
+  if (timingSafeEquals(key, ADMIN_KEY)) role = 'admin';
+  else if (READONLY_KEY && timingSafeEquals(key, READONLY_KEY)) role = 'readonly';
+  if (!role) {
+    recordAuthFailure(ip);
+    return res.status(401).json({ ok: false, detail: 'Khóa quản trị không đúng.' });
+  }
+  clearAuthFailures(ip);
+  const token = signSessionToken(role, SESSION_TTL_SEC);
+  setSessionCookie(req, res, token, SESSION_TTL_SEC);
+  return res.json({ ok: true, role });
 });
-app.get('/admin', (_req, res) => {
-  if (fs.existsSync(adminHtmlPath)) return res.sendFile(adminHtmlPath);
-  return res.status(404).send('admin.html missing');
+
+app.post('/api/auth/logout', (req, res) => {
+  if (getSessionFromReq(req) && !checkCookieCsrf(req)) {
+    return res.status(403).json({ ok: false, detail: 'CSRF check failed' });
+  }
+  clearSessionCookie(req, res);
+  return res.json({ ok: true });
+});
+
+app.get('/api/auth/session', (req, res) => {
+  const auth = resolveAuthRole(req);
+  if (!auth.role) return res.status(401).json({ ok: false, authenticated: false });
+  return res.json({ ok: true, authenticated: true, role: auth.role });
+});
+
+const adminHtmlPath = path.join(__dirname, 'public', 'admin.html');
+const adminAppJsPath = path.join(__dirname, 'public', 'admin-app.js');
+const loginHtmlPath = path.join(__dirname, 'public', 'login.html');
+const loginJsPath = path.join(__dirname, 'public', 'login.js');
+
+function servePortalPage(req, res) {
+  res.setHeader('Content-Security-Policy', HTML_CSP);
+  const sess = getSessionFromReq(req);
+  if (sess && (sess.r === 'admin' || sess.r === 'readonly')) {
+    if (fs.existsSync(adminHtmlPath)) return res.sendFile(adminHtmlPath);
+    return res.status(404).send('Dashboard missing');
+  }
+  if (fs.existsSync(loginHtmlPath)) return res.sendFile(loginHtmlPath);
+  return res.status(401).type('text/plain').send('Authentication required');
+}
+
+app.get('/', servePortalPage);
+app.get('/admin', servePortalPage);
+
+app.get('/login.js', (_req, res) => {
+  res.setHeader('Content-Security-Policy', HTML_CSP);
+  if (fs.existsSync(loginJsPath)) return res.type('application/javascript; charset=utf-8').sendFile(loginJsPath);
+  return res.status(404).send('missing');
+});
+
+app.get('/admin/app.js', monitorAuth, (_req, res) => {
+  res.setHeader('Content-Security-Policy', HTML_CSP);
+  if (fs.existsSync(adminAppJsPath)) return res.type('application/javascript; charset=utf-8').sendFile(adminAppJsPath);
+  return res.status(404).send('missing');
 });
 
 // ==================== /api/hub/* ENDPOINTS (100% WORKER COMPATIBLE) ====================
-app.get('/api/hub/config', (_req, res) => {
+app.get('/api/hub/config', monitorAuth, (_req, res) => {
   res.json({
     success: true,
     mode: 'server',
@@ -1255,9 +1597,9 @@ app.get('/api/hub/config', (_req, res) => {
   });
 });
 
-app.get('/api/hub/status', hubAuth, (req, res) => {
+app.get('/api/hub/status', requireRole(['admin', 'readonly', 'worker']), (req, res) => {
   const ip = getRealClientIp(req);
-  const cid = String(req.headers['x-client-id'] || '').trim();
+  const cid = sanitizeClientId(req.headers['x-client-id']);
   if (cid) registerClientActivity(cid, ip, 'status');
   res.json(getPoolSummary());
 });
@@ -1457,7 +1799,7 @@ app.get('/admin/proxies', hubAuth, (_req, res) => {
   });
 });
 
-app.post('/admin/proxies', hubAuth, async (req, res) => {
+app.post('/admin/proxies', adminAuth, async (req, res) => {
   const b = req.body || {};
   let nextList = state.proxyPool;
   if (b.proxies !== undefined) {
@@ -1596,7 +1938,7 @@ app.get('/api/hub/sync', hubAuth, (req, res) => {
   res.json({ sync_time: now, total: accs.length, accounts: accs });
 });
 
-app.post('/api/hub/import', hubAuth, async (req, res) => {
+app.post('/api/hub/import', adminAuth, async (req, res) => {
   const body = req.body || {};
   const added = [];
   const autoEnable = body.enabled !== undefined ? Boolean(body.enabled) : true;
@@ -1629,7 +1971,7 @@ app.post('/api/hub/import', hubAuth, async (req, res) => {
   return res.json({ success: true, added_count: added.length, added, accounts: added });
 });
 
-app.get('/api/hub/export', hubAuth, (req, res) => {
+app.get('/api/hub/export', adminAuth, (req, res) => {
   const fmt = String(req.query.format || 'txt').toLowerCase();
   const aliveOnly = String(req.query.alive_only ?? 'true').toLowerCase() !== 'false';
   const now = nowSec();
@@ -1657,7 +1999,7 @@ app.get('/api/hub/machine-speeds', speedAuth, async (_req, res) => {
 });
 
 // ==================== /admin/* MANAGEMENT ENDPOINTS ====================
-app.get('/admin/accounts', hubAuth, (req, res) => {
+app.get('/admin/accounts', monitorAuth, (req, res) => {
   const now = nowSec();
   const nowI = nowInt();
   cleanupExpiredLeases(now);
@@ -1760,7 +2102,7 @@ app.post('/admin/accounts', hubAuth, async (req, res) => {
   return res.json({ success: true, count: added.length, added });
 });
 
-app.patch('/admin/accounts/:aid', hubAuth, async (req, res) => {
+app.patch('/admin/accounts/:aid', adminAuth, async (req, res) => {
   const acc = state.accounts.get(req.params.aid);
   if (!acc) return res.status(404).json({ detail: 'Không tìm thấy tài khoản' });
   const body = req.body || {};
@@ -1780,7 +2122,7 @@ app.patch('/admin/accounts/:aid', hubAuth, async (req, res) => {
   return res.json({ success: true, account: { id: acc.id, label: acc.label, enabled: acc.enabled, muse_locked: acc.muse_locked } });
 });
 
-app.delete('/admin/accounts/:aid', hubAuth, async (req, res) => {
+app.delete('/admin/accounts/:aid', adminAuth, async (req, res) => {
   const aid = req.params.aid;
   const acc = state.accounts.get(aid);
   if (!acc) return res.status(404).json({ detail: 'Không tìm thấy tài khoản' });
@@ -1793,7 +2135,7 @@ app.delete('/admin/accounts/:aid', hubAuth, async (req, res) => {
   return res.json({ success: true, deleted: aid });
 });
 
-app.post('/admin/accounts/bulk-enable', hubAuth, async (req, res) => {
+app.post('/admin/accounts/bulk-enable', adminAuth, async (req, res) => {
   const flag = Boolean((req.body || {}).enabled);
   for (const a of state.accounts.values()) {
     a.enabled = flag;
@@ -1803,7 +2145,7 @@ app.post('/admin/accounts/bulk-enable', hubAuth, async (req, res) => {
   return res.json({ success: true, enabled: flag, count: state.accounts.size });
 });
 
-app.post('/admin/accounts/clear-quality', hubAuth, (_req, res) => {
+app.post('/admin/accounts/clear-quality', adminAuth, (_req, res) => {
   const cleared = state.outcomes.size;
   state.outcomes.clear();
   state.outcomeTs.clear();
@@ -1811,7 +2153,7 @@ app.post('/admin/accounts/clear-quality', hubAuth, (_req, res) => {
   return res.json({ success: true, cleared, summary: getPoolSummary() });
 });
 
-app.post('/admin/accounts/reset-all', hubAuth, async (_req, res) => {
+app.post('/admin/accounts/reset-all', adminAuth, async (_req, res) => {
   const nowI = nowInt();
   let count = 0;
   for (const a of state.accounts.values()) {
@@ -1845,19 +2187,25 @@ app.post('/admin/accounts/reset-all', hubAuth, async (_req, res) => {
   return res.json({ success: true, reset_count: count });
 });
 
-app.get('/admin/accounts/export-expired', hubAuth, (_req, res) => {
-  const lines = [];
+app.get('/admin/accounts/export-expired', hubAuth, (req, res) => {
+  const includeUnreachable = String(req.query.include_unreachable || req.query.all || '').trim() === '1';
+  const reachableLines = [];
+  const unreachableLines = [];
   for (const a of state.accounts.values()) {
     if (!isCookieExpiredLock(a)) continue;
     const lbl = String(a.label || '').trim();
     if (!lbl) continue;
     const low = lbl.toLowerCase();
-    if (TEMPMAIL_PLUS_DOMAINS.some((d) => low.endsWith(d))) {
-      lines.push(`${lbl}|https://tempmail.plus/en/?${lbl}`);
+    const formatted = TEMPMAIL_PLUS_DOMAINS.some((d) => low.endsWith(d))
+      ? `${lbl}|https://tempmail.plus/en/?${lbl}`
+      : lbl;
+    if (isUnreachableOtpDomain(low)) {
+      if (includeUnreachable) unreachableLines.push(formatted);
     } else {
-      lines.push(lbl);
+      reachableLines.push(formatted);
     }
   }
+  const lines = includeUnreachable ? reachableLines.concat(unreachableLines) : reachableLines;
   res.setHeader('Content-Disposition', 'attachment; filename=muse_cookie_expired_401.txt');
   res.type('text/plain; charset=utf-8').send(lines.join('\n') + (lines.length ? '\n' : ''));
 });
@@ -1890,15 +2238,23 @@ function pickBestRefreshNode(now) {
   return cands[0].cid;
 }
 
-app.post('/admin/accounts/refresh-expired', hubAuth, async (req, res) => {
+app.post('/admin/accounts/refresh-expired', adminAuth, async (req, res) => {
   const b = req.body || {};
   const now = nowSec();
   let expiredCount = 0;
+  let refreshableCount = 0;
   for (const a of state.accounts.values()) {
-    if (isCookieExpiredLock(a)) expiredCount++;
+    if (isCookieExpiredLock(a)) {
+      expiredCount++;
+      if (isRefreshableExpired401(a)) refreshableCount++;
+    }
   }
-  if (expiredCount === 0) {
-    return res.json({ ok: true, dispatched: false, expired_count: 0, message: 'Không có tài khoản hết cookie (401) nào cần lấy lại' });
+  if (refreshableCount === 0) {
+    const skipped = expiredCount - refreshableCount;
+    const msg = skipped > 0
+      ? `Không có TK 401 khả dụng để refresh (${skipped} TK thuộc domain bỏ qua: ${UNREACHABLE_OTP_DOMAINS.join(', ')})`
+      : 'Không có tài khoản hết cookie (401) nào cần lấy lại';
+    return res.json({ ok: true, dispatched: false, expired_count: expiredCount, refreshable_count: 0, message: msg });
   }
   let targetCid = String(b.client_id || '').trim();
   if (!targetCid) targetCid = pickBestRefreshNode(now) || '';
@@ -1917,12 +2273,13 @@ app.post('/admin/accounts/refresh-expired', hubAuth, async (req, res) => {
     dispatched: true,
     client_id: targetCid,
     expired_count: expiredCount,
+    refreshable_count: refreshableCount,
     cmd,
-    message: `Đã gửi lệnh tự lấy lại cookie 0-Chrome cho ${expiredCount} TK 401 tới máy ${targetCid}`,
+    message: `Đã gửi lệnh tự lấy lại cookie 0-Chrome cho ${refreshableCount} TK 401 khả dụng tới máy ${targetCid}`,
   });
 });
 
-app.post('/admin/accounts/bulk-delete', hubAuth, async (req, res) => {
+app.post('/admin/accounts/bulk-delete', adminAuth, async (req, res) => {
   const mode = String((req.body || {}).mode || '').trim().toLowerCase();
   const maxHours = Math.max(1, Number((req.body || {}).max_hours || 50));
   const now = nowSec();
@@ -1962,7 +2319,7 @@ app.post('/admin/accounts/bulk-delete', hubAuth, async (req, res) => {
   return res.json({ success: true, mode, deleted_count: toDelete.length, protected_cookie_expired: protectedExpired });
 });
 
-app.post('/admin/settings', hubAuth, async (req, res) => {
+app.post('/admin/settings', adminAuth, async (req, res) => {
   const b = req.body || {};
   if (b.max_jobs_per_account !== undefined) {
     state.maxJobsPerAccount = parseInt(b.max_jobs_per_account, 10) >= 2 ? 2 : 1;
@@ -1985,7 +2342,7 @@ app.post('/admin/settings', hubAuth, async (req, res) => {
 });
 
 // Bulk migration endpoint (used once to push accounts.json from CT2A cleanly into PG)
-app.post('/admin/migrate-raw', hubAuth, async (req, res) => {
+app.post('/admin/migrate-raw', adminAuth, async (req, res) => {
   const list = Array.isArray((req.body || {}).accounts) ? req.body.accounts : [];
   if (list.length === 0) return res.status(400).json({ detail: 'Thiếu mảng accounts' });
   const client = await hubPool.connect();
@@ -2028,33 +2385,62 @@ const REMOTE_ALLOWED_ACTIONS = new Set([
 
 function parseBarkInput(rawVal) {
   const s = String(rawVal || '').trim();
-  if (!s) return { key: '', server: '' };
+  if (!s) return { key: '', server: `https://${BARK_ALLOWED_HOST}`, error: null };
+  let extracted = s;
   if (/^https?:\/\//i.test(s)) {
+    let u;
     try {
-      const u = new URL(s);
-      const segs = u.pathname.split('/').filter(Boolean);
-      return { server: `${u.protocol}//${u.host}`, key: segs[0] || '' };
-    } catch (_) {}
+      u = new URL(s);
+    } catch (_) {
+      return { key: '', server: '', error: 'URL Bark không hợp lệ.' };
+    }
+    if (u.protocol !== 'https:' || u.hostname.toLowerCase() !== BARK_ALLOWED_HOST || (u.port && u.port !== '443')) {
+      return {
+        key: '',
+        server: '',
+        error: `Chặn SSRF: chỉ chấp nhận Bark key thuần hoặc URL https://${BARK_ALLOWED_HOST}/KEY.`,
+      };
+    }
+    const segs = u.pathname.split('/').filter(Boolean);
+    extracted = segs[0] || '';
+  } else {
+    extracted = s.replace(/^\/+|\/+$/g, '').split('/')[0] || '';
   }
-  return { key: s.replace(/^\/+|\/+$/g, '').split('/')[0] || '', server: '' };
+  if (!/^[A-Za-z0-9_-]{8,128}$/.test(extracted)) {
+    return {
+      key: '',
+      server: '',
+      error: 'Bark Key không hợp lệ (chỉ chấp nhận ký tự A-Z, a-z, 0-9, _, - dài 8..128 ký tự).',
+    };
+  }
+  return { key: extracted, server: `https://${BARK_ALLOWED_HOST}`, error: null };
+}
+
+function validateBarkSound(rawSound) {
+  const s = String(rawSound || '').trim().toLowerCase();
+  return BARK_ALLOWED_SOUNDS.has(s) ? s : 'alarm';
 }
 
 function applyAutoHealConfigPatch(patch) {
-  if (!patch || typeof patch !== 'object') return;
+  if (!patch || typeof patch !== 'object') return { ok: true };
   const cfg = state.autoHeal;
+  if (patch.bark_server !== undefined && String(patch.bark_server || '').trim()) {
+    const srvNorm = String(patch.bark_server).trim().replace(/\/+$/, '').toLowerCase();
+    if (srvNorm !== `https://${BARK_ALLOWED_HOST}`) {
+      return { ok: false, error: `Chặn SSRF: bark_server cố định chỉ cho phép https://${BARK_ALLOWED_HOST}.` };
+    }
+  }
+  if (patch.bark_key !== undefined) {
+    const parsed = parseBarkInput(patch.bark_key);
+    if (parsed.error) return { ok: false, error: parsed.error };
+    cfg.bark_key = parsed.key;
+    cfg.bark_server = `https://${BARK_ALLOWED_HOST}`;
+  }
   if (patch.enabled !== undefined) cfg.enabled = Boolean(patch.enabled);
   if (patch.telegram_bot_token !== undefined) cfg.telegram_bot_token = String(patch.telegram_bot_token || '').trim();
   if (patch.telegram_chat_id !== undefined) cfg.telegram_chat_id = String(patch.telegram_chat_id || '').trim();
-  if (patch.bark_key !== undefined) {
-    const parsed = parseBarkInput(patch.bark_key);
-    cfg.bark_key = parsed.key;
-    if (parsed.server) cfg.bark_server = parsed.server;
-  }
-  if (patch.bark_server !== undefined && String(patch.bark_server || '').trim()) {
-    cfg.bark_server = String(patch.bark_server).trim().replace(/\/+$/, '');
-  }
   if (patch.bark_sound !== undefined && String(patch.bark_sound || '').trim()) {
-    cfg.bark_sound = String(patch.bark_sound).trim().slice(0, 40);
+    cfg.bark_sound = validateBarkSound(patch.bark_sound);
   }
   if (patch.min_alive_accounts !== undefined) cfg.min_alive_accounts = Math.max(10, Math.min(2000, parseInt(patch.min_alive_accounts, 10) || 120));
   if (patch.zero_vpm_minutes !== undefined) cfg.zero_vpm_minutes = Math.max(2, Math.min(30, parseInt(patch.zero_vpm_minutes, 10) || 6));
@@ -2071,6 +2457,7 @@ function applyAutoHealConfigPatch(patch) {
   if (patch.paused_nodes && typeof patch.paused_nodes === 'object') {
     cfg.paused_nodes = Object.assign({}, cfg.paused_nodes, patch.paused_nodes);
   }
+  return { ok: true };
 }
 
 async function saveAutoHealConfig() {
@@ -2181,25 +2568,44 @@ function classifyRuleSeverity(rule) {
   return 'warning';
 }
 
+function safeExternalDnsLookup(hostname, options, callback) {
+  let opts = options;
+  let cb = callback;
+  if (typeof opts === 'function') {
+    cb = opts;
+    opts = {};
+  }
+  const wantAll = Boolean(opts && opts.all);
+  externalDnsLookup(hostname, opts, (err, address, family) => {
+    if (err) return cb(err);
+    if (wantAll && Array.isArray(address)) {
+      const pub = address.filter((item) => item && !isPrivateIpv4(item.address));
+      if (!pub.length) return cb(new Error(`SSRF blocked: private IP resolved for ${hostname}`));
+      return cb(null, pub);
+    }
+    if (isPrivateIpv4(address)) {
+      return cb(new Error(`SSRF blocked: private IP ${address} for ${hostname}`));
+    }
+    return cb(null, address, family || 4);
+  });
+}
+
 function sendBarkAlert({ title, body, severity = 'critical', sound = '', group = 'MuseAI', url = '' } = {}) {
   return new Promise((resolve) => {
     const cfg = state.autoHeal;
     const key = String(cfg.bark_key || '').trim();
     if (!key) return resolve({ ok: false, error: 'Chưa cấu hình Bark Key' });
-    const srvRaw = String(cfg.bark_server || 'https://api.day.app').trim().replace(/\/+$/, '');
-    let u;
-    try {
-      u = new URL(`${srvRaw}/push`);
-    } catch (_) {
-      return resolve({ ok: false, error: `Bark server không hợp lệ: ${srvRaw}` });
+    if (!/^[A-Za-z0-9_-]{8,128}$/.test(key)) {
+      return resolve({ ok: false, error: 'Bark Key không hợp lệ' });
     }
     const isCrit = severity === 'critical';
+    const chosenSound = validateBarkSound(sound || (isCrit ? (cfg.bark_sound || 'alarm') : 'bell'));
     const payload = {
       device_key: key,
       title: String(title || '🚨 MuseAI Hub Cảnh báo').slice(0, 160),
       body: String(body || '').slice(0, 1800),
       group: String(group || (isCrit ? 'MuseAI-Alarm' : 'MuseAI-Warn')),
-      sound: String(sound || (isCrit ? (cfg.bark_sound || 'alarm') : 'bell')),
+      sound: chosenSound,
       level: isCrit ? 'critical' : 'timeSensitive',
       isArchive: 1,
       url: url || `${PUBLIC_BASE}/admin`,
@@ -2209,15 +2615,15 @@ function sendBarkAlert({ title, body, severity = 'critical', sound = '', group =
       payload.call = 1; // Continuous 30s alarm ringtone on iOS Bark
     }
     const postData = JSON.stringify(payload);
-    const mod = u.protocol === 'http:' ? http : https;
-    const req = mod.request(
+    // Hard-locked HTTPS-only outbound push to api.day.app with private-IP DNS guard (blocks SSRF)
+    const req = https.request(
       {
-        hostname: u.hostname,
-        port: u.port || (u.protocol === 'http:' ? 80 : 443),
-        path: u.pathname + (u.search || ''),
+        hostname: BARK_ALLOWED_HOST,
+        port: 443,
+        path: '/push',
         method: 'POST',
         timeout: 10000,
-        lookup: externalDnsLookup,
+        lookup: safeExternalDnsLookup,
         headers: {
           'Content-Type': 'application/json; charset=utf-8',
           'Content-Length': Buffer.byteLength(postData),
@@ -2356,19 +2762,24 @@ async function runAutoHealTick() {
 
   if (!cfg.enabled) return;
 
-  // Count healthy accounts and HTTP-401 cookie-expired accounts
+  // Count healthy accounts and reachable HTTP-401 cookie-expired accounts
   cleanupExpiredLeases(now);
   let aliveCount = 0;
   let expired401Count = 0;
+  let refreshable401Count = 0;
   for (const a of state.accounts.values()) {
     if (isAccountHealthy(a, now, true)) aliveCount++;
-    else if (isCookieExpiredLock(a)) expired401Count++;
+    else if (isCookieExpiredLock(a)) {
+      expired401Count++;
+      if (isRefreshableExpired401(a)) refreshable401Count++;
+    }
   }
 
   // 0) Auto-Refresh HTTP-401 expired cookies (0-Chrome) delegated to the lowest-CPU online v1.3.23+ workstation
+  //    Skip domains with broken OTP inbox (e.g. @monteam.net) so Watchdog never loops 0/250 every 30 minutes.
   const refThresh = Math.max(5, parseInt(cfg.auto_refresh_401_threshold, 10) || 20);
   const refCool = Math.max(180, parseInt(cfg.auto_refresh_401_cooldown_s, 10) || 900);
-  if (expired401Count >= refThresh && now - (state.lastAutoRefresh401 || 0) >= refCool) {
+  if (refreshable401Count >= refThresh && now - (state.lastAutoRefresh401 || 0) >= refCool) {
     const bestCid = pickBestRefreshNode(now);
     if (bestCid) {
       state.lastAutoRefresh401 = now;
@@ -2376,11 +2787,13 @@ async function runAutoHealTick() {
         params: { threads: 60, max_count: 250 },
         issued_by: 'auto_heal',
       });
+      const skippedCnt = expired401Count - refreshable401Count;
+      const skipNote = skippedCnt > 0 ? ` (bỏ qua ${skippedCnt} TK ${UNREACHABLE_OTP_DOMAINS.join(',')})` : '';
       await recordHealEvent(
         bestCid,
         'COOKIE_401_REFRESH',
         'refresh_expired_cookies',
-        `Phát hiện ${expired401Count} TK hết cookie (401) >= ${refThresh} -> tự giao máy ${bestCid} lấy lại cookie 0-Chrome.`
+        `Phát hiện ${refreshable401Count} TK 401 khả dụng >= ${refThresh}${skipNote} -> tự giao máy ${bestCid} lấy lại cookie 0-Chrome.`
       );
     }
   }
@@ -2575,7 +2988,7 @@ setInterval(() => {
   runAutoHealTick().catch((e) => console.error('[AutoHeal] Tick error:', e && e.message ? e.message : e));
 }, 30000);
 
-app.get('/admin/autoheal', hubAuth, (_req, res) => {
+app.get('/admin/autoheal', monitorAuth, (_req, res) => {
   const cfg = state.autoHeal;
   const runtime = {};
   for (const [cid, rt] of state.autoHealRuntime.entries()) {
@@ -2613,10 +3026,11 @@ app.get('/admin/autoheal', hubAuth, (_req, res) => {
   });
 });
 
-app.post('/admin/autoheal/config', hubAuth, async (req, res) => {
+app.post('/admin/autoheal/config', adminAuth, async (req, res) => {
   const b = req.body || {};
   if (b.node_toggle && typeof b.node_toggle === 'object' && b.node_toggle.client_id) {
-    const cid = String(b.node_toggle.client_id).trim();
+    const cid = sanitizeClientId(b.node_toggle.client_id);
+    if (!cid) return res.status(400).json({ ok: false, detail: 'client_id không hợp lệ' });
     const on = Boolean(b.node_toggle.enabled);
     state.autoHeal.node_enabled[cid] = on;
     if (on) delete state.autoHeal.paused_nodes[cid];
@@ -2627,7 +3041,10 @@ app.post('/admin/autoheal/config', hubAuth, async (req, res) => {
   // Don't overwrite token/key with blank unless explicitly cleared
   if (patch.telegram_bot_token === '') delete patch.telegram_bot_token;
   if (patch.bark_key === '') delete patch.bark_key;
-  applyAutoHealConfigPatch(patch);
+  const applied = applyAutoHealConfigPatch(patch);
+  if (!applied.ok) {
+    return res.status(400).json({ ok: false, detail: applied.error });
+  }
   await saveAutoHealConfig();
   return res.json({
     ok: true,
@@ -2637,20 +3054,24 @@ app.post('/admin/autoheal/config', hubAuth, async (req, res) => {
   });
 });
 
-app.post('/admin/autoheal/test-bark', hubAuth, async (req, res) => {
+app.post('/admin/autoheal/test-bark', adminAuth, async (req, res) => {
   const b = req.body || {};
+  if (b.bark_server && String(b.bark_server).trim().replace(/\/+$/, '').toLowerCase() !== `https://${BARK_ALLOWED_HOST}`) {
+    return res.status(400).json({ ok: false, detail: `Chặn SSRF: chỉ cho phép https://${BARK_ALLOWED_HOST}.` });
+  }
   if (b.bark_key && String(b.bark_key).trim()) {
     const parsed = parseBarkInput(b.bark_key);
-    if (parsed.key) state.autoHeal.bark_key = parsed.key;
-    if (parsed.server) state.autoHeal.bark_server = parsed.server;
+    if (parsed.error) return res.status(400).json({ ok: false, detail: parsed.error });
+    state.autoHeal.bark_key = parsed.key;
+    state.autoHeal.bark_server = `https://${BARK_ALLOWED_HOST}`;
     await saveAutoHealConfig();
   }
   if (b.bark_sound && String(b.bark_sound).trim()) {
-    state.autoHeal.bark_sound = String(b.bark_sound).trim().slice(0, 40);
+    state.autoHeal.bark_sound = validateBarkSound(b.bark_sound);
     await saveAutoHealConfig();
   }
   if (!state.autoHeal.bark_key) {
-    return res.status(400).json({ ok: false, detail: 'Chưa nhập Bark Key / URL (cài app Bark trên iPhone rồi dán Key vào ô Bark)' });
+    return res.status(400).json({ ok: false, detail: 'Chưa nhập Bark Key (cài app Bark trên iPhone rồi dán Key vào ô Bark)' });
   }
   const sev = b.critical === false ? 'warning' : 'critical';
   const r = await sendBarkAlert({
@@ -2661,10 +3082,10 @@ app.post('/admin/autoheal/test-bark', hubAuth, async (req, res) => {
   if (!r || !r.ok) {
     return res.status(400).json({ ok: false, detail: `Gửi Bark thất bại: ${(r && (r.error || r.message)) || 'unknown'}` });
   }
-  return res.json({ ok: true, severity: sev, bark_server: state.autoHeal.bark_server, sound: state.autoHeal.bark_sound });
+  return res.json({ ok: true, severity: sev, bark_server: `https://${BARK_ALLOWED_HOST}`, sound: state.autoHeal.bark_sound });
 });
 
-app.post('/admin/autoheal/alarm', hubAuth, async (req, res) => {
+app.post('/admin/autoheal/alarm', adminAuth, async (req, res) => {
   const b = req.body || {};
   const cid = String(b.client_id || 'FLEET').trim();
   const rule = String(b.rule || 'CRITICAL_ALARM').trim();
@@ -2676,7 +3097,7 @@ app.post('/admin/autoheal/alarm', hubAuth, async (req, res) => {
   return res.json({ ok: true, severity: sev, tg_sent: Boolean(last.tg_sent), bark_sent: Boolean(last.bark_sent) });
 });
 
-app.post('/admin/autoheal/test-telegram', hubAuth, async (req, res) => {
+app.post('/admin/autoheal/test-telegram', adminAuth, async (req, res) => {
   const b = req.body || {};
   if (b.telegram_bot_token && String(b.telegram_bot_token).trim()) {
     state.autoHeal.telegram_bot_token = String(b.telegram_bot_token).trim();
@@ -2700,8 +3121,8 @@ app.post('/admin/autoheal/test-telegram', hubAuth, async (req, res) => {
 
 app.post('/api/hub/remote/checkin', hubAuth, (req, res) => {
   const b = req.body || {};
-  const cid = String(b.client_id || req.headers['x-client-id'] || '').trim();
-  if (!cid) return res.status(400).json({ detail: 'Thiếu client_id' });
+  const cid = sanitizeClientId(b.client_id || req.headers['x-client-id']);
+  if (!cid) return res.status(400).json({ detail: 'Thiếu hoặc sai định dạng client_id' });
   const now = nowSec();
   const ip = getRealClientIp(req);
   const prev = state.remoteNodes.get(cid) || {};
@@ -2735,7 +3156,7 @@ app.post('/api/hub/remote/checkin', hubAuth, (req, res) => {
 
 app.post('/api/hub/remote/ack', hubAuth, (req, res) => {
   const b = req.body || {};
-  const cid = String(b.client_id || req.headers['x-client-id'] || '').trim();
+  const cid = sanitizeClientId(b.client_id || req.headers['x-client-id']);
   const now = nowSec();
   if (cid) {
     const node = state.remoteNodes.get(cid);
@@ -2765,7 +3186,7 @@ app.post('/api/hub/remote/ack', hubAuth, (req, res) => {
   return res.json({ ok: true });
 });
 
-app.get('/admin/remote/nodes', hubAuth, (_req, res) => {
+app.get('/admin/remote/nodes', monitorAuth, (_req, res) => {
   const now = nowSec();
   cleanupExpiredLeases(now);
   const leaseCounts = new Map();
@@ -2831,7 +3252,7 @@ app.get('/admin/remote/nodes', hubAuth, (_req, res) => {
   });
 });
 
-app.post('/admin/remote/command', hubAuth, async (req, res) => {
+app.post('/admin/remote/command', adminAuth, async (req, res) => {
   const b = req.body || {};
   const action = String(b.action || '').trim().toLowerCase();
   if (!REMOTE_ALLOWED_ACTIONS.has(action)) {

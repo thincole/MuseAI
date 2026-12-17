@@ -187,11 +187,24 @@ def _hub_headers(hub_key: str) -> dict[str, str]:
     }
 
 
+def _skip_refresh_domains() -> tuple[str, ...]:
+    raw = os.environ.get("MUSE2API_SKIP_REFRESH_DOMAINS", "@monteam.net").strip()
+    if not raw:
+        return ()
+    out = []
+    for part in raw.split(","):
+        p = part.strip().lower()
+        if p:
+            out.append(p if p.startswith("@") else f"@{p}")
+    return tuple(out)
+
+
 def _fetch_expired_emails(hub_urls: list[str], hub_key: str) -> list[str]:
     hdrs = {"Authorization": f"Bearer {hub_key}", "X-Hub-Key": hub_key}
+    skip_doms = _skip_refresh_domains()
     for base in hub_urls:
         try:
-            req = urllib.request.Request(f"{base}/admin/accounts/export-expired", headers=hdrs)
+            req = urllib.request.Request(f"{base}/admin/accounts/export-expired?refreshable=1", headers=hdrs)
             with urllib.request.urlopen(req, timeout=12) as r:
                 raw = r.read().decode("utf-8", errors="ignore")
             emails: list[str] = []
@@ -199,6 +212,8 @@ def _fetch_expired_emails(hub_urls: list[str], hub_key: str) -> list[str]:
             for line in raw.splitlines():
                 em = line.split("|")[0].strip().lower()
                 if em and "@" in em and em not in seen:
+                    if skip_doms and any(em.endswith(d) for d in skip_doms):
+                        continue
                     seen.add(em)
                     emails.append(em)
             return emails
@@ -209,7 +224,9 @@ def _fetch_expired_emails(hub_urls: list[str], hub_key: str) -> list[str]:
 
 
 def _fetch_hub_proxies(hub_urls: list[str], hub_key: str) -> list[str]:
+    import concurrent.futures
     hdrs = {"Authorization": f"Bearer {hub_key}", "X-Hub-Key": hub_key}
+    raw_px: list[str] = []
     for base in hub_urls:
         try:
             req = urllib.request.Request(f"{base}/admin/proxies", headers=hdrs)
@@ -218,11 +235,48 @@ def _fetch_hub_proxies(hub_urls: list[str], hub_key: str) -> list[str]:
             px = [_format_proxy_url(p) for p in (d.get("proxies") or []) if p]
             px = [p for p in px if p]
             if px:
-                return px
+                raw_px = px
+                break
         except Exception as exc:
             log.warning("[CookieRefresher] fetch proxies failed on %s: %s", base, exc)
             continue
-    return []
+
+    live_px: list[str] = []
+    if raw_px:
+        try:
+            from curl_cffi import requests as rq
+
+            def _probe(u: str) -> str | None:
+                try:
+                    res = rq.get("https://api.ipify.org", proxy=u, timeout=3.0)
+                    if res.status_code == 200:
+                        return u
+                except Exception:
+                    pass
+                return None
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(40, len(raw_px))) as ex:
+                live_px = [x for x in ex.map(_probe, raw_px) if x]
+            log.info("[CookieRefresher] Proxy liveness filter: %d/%d sống", len(live_px), len(raw_px))
+        except Exception as exc:
+            log.warning("[CookieRefresher] proxy liveness probe error: %s", exc)
+            live_px = raw_px
+
+    if len(live_px) < 3:
+        # Dự phòng: thêm tunnel ProtonVPN cục bộ qua API chỉ-đọc (không chạm proxy_manager)
+        try:
+            req = urllib.request.Request("http://127.0.0.1:18610/api/proxy/hma/status", headers=hdrs)
+            with urllib.request.urlopen(req, timeout=4) as r:
+                vd = json.loads(r.read().decode("utf-8"))
+            for t in vd.get("tunnels") or []:
+                if t.get("port"):
+                    lu = f"http://127.0.0.1:{t['port']}"
+                    if lu not in live_px:
+                        live_px.append(lu)
+        except Exception:
+            pass
+
+    return live_px or raw_px
 
 
 def _push_account_to_hub(

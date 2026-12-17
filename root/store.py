@@ -29,7 +29,7 @@ STUCK_COOLDOWN_SECONDS = max(60, int(float(os.environ.get("MUSE2API_STUCK_COOLDO
 
 
 def _parse_quota_cooldown_tiers() -> tuple[int, ...]:
-    raw = os.environ.get("MUSE2API_QUOTA_COOLDOWN_HOURS", "2,4,6").strip()
+    raw = os.environ.get("MUSE2API_QUOTA_COOLDOWN_HOURS", "6,12,24").strip()
     vals = []
     for part in raw.split(","):
         try:
@@ -38,10 +38,10 @@ def _parse_quota_cooldown_tiers() -> tuple[int, ...]:
                 vals.append(max(300, int(h * 3600)))
         except (TypeError, ValueError):
             pass
-    return tuple(vals) if vals else (2 * 3600, 4 * 3600, 6 * 3600)
+    return tuple(vals) if vals else (6 * 3600, 12 * 3600, 24 * 3600)
 
 
-# Bậc thang nghỉ khi chạm hạn ngạch video 24h (50 vid/24h): lần 1 nghỉ 2h -> lần 2 nghỉ 4h -> lần 3+ nghỉ 6h.
+# Bậc thang nghỉ khi chạm hạn ngạch video (7 ngày / 24h): lần 1 nghỉ 6h -> lần 2 nghỉ 12h -> lần 3+ nghỉ 24h.
 QUOTA_COOLDOWN_TIERS: tuple[int, ...] = _parse_quota_cooldown_tiers()
 
 # 决定账号生死的核心 cookie（与 engine.ESSENTIAL_COOKIES 保持一致）

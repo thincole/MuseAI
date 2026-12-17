@@ -69,7 +69,14 @@ if not log.handlers:
     log.addHandler(_h)
 
 CFG.ensure_dirs()
-app = FastAPI(title="muse2api", version="1.5.4")
+_ENABLE_OPENAPI_DOCS = os.environ.get("MUSE2API_ENABLE_DOCS", "").strip().lower() in ("1", "true", "yes")
+app = FastAPI(
+    title="muse2api",
+    version="1.5.4",
+    docs_url="/docs" if _ENABLE_OPENAPI_DOCS else None,
+    redoc_url="/redoc" if _ENABLE_OPENAPI_DOCS else None,
+    openapi_url="/openapi.json" if _ENABLE_OPENAPI_DOCS else None,
+)
 
 # Cookie 助手脚本从 muse.ai 页面发起导入请求，需要放行该来源；
 # 浏览器扩展从 chrome-extension:// 发起，也一并放行。
@@ -291,7 +298,9 @@ def _map_noise_error(exc: Exception) -> Exception:
     if loai == "phien":
         return MuseAuthError(f"HTTP {exc.ma_http or 401} Noise ({msg})")
     if loai == "het_han_muc":
-        return MuseGenerationError(f"Tài khoản đã hết hạn ngạch video 24h ({msg})")
+        is_wk = bool(_noise_mod and hasattr(_noise_mod, "la_han_muc_tuan") and _noise_mod.la_han_muc_tuan(msg))
+        period = "7 ngày" if is_wk else "24h"
+        return MuseGenerationError(f"Tài khoản đã hết hạn ngạch video {period} ({msg})")
     if loai == "vung":
         return MuseGenerationError(f"403 Region Blocked ({msg})")
     if loai == "qua_tai":
@@ -468,6 +477,9 @@ async def _require_key_for_internal_api(request: Request, call_next):
         except HTTPException as exc:
             return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
     response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
     if request.headers.get("access-control-request-private-network", "").lower() == "true":
         response.headers.setdefault("Access-Control-Allow-Private-Network", "true")
     return response
@@ -4576,6 +4588,129 @@ def get_shopee_ssd_staging(out_dir: str = "", refresh: bool = False):
 def get_shopee_offload_status(_=Depends(admin_auth)):
     """Trạng thái tiến trình chuyển MP4 từ ổ đầy sang ổ dự phòng (VD: D: -> E:)."""
     return shopee_engine.get_offload_status()
+
+
+def _scan_out_dir_stats_sync(market: str = "PH", scan_drives: bool = True) -> dict:
+    """Đếm nhanh file .mp4 (theo thư mục & ngày) trong out_dir / out_dir_v2 và các ổ chứa thư mục cùng thị trường."""
+    import string
+    cfg = _get_shopee_settings()
+    mkt = (market or cfg.get("market") or "PH").strip().upper()
+    mkt_safe = "".join(ch for ch in mkt if ch.isalnum() or ch in ("_", "-")) or "PH"
+    out_dir = str(cfg.get("out_dir") or "").strip()
+    out_dir_v2 = str(cfg.get("out_dir_v2") or "").strip()
+
+    candidates: list[str] = []
+    seen_norm: set[str] = set()
+
+    def _add_cand(p: str):
+        if not p:
+            return
+        try:
+            ap = os.path.abspath(p)
+        except Exception:
+            return
+        key = os.path.normcase(ap)
+        if key not in seen_norm and os.path.isdir(ap):
+            seen_norm.add(key)
+            candidates.append(ap)
+
+    _add_cand(out_dir)
+    _add_cand(out_dir_v2)
+
+    if scan_drives and os.name == "nt":
+        for letter in string.ascii_uppercase:
+            drv = f"{letter}:\\"
+            if not os.path.isdir(drv):
+                continue
+            for sub in (mkt_safe, f"{mkt_safe}_V2", f"Video AI\\{mkt_safe}"):
+                _add_cand(os.path.join(drv, sub))
+
+    def _walk_mp4(root_p: str) -> tuple[int, int]:
+        cnt = 0
+        total_b = 0
+        stack = [root_p]
+        while stack:
+            cur = stack.pop()
+            try:
+                with os.scandir(cur) as it:
+                    for e in it:
+                        try:
+                            if e.is_file(follow_symlinks=False):
+                                if e.name.lower().endswith(".mp4"):
+                                    cnt += 1
+                                    total_b += e.stat(follow_symlinks=False).st_size
+                            elif e.is_dir(follow_symlinks=False):
+                                stack.append(e.path)
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+        return cnt, total_b
+
+    folders = []
+    grand_mp4 = 0
+    grand_temp = 0
+    grand_bytes = 0
+
+    for base in candidates:
+        root_mp4 = 0
+        root_bytes = 0
+        sub_bytes = 0
+        temp_mp4 = 0
+        temp_bytes = 0
+        subfolders = []
+        try:
+            with os.scandir(base) as it:
+                for e in it:
+                    try:
+                        if e.is_file(follow_symlinks=False):
+                            if e.name.lower().endswith(".mp4"):
+                                root_mp4 += 1
+                                root_bytes += e.stat(follow_symlinks=False).st_size
+                        elif e.is_dir(follow_symlinks=False):
+                            c, b = _walk_mp4(e.path)
+                            nm_low = e.name.lower()
+                            if nm_low in ("temp", "tmp", "video8sloi"):
+                                temp_mp4 += c
+                                temp_bytes += b
+                            else:
+                                sub_bytes += b
+                                subfolders.append({"name": e.name, "mp4": c, "gb": round(b / (1024 ** 3), 2)})
+                    except OSError:
+                        pass
+        except OSError:
+            continue
+        subfolders.sort(key=lambda x: x["name"])
+        fin_mp4 = root_mp4 + sum(s["mp4"] for s in subfolders)
+        folder_bytes = root_bytes + sub_bytes + temp_bytes
+        grand_mp4 += fin_mp4
+        grand_temp += temp_mp4
+        grand_bytes += folder_bytes
+        folders.append({
+            "path": base,
+            "mp4": fin_mp4,
+            "temp_mp4": temp_mp4,
+            "root_mp4": root_mp4,
+            "gb": round(folder_bytes / (1024 ** 3), 2),
+            "subfolders": subfolders,
+        })
+
+    return {
+        "ok": True,
+        "market": mkt_safe,
+        "out_dir": out_dir,
+        "out_dir_v2": out_dir_v2,
+        "total_mp4": grand_mp4,
+        "total_temp_mp4": grand_temp,
+        "total_gb": round(grand_bytes / (1024 ** 3), 2),
+        "folders": folders,
+    }
+
+
+@app.get("/api/shopee/out-dir-stats")
+async def get_shopee_out_dir_stats(market: str = "PH", scan_drives: bool = True, _=Depends(admin_auth)):
+    """Đếm chính xác số file video .mp4 theo thị trường trên các ổ đĩa cục bộ của máy trạm."""
+    return await asyncio.to_thread(_scan_out_dir_stats_sync, market, bool(scan_drives))
 
 
 def _apply_jobs_per_account(value) -> int:
