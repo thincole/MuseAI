@@ -146,10 +146,18 @@ class Config:
 
     # Chế độ engine tạo video/ảnh/chat:
     # - "noise"            : 100% không dùng Chrome (giao thức Noise trực tiếp, ~0.2s CPU/video)
+    # - "noise_va_vps"     : Hybrid cộng gộp Noise local/Hub + VPS Muse API song song
+    # - "vps"              : Chỉ dùng VPS Muse API (không cần TK local/Hub hay VPN trên máy này)
     # - "noise_roi_chrome" : ưu tiên Noise, lỗi tạm/hết giờ tự lùi sang Chrome
     # - "chrome"           : dùng trình duyệt Chrome truyền thống
     engine_mode: str = field(default_factory=lambda: _env("MUSE2API_ENGINE_MODE", "noise").strip().lower())
     noise_ws_open_conc: int = field(default_factory=lambda: int(_env("MUSE_WS_OPEN_CONC", "48")))
+
+    # Cổng VPS Muse độc lập (vd: https://api.kt18.shop)
+    vps_url: str = field(default_factory=lambda: _env("MUSE_VPS_URL", "").strip())
+    vps_api_key: str = field(default_factory=lambda: _env("MUSE_VPS_KEY", "").strip())
+    vps_max_concurrency: int = field(default_factory=lambda: int(_env("MUSE_VPS_MAX_CONCURRENCY", "0") or 0))
+    vps_timeout: int = field(default_factory=lambda: int(_env("MUSE_VPS_TIMEOUT", "300") or 300))
 
     @property
     def data_dir(self) -> str:

@@ -98,8 +98,9 @@ app.include_router(hub_router, prefix="/api/hub", tags=["Account Hub"])
 _PROTECTED_PREFIXES = ("/api/shopee/", "/api/proxy/", "/api/browser/", "/api/engine/")
 
 
-# ------------------------- Noise Engine Mode (Zero-Chrome) -------------------------
-VALID_ENGINE_MODES = ("noise", "noise_roi_chrome", "chrome")
+# ------------------------- Noise & VPS Engine Mode (Zero-Chrome) -------------------------
+VALID_ENGINE_MODES = ("noise", "noise_va_vps", "vps", "noise_roi_chrome", "chrome")
+_ZERO_CHROME_MODES = ("noise", "noise_va_vps", "vps")
 _ENGINE_MODE_FILE = os.path.join(CFG.data_dir, "engine_mode.json")
 _ENGINE_MODE_LOCK = threading.Lock()
 _ENGINE_MODE_CACHE: str | None = None
@@ -113,9 +114,22 @@ except Exception as _n_exc:
     _NOISE_AVAILABLE = False
     _NOISE_IMPORT_ERR = f"{type(_n_exc).__name__}: {_n_exc}"
 
+try:
+    import vps_backend as _vps_mod
+    _VPS_AVAILABLE = True
+    _VPS_IMPORT_ERR = ""
+except Exception as _v_exc:
+    _vps_mod = None
+    _VPS_AVAILABLE = False
+    _VPS_IMPORT_ERR = f"{type(_v_exc).__name__}: {_v_exc}"
+
 
 class _NoiseFallbackableError(MuseGenerationError):
     """Lỗi tạm thời / hết giờ ở đường Noise — ở chế độ `noise_roi_chrome` sẽ tự lùi sang Chrome."""
+
+
+class _VpsFallbackableError(MuseGenerationError):
+    """Lỗi tạm / 429 / quá tải ở cổng VPS — ở chế độ Hybrid sẽ tự lùi sang Noise local/Hub."""
 
 
 def _normalize_engine_mode(val: str | None) -> str:
@@ -144,6 +158,10 @@ def get_engine_mode() -> str:
         _ENGINE_MODE_CACHE = _normalize_engine_mode(mode)
         if _ENGINE_MODE_CACHE in ("noise", "noise_roi_chrome") and not _NOISE_AVAILABLE:
             _ENGINE_MODE_CACHE = "chrome"
+        elif _ENGINE_MODE_CACHE == "vps" and not (_VPS_AVAILABLE and _vps_mod and _vps_mod.is_configured()):
+            _ENGINE_MODE_CACHE = "noise" if _NOISE_AVAILABLE else "chrome"
+        elif _ENGINE_MODE_CACHE == "noise_va_vps" and not _NOISE_AVAILABLE and not (_VPS_AVAILABLE and _vps_mod and _vps_mod.is_configured()):
+            _ENGINE_MODE_CACHE = "chrome"
         return _ENGINE_MODE_CACHE
 
 
@@ -154,6 +172,16 @@ def set_engine_mode(mode: str) -> str:
         raise ValueError(f"Chế độ engine không hợp lệ: {mode!r} (chỉ hỗ trợ {VALID_ENGINE_MODES})")
     if m in ("noise", "noise_roi_chrome") and not _NOISE_AVAILABLE:
         raise RuntimeError(f"Chưa cài gói Noise (muse-cli/noiseprotocol/protobuf): {_NOISE_IMPORT_ERR}")
+    if m == "vps":
+        if not _VPS_AVAILABLE or _vps_mod is None:
+            raise RuntimeError(f"Module VPS backend chưa sẵn sàng: {_VPS_IMPORT_ERR}")
+        if not _vps_mod.is_configured():
+            raise RuntimeError("Chưa cấu hình URL hoặc API Key VPS Muse (bấm nút ⚙️ VPS để cấu hình)")
+    if m == "noise_va_vps":
+        if not _NOISE_AVAILABLE and not (_VPS_AVAILABLE and _vps_mod and _vps_mod.is_configured()):
+            raise RuntimeError("Cần sẵn gói Noise hoặc cấu hình VPS Muse để bật chế độ Hybrid")
+        if _VPS_AVAILABLE and _vps_mod is not None and not _vps_mod.is_configured():
+            raise RuntimeError("Chưa cấu hình URL hoặc API Key VPS Muse cho chế độ Hybrid (bấm nút ⚙️ VPS để nhập)")
     with _ENGINE_MODE_LOCK:
         _ENGINE_MODE_CACHE = m
         os.makedirs(CFG.data_dir, exist_ok=True)
@@ -440,6 +468,177 @@ def _run_noise_generation(
         raise _map_noise_error(exc) from None
 
 
+_HYBRID_CAP_LOCK = threading.Lock()
+_HYBRID_CAP_CACHE: dict[str, Any] = {"ts": 0.0, "local_slots": 0}
+
+
+def _hybrid_local_slots_cached() -> int:
+    now = time.monotonic()
+    with _HYBRID_CAP_LOCK:
+        if (now - float(_HYBRID_CAP_CACHE["ts"])) < 2.0:
+            return int(_HYBRID_CAP_CACHE["local_slots"])
+    try:
+        snap = store.capacity_snapshot() or {}
+        slots = max(0, int(snap.get("slots") or 0))
+    except Exception:
+        slots = 0
+    with _HYBRID_CAP_LOCK:
+        _HYBRID_CAP_CACHE["ts"] = time.monotonic()
+        _HYBRID_CAP_CACHE["local_slots"] = slots
+    return slots
+
+
+def _hybrid_prefer_vps() -> tuple[bool, int]:
+    """Cân bằng tỷ lệ tải giữa VPS và kho TK local/Hub trong chế độ Hybrid (`noise_va_vps`).
+    Trả về `(prefer_vps, local_total_slots)`."""
+    local_total = _hybrid_local_slots_cached()
+    if not _VPS_AVAILABLE or _vps_mod is None or not _vps_mod.is_configured():
+        return False, local_total
+    if local_total <= 0:
+        return True, 0
+    vps_busy, vps_lim, vps_util = _vps_mod.utilization()
+    if vps_lim <= 0 or vps_busy >= vps_lim or _vps_mod.cooldown_remaining() > 0:
+        return False, local_total
+    try:
+        local_busy = sum(store._BUSY_COUNT.values())
+    except Exception:
+        local_busy = 0
+    local_util = local_busy / float(max(1, local_total))
+    return (vps_util <= local_util), local_total
+
+
+def _execute_single_vps_video(
+    prompt: str,
+    timeout: int,
+    on_progress=None,
+    reference_image: str | None = None,
+    vps_params: dict | None = None,
+    allow_neutral_retry: bool = True,
+) -> tuple[dict, str]:
+    """Thực thi 1 tác vụ video qua cổng VPS (người gọi tự chịu trách nhiệm acquire/release slot VPS)."""
+    if not _VPS_AVAILABLE or _vps_mod is None:
+        raise _VpsFallbackableError(f"VPS backend chưa sẵn sàng: {_VPS_IMPORT_ERR}")
+    vp = vps_params or {}
+    base_prompt = str(vp.get("raw_prompt") or prompt or "").strip()
+    ar = vp.get("aspect_ratio")
+    sz = vp.get("size")
+    dur = vp.get("duration")
+    ref = reference_image if reference_image is not None else vp.get("reference_image")
+
+    deadline = time.monotonic() + max(30, int(timeout))
+    neutral_tried = False
+    while True:
+        rem = int(max(1, deadline - time.monotonic()))
+        name = f"{uuid.uuid4().hex}.mp4"
+        dst = os.path.join(CFG.media_dir, name)
+        t_start = time.monotonic()
+        active_tok = _register_active_gen(t_start)
+        try:
+            res = _vps_mod.tao_video_vps(
+                base_prompt,
+                dst,
+                aspect_ratio=ar,
+                size=sz,
+                duration=dur,
+                reference_image=ref,
+                timeout=rem,
+                on_progress=on_progress,
+            )
+            dur_s = max(1.0, time.monotonic() - t_start)
+            _record_gen_event(True, duration_s=dur_s)
+            vps_acc = str(res.get("vps_account") or "").strip()[:8] or "kt18"
+            return res, f"vps:{vps_acc}"
+        except _vps_mod.VpsError as exc:
+            loai = exc.loai
+            msg = str(exc)
+            if loai == "refusal":
+                if allow_neutral_retry and not neutral_tried and (deadline - time.monotonic()) > 60:
+                    neutral_tried = True
+                    base_prompt = base_prompt + _NEUTRAL_PROMPT_SUFFIX
+                    log.info("🔁 [VPS Từ chối nội dung] Thử lại 1 lần với prompt trung tính")
+                    continue
+                _record_gen_event(False, "Từ chối nội dung")
+                raise MuseGenerationError(msg) from None
+            if loai == "bad_request":
+                _record_gen_event(False, "Lỗi tham số VPS")
+                raise MuseGenerationError(msg) from None
+            _record_gen_event(False, "Hết giờ chờ" if loai == "timeout" else "VPS bận/lỗi tạm")
+            raise _VpsFallbackableError(msg) from None
+        except Exception as exc:
+            _record_gen_event(False, "Lỗi VPS")
+            raise _VpsFallbackableError(f"VPS lỗi không xác định: {exc}") from None
+        finally:
+            _unregister_active_gen(active_tok)
+
+
+def _run_generation_vps_only(
+    prompt: str,
+    timeout: int,
+    on_progress=None,
+    reference_image: str | None = None,
+    vps_params: dict | None = None,
+) -> tuple[dict, str]:
+    """Chế độ chỉ VPS (`vps`): không mượn TK local/Hub, tự chờ slot trống & retry êm khi gặp 429."""
+    if not _VPS_AVAILABLE or _vps_mod is None or not _vps_mod.is_configured():
+        raise MuseGenerationError("Chưa cấu hình URL hoặc API Key VPS Muse (bấm nút ⚙️ VPS để cấu hình)")
+    deadline = time.monotonic() + max(30, int(timeout))
+    last_exc: Exception | None = None
+    fail_tries = 0
+    rate_tries = 0
+    while True:
+        rem = deadline - time.monotonic()
+        if rem <= 5:
+            raise last_exc or MuseGenerationError("Đã hết thời gian chờ VPS tạo video")
+        if not _vps_mod.try_acquire_slot(ignore_cooldown=False):
+            # Chờ slot VPS hoặc hết cooldown
+            eff = _vps_mod.get_effective_limit()
+            if eff <= 0:
+                h = _vps_mod.get_health(force=True)
+                eff = int(h.get("effective_limit") or 0)
+                if eff <= 0:
+                    err_h = h.get("error") or ("Cổng video VPS đang tạm tắt" if h.get("tat") else "VPS chưa có TK video rảnh")
+                    if rate_tries >= 3 or rem < 30:
+                        raise MuseGenerationError(f"VPS không khả dụng: {err_h}")
+                    rate_tries += 1
+                    time.sleep(min(4.0, max(0.5, rem - 1.0)))
+                    continue
+            wait_s = min(2.0, max(0.3, _vps_mod.cooldown_remaining() or 1.2), max(0.2, rem - 1.0))
+            time.sleep(wait_s)
+            continue
+
+        try:
+            return _execute_single_vps_video(
+                prompt=prompt,
+                timeout=int(max(1, deadline - time.monotonic())),
+                on_progress=on_progress,
+                reference_image=reference_image,
+                vps_params=vps_params,
+                allow_neutral_retry=True,
+            )
+        except _VpsFallbackableError as exc:
+            last_exc = exc
+            msg_low = str(exc).lower()
+            is_rate = ("429" in msg_low) or ("đầy" in msg_low) or ("hết tài khoản" in msg_low)
+            is_auth = ("401" in msg_low) or ("403" in msg_low)
+            if is_auth:
+                raise MuseAuthError(str(exc)) from None
+            if is_rate:
+                rate_tries += 1
+                if rate_tries >= 8 or (deadline - time.monotonic()) < 40:
+                    raise MuseGenerationError(str(exc)) from None
+                sleep_s = min(6.0, 2.5 + 0.7 * rate_tries)
+                log.warning("⏳ [VPS 429] %s — chờ %.1fs thử lại (%d/8)", str(exc)[:120], sleep_s, rate_tries)
+                time.sleep(sleep_s)
+                continue
+            fail_tries += 1
+            if fail_tries >= 2 or (deadline - time.monotonic()) < 50:
+                raise MuseGenerationError(str(exc)) from None
+            log.warning("🔁 [VPS Thử lại] %s — thử lại lần %d", str(exc)[:120], fail_tries + 1)
+            time.sleep(2.5)
+        finally:
+            _vps_mod.release_slot()
+
+
 @app.get("/api/engine/mode")
 def api_get_engine_mode():
     return {
@@ -448,6 +647,10 @@ def api_get_engine_mode():
         "noise_available": _NOISE_AVAILABLE,
         "noise_error": _NOISE_IMPORT_ERR,
         "noise_stats": _noise_mod.get_noise_stats() if (_NOISE_AVAILABLE and _noise_mod) else None,
+        "vps_available": _VPS_AVAILABLE,
+        "vps_configured": bool(_VPS_AVAILABLE and _vps_mod and _vps_mod.is_configured()),
+        "vps_error": _VPS_IMPORT_ERR,
+        "vps_stats": _vps_mod.get_vps_stats() if (_VPS_AVAILABLE and _vps_mod) else None,
     }
 
 
@@ -465,7 +668,46 @@ def api_set_engine_mode(req: dict = Body(...)):
         "mode": saved,
         "noise_available": _NOISE_AVAILABLE,
         "noise_stats": _noise_mod.get_noise_stats() if (_NOISE_AVAILABLE and _noise_mod) else None,
+        "vps_available": _VPS_AVAILABLE,
+        "vps_configured": bool(_VPS_AVAILABLE and _vps_mod and _vps_mod.is_configured()),
+        "vps_stats": _vps_mod.get_vps_stats() if (_VPS_AVAILABLE and _vps_mod) else None,
     }
+
+
+@app.get("/api/engine/vps")
+def api_get_vps_config(refresh: bool = False):
+    if not _VPS_AVAILABLE or _vps_mod is None:
+        raise HTTPException(503, f"Module VPS backend chưa sẵn sàng: {_VPS_IMPORT_ERR}")
+    return {
+        "config": _vps_mod.get_config(mask_secret=True),
+        "health": _vps_mod.get_health(force=bool(refresh)),
+        "stats": _vps_mod.get_vps_stats(),
+    }
+
+
+@app.post("/api/engine/vps")
+def api_save_vps_config(req: dict = Body(...)):
+    if not _VPS_AVAILABLE or _vps_mod is None:
+        raise HTTPException(503, f"Module VPS backend chưa sẵn sàng: {_VPS_IMPORT_ERR}")
+    saved = _vps_mod.save_config(req if isinstance(req, dict) else {})
+    health = _vps_mod.get_health(force=True)
+    return {
+        "ok": True,
+        "config": saved,
+        "health": health,
+        "stats": _vps_mod.get_vps_stats(),
+    }
+
+
+@app.post("/api/engine/vps/test")
+def api_test_vps_connection(req: dict = Body(default={})):
+    if not _VPS_AVAILABLE or _vps_mod is None:
+        raise HTTPException(503, f"Module VPS backend chưa sẵn sàng: {_VPS_IMPORT_ERR}")
+    body = req if isinstance(req, dict) else {}
+    return _vps_mod.test_connection(
+        base_url=body.get("base_url"),
+        api_key=body.get("api_key"),
+    )
 
 
 @app.middleware("http")
@@ -721,7 +963,12 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                 try:
                     eng_mode = get_engine_mode()
                     used_noise_chat = False
-                    if eng_mode in ("noise", "noise_roi_chrome") and _NOISE_AVAILABLE and _noise_mod is not None:
+                    if eng_mode == "vps" and _VPS_AVAILABLE and _vps_mod is not None and _vps_mod.is_configured():
+                        reply_txt = _vps_mod.hoi_chu_vps(prompt, timeout=float(timeout or 120))
+                        yielded = True
+                        used_noise_chat = True
+                        q.put(("data", reply_txt))
+                    elif eng_mode in ("noise", "noise_va_vps", "noise_roi_chrome") and _NOISE_AVAILABLE and _noise_mod is not None:
                         acc_obj = {"id": cur_id or "", "cookies": cur_cookies}
                         ck_str = _noise_mod.cookie_tu_tai_khoan(acc_obj)
                         if ck_str:
@@ -1630,8 +1877,8 @@ def _kick_quota_refresh(acc: dict, max_cache_age_sec: int = 6 * 3600):
     aid = (acc or {}).get("id")
     if not aid or store.is_hub_client():
         return
-    # Ở chế độ Không Chrome (Noise), lỗi giới hạn 50 video/24h không hiển thị trên trang tuần -> tránh bật Chrome thừa gây nghẽn
-    if get_engine_mode() == "noise" and max_cache_age_sec >= 12 * 3600:
+    # Ở chế độ Không Chrome (Noise/VPS), lỗi giới hạn 50 video/24h không hiển thị trên trang tuần -> tránh bật Chrome thừa gây nghẽn
+    if get_engine_mode() in _ZERO_CHROME_MODES and max_cache_age_sec >= 12 * 3600:
         return
     q = (acc or {}).get("quota") or {}
     checked_at = int(q.get("checked_at") or 0)
@@ -1675,13 +1922,86 @@ def _quota_has_tokens(acc: dict) -> bool:
 
 def _run_generation(prompt: str, kind: str, timeout: int,
                     account_id: str | None = None, on_progress=None,
-                    reference_image: str | None = None) -> tuple[dict, str | None]:
-    """Tạo video/ảnh song song đa luồng bằng Isolated Worker Session.
-    Mỗi luồng thuê 1 tài khoản từ Account Pool, chạy hoàn toàn độc lập, không bị khóa chặn lẫn nhau."""
+                    reference_image: str | None = None,
+                    vps_params: dict | None = None) -> tuple[dict, str | None]:
+    """Tạo video/ảnh song song đa luồng bằng Isolated Worker Session (Noise / VPS / Hybrid / Chrome).
+    Mỗi luồng thuê 1 tài khoản từ Account Pool hoặc 1 slot trên VPS, chạy độc lập không chặn lẫn nhau."""
+    eng_mode_init = get_engine_mode()
+    if kind == "video" and eng_mode_init == "vps":
+        return _run_generation_vps_only(
+            prompt=prompt,
+            timeout=timeout,
+            on_progress=on_progress,
+            reference_image=reference_image,
+            vps_params=vps_params,
+        )
+
     deadline = time.monotonic() + max(1, timeout)
-    cur_acc = store.acquire_account(preferred_id=account_id, timeout=max(1, timeout))
-    if not cur_acc:
-        raise MuseAuthError("Không có tài khoản nào khả dụng hoặc tất cả tài khoản đang bận xử lý")
+    cur_acc = None
+
+    hybrid_vps_active = (
+        kind == "video"
+        and eng_mode_init == "noise_va_vps"
+        and not account_id
+        and _VPS_AVAILABLE
+        and _vps_mod is not None
+        and _vps_mod.is_configured()
+    )
+    if hybrid_vps_active:
+        hybrid_vps_tried = False
+        while True:
+            rem_now = deadline - time.monotonic()
+            if rem_now <= 5:
+                raise MuseGenerationError("Đã hết thời gian chờ tác vụ")
+            prefer_vps, local_total = _hybrid_prefer_vps()
+            if local_total <= 0:
+                return _run_generation_vps_only(
+                    prompt=prompt,
+                    timeout=int(max(1, rem_now)),
+                    on_progress=on_progress,
+                    reference_image=reference_image,
+                    vps_params=vps_params,
+                )
+            if not hybrid_vps_tried and prefer_vps and _vps_mod.try_acquire_slot(ignore_cooldown=False):
+                hybrid_vps_tried = True
+                try:
+                    return _execute_single_vps_video(
+                        prompt=prompt,
+                        timeout=int(max(1, rem_now)),
+                        on_progress=on_progress,
+                        reference_image=reference_image,
+                        vps_params=vps_params,
+                        allow_neutral_retry=True,
+                    )
+                except _VpsFallbackableError as v_exc:
+                    log.warning("🔄 [Hybrid VPS→Noise] %s -> chuyển sang Noise local/Hub", str(v_exc)[:140])
+                finally:
+                    _vps_mod.release_slot()
+            cur_acc = store.acquire_account(preferred_id=account_id, timeout=min(5, max(1, int(rem_now))))
+            if cur_acc:
+                break
+            # Local đang kín slot -> kiểm tra nếu VPS có slot trống thì tràn sang VPS ngay
+            if _vps_mod.try_acquire_slot(ignore_cooldown=False):
+                try:
+                    return _execute_single_vps_video(
+                        prompt=prompt,
+                        timeout=int(max(1, deadline - time.monotonic())),
+                        on_progress=on_progress,
+                        reference_image=reference_image,
+                        vps_params=vps_params,
+                        allow_neutral_retry=True,
+                    )
+                except _VpsFallbackableError as v_exc:
+                    log.warning("🔄 [Hybrid Overflow VPS→Chờ] %s", str(v_exc)[:140])
+                    time.sleep(min(2.0, max(0.2, deadline - time.monotonic())))
+                finally:
+                    _vps_mod.release_slot()
+            else:
+                time.sleep(min(1.5, max(0.2, deadline - time.monotonic())))
+    else:
+        cur_acc = store.acquire_account(preferred_id=account_id, timeout=max(1, timeout))
+        if not cur_acc:
+            raise MuseAuthError("Không có tài khoản nào khả dụng hoặc tất cả tài khoản đang bận xử lý")
 
     last_exc = None
     try:
@@ -1719,7 +2039,7 @@ def _run_generation(prompt: str, kind: str, timeout: int,
                 active_tok = _register_active_gen(t_gen_start)
                 eng_mode = get_engine_mode()
                 res = None
-                if eng_mode in ("noise", "noise_roi_chrome") and _NOISE_AVAILABLE:
+                if eng_mode in ("noise", "noise_va_vps", "noise_roi_chrome") and _NOISE_AVAILABLE:
                     try:
                         res = _run_noise_generation(
                             cur_acc=cur_acc,
@@ -2042,8 +2362,16 @@ def healthz():
 @app.get("/readyz")
 def readyz():
     accs = [a for a in store.list_accounts() if a.get("enabled", True)]
-    return {"status": "ready" if accs else "no_account",
+    vps_ready = bool(
+        get_engine_mode() in ("vps", "noise_va_vps")
+        and _VPS_AVAILABLE
+        and _vps_mod is not None
+        and _vps_mod.is_configured()
+    )
+    return {"status": "ready" if (accs or vps_ready) else "no_account",
             "accounts": len(accs),
+            "vps_ready": vps_ready,
+            "engine_mode": get_engine_mode(),
             "browser_running": bool(engine.proc and engine.proc.poll() is None)}
 
 
@@ -2344,6 +2672,18 @@ async def create_video(req: VideoRequest, _=Depends(auth)):
         ref_img = req.image.get("url") if isinstance(req.image, dict) else req.image
 
     prompt = build_video_prompt(req)
+    vps_raw_parts = [req.prompt.strip()]
+    if req.resolution:
+        vps_raw_parts.append(f"Chất lượng hình ảnh: {req.resolution}")
+    if req.extra:
+        vps_raw_parts.append(req.extra)
+    vps_params = {
+        "raw_prompt": ", ".join(p for p in vps_raw_parts if p),
+        "aspect_ratio": req.aspect_ratio,
+        "size": req.size,
+        "duration": req.duration,
+        "reference_image": ref_img,
+    }
     timeout = req.timeout or CFG.video_timeout
     task = store.create_task("video", req.prompt, api_prompt=prompt, progress=10)
 
@@ -2353,7 +2693,12 @@ async def create_video(req: VideoRequest, _=Depends(auth)):
         try:
             def prog_cb(p):
                 store.update_task(task["id"], progress=p)
-            res, acc_id = _run_generation(prompt, "video", timeout, on_progress=prog_cb, reference_image=ref_img)
+            res, acc_id = _run_generation(
+                prompt, "video", timeout,
+                on_progress=prog_cb,
+                reference_image=ref_img,
+                vps_params=vps_params,
+            )
             fn = str(res.get("filename", "")).lower()
             if res.get("kind") != "video" or not fn.endswith((".mp4", ".webm", ".mov")) or res.get("size", 0) < 200000:
                 raise MuseGenerationError(f"Muse.ai đã sinh ra file không phải video (file: {res.get('filename')}, size: {res.get('size', 0)} bytes)")
@@ -2497,7 +2842,10 @@ async def chat_completions(req: ChatRequest, _=Depends(auth)):
     timeout = int(req.timeout or CFG.chat_timeout)
     acc = store.pick_account(rotate=True, preferred_id=getattr(engine, "current_acc_id", None))
     if not acc:
-        raise HTTPException(400, "Không có tài khoản khả dụng, hãy nhập cookie ở trang quản trị trước")
+        if get_engine_mode() == "vps" and _VPS_AVAILABLE and _vps_mod is not None and _vps_mod.is_configured():
+            acc = {"id": None, "cookies": {}}
+        else:
+            raise HTTPException(400, "Không có tài khoản khả dụng, hãy nhập cookie ở trang quản trị trước")
 
     cid = "chatcmpl-" + uuid.uuid4().hex[:24]
     created = int(time.time())
@@ -2566,12 +2914,15 @@ async def chat_completions(req: ChatRequest, _=Depends(auth)):
                                 "choices": [],
                                 "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}})
                 yield "data: [DONE]\n\n"
-                store.mark(acc_id, True, "")
+                if acc_id:
+                    store.mark(acc_id, True, "")
             except MuseAuthError as exc:
-                store.mark(acc_id, False, str(exc))
+                if acc_id:
+                    store.mark(acc_id, False, str(exc))
                 yield _sse({"error": {"message": str(exc), "type": "auth_error", "code": 401}})
             except MuseGenerationError as exc:
-                store.mark(acc_id, True, f"Trợ lý quá thời gian: {str(exc)[:60]}")
+                if acc_id:
+                    store.mark(acc_id, True, f"Trợ lý quá thời gian: {str(exc)[:60]}")
                 try:
                     engine.reset_thread()
                 except Exception:
@@ -2659,7 +3010,10 @@ async def responses_api(req: ResponsesRequest, _=Depends(auth)):
     timeout = int(req.timeout or CFG.chat_timeout)
     acc = store.pick_account(rotate=True, preferred_id=getattr(engine, "current_acc_id", None))
     if not acc:
-        raise HTTPException(400, "Không có tài khoản khả dụng, hãy nhập cookie ở trang quản trị trước")
+        if get_engine_mode() == "vps" and _VPS_AVAILABLE and _vps_mod is not None and _vps_mod.is_configured():
+            acc = {"id": None, "cookies": {}}
+        else:
+            raise HTTPException(400, "Không có tài khoản khả dụng, hãy nhập cookie ở trang quản trị trước")
 
     rid = "resp_" + uuid.uuid4().hex[:24]
     mid = "msg_" + uuid.uuid4().hex[:24]
@@ -5431,7 +5785,8 @@ def claim_shopee_jobs(req: dict):
     limit = int(req.get("limit") or 2000)
     sort_by_ui = req.get("sort_by") or "Số bán cao nhất"
     sort_by = "commission" if "Hoa hồng" in sort_by_ui else "sold"
-    min_item_id = int(req.get("min_item_id") or 40000000000)
+    raw_mid = req.get("min_item_id")
+    min_item_id = 40000000000 if (raw_mid is None or str(raw_mid).strip() == "") else max(0, int(raw_mid))
     min_commission = float(req.get("min_commission") or 1.0)
     min_sold = int(req.get("min_sold") or 0)
     raw_ms = req.get("min_monthly_sold")
@@ -6187,6 +6542,17 @@ class SmartThreadController:
 
     @staticmethod
     def _slot_limit_reason(snap: dict, slots: int, target: int) -> str:
+        eng_m = snap.get("engine_mode") or get_engine_mode()
+        vps_s = int(snap.get("vps_slots") or 0)
+        loc_s = int(snap.get("local_slots") or 0)
+        if eng_m == "vps":
+            if slots <= 0:
+                return "VPS chưa sẵn sàng hoặc hết slot — chờ VPS mở lại"
+            return f"Giới hạn theo trần VPS {slots}/{target} luồng"
+        if eng_m == "noise_va_vps":
+            if slots <= 0:
+                return "Tạm hết cả TK local/Hub lẫn slot VPS"
+            return f"Giới hạn theo Hybrid ({loc_s} ô TK + {vps_s} luồng VPS = {slots}/{target})"
         parts = []
         cd = int(snap.get("accounts_cooldown") or 0)
         exh = int(snap.get("accounts_exhausted") or 0)
@@ -6214,8 +6580,8 @@ class SmartThreadController:
         machine_max = max(1, int(sys_cap.get("max_threads") or 8))
         chrome_cap = max(8, int(sys_cap.get("chrome_max_threads") or CHROME_MAX_THREADS))
         eng_mode = get_engine_mode()
-        if eng_mode == "noise" and _NOISE_AVAILABLE:
-            # Chế độ Không Chrome (Noise): không bị bó bởi RAM/shard Chrome (~2 MB/luồng, ~0.2s CPU/video)
+        if eng_mode in _ZERO_CHROME_MODES and (_NOISE_AVAILABLE or _VPS_AVAILABLE):
+            # Chế độ Không Chrome (Noise / VPS / Hybrid): không bị bó bởi RAM/shard Chrome
             machine_max = max(machine_max, 300)
             chrome_cap = max(chrome_cap, 300)
 
@@ -6234,7 +6600,24 @@ class SmartThreadController:
                 pass
 
         snap = dict(store.capacity_snapshot() or {})
-        slots = max(0, int(snap.get("slots") or 0))
+        local_slots = max(0, int(snap.get("slots") or 0))
+        vps_health = None
+        vps_slots = 0
+        if _VPS_AVAILABLE and _vps_mod is not None and eng_mode in ("vps", "noise_va_vps"):
+            vps_health = _vps_mod.get_health(force=False)
+            vps_slots = max(0, int(vps_health.get("effective_limit") or 0))
+        if eng_mode == "vps":
+            slots = vps_slots
+            snap["accounts_usable"] = int((vps_health or {}).get("tk_du") or 0)
+            snap["slots"] = slots
+        elif eng_mode == "noise_va_vps":
+            slots = local_slots + vps_slots
+            snap["slots"] = slots
+        else:
+            slots = local_slots
+        snap["engine_mode"] = eng_mode
+        snap["local_slots"] = local_slots
+        snap["vps_slots"] = vps_slots
         pool_total, pool_in_use = engine.active_session_counts()
         creating_cnt = engine.creating_session_count() if hasattr(engine, "creating_session_count") else 0
 
@@ -6460,6 +6843,12 @@ class SmartThreadController:
             "engine_mode": eng_mode,
             "noise_available": _NOISE_AVAILABLE,
             "noise_stats": _noise_mod.get_noise_stats() if (_NOISE_AVAILABLE and _noise_mod) else None,
+            "vps_available": _VPS_AVAILABLE,
+            "vps_configured": bool(_VPS_AVAILABLE and _vps_mod and _vps_mod.is_configured()),
+            "local_slots": local_slots,
+            "vps_slots": vps_slots,
+            "vps_stats": _vps_mod.get_vps_stats() if (_VPS_AVAILABLE and _vps_mod) else None,
+            "vps_health": vps_health,
         })
         return snap
 
@@ -8723,7 +9112,9 @@ def _save_rendered_video_sync(req: dict) -> dict:
 
         # Video đã ra và ghép/lưu xong -> cộng "Video thành công" cho TK đã sinh ra clip này
         done_acc = _FILE_ACCOUNT.pop(os.path.basename(filename), None)
-        if done_acc:
+        if done_acc and str(done_acc).startswith("vps:"):
+            log.debug("[Video thành công] SP %s: tạo qua VPS (%s)", item_id, done_acc)
+        elif done_acc:
             try:
                 store.record_success(done_acc)
             except Exception as exc:  # noqa: BLE001
@@ -8998,17 +9389,17 @@ async def _keepalive_loop():
     """后台常驻守护任务：每 15 分钟轮询一次账号健康状态并保持 VM 热备。"""
     log.info("[Tự động duy trì] Tiến trình nền đã khởi động, chu kỳ kiểm tra: 15 phút")
     await asyncio.sleep(1)
-    if get_engine_mode() != "noise":
+    if get_engine_mode() not in _ZERO_CHROME_MODES:
         try:
             await asyncio.to_thread(_warmup_browser_sync)
         except Exception as e:  # noqa: BLE001
             log.warning("[Làm nóng trình duyệt] Lỗi: %s", e)
     else:
-        log.info("⚡ [Engine Mode = noise] Bỏ qua làm nóng Chrome (0 tiến trình Chrome)")
+        log.info("⚡ [Engine Mode = %s] Bỏ qua làm nóng Chrome (0 tiến trình Chrome)", get_engine_mode())
     while True:
         try:
             await run_keepalive_all(force=False)
-            if get_engine_mode() != "noise" and (not getattr(engine, "current_acc_id", None) or engine.page is None):
+            if get_engine_mode() not in _ZERO_CHROME_MODES and (not getattr(engine, "current_acc_id", None) or engine.page is None):
                 await asyncio.to_thread(_warmup_browser_sync)
         except Exception as e:  # noqa: BLE001
             log.error("[Tự động duy trì] Lỗi khi quét định kỳ: %s", e)

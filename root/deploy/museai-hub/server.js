@@ -38,6 +38,8 @@ const HUB_DB_NAME = process.env.MUSE_HUB_DB || 'museai_hub';
 const SHOPEE_DB_NAME = process.env.SHOPEE_DB_NAME || 'shopee_db';
 
 const SESSION_COOKIE_NAME = 'muse_hub_session';
+const DEVICE_COOKIE_NAME = 'muse_hub_device';
+const DEVICE_COOKIE_TTL_SEC = 10 * 365 * 86400; // 10 years (sliding refresh on each visit)
 const SESSION_TTL_SEC = 30 * 86400;
 const SESSION_SECRET = crypto
   .createHash('sha256')
@@ -407,6 +409,13 @@ const state = {
   dispatchMode: 'even', // 'even' | 'smart' | 'concentrate'
   skipExhausted: true,
   staggerSeconds: 15.0,
+  dailyPacing: {
+    enabled: false,
+    max_videos_per_day: 2,
+    gap_min_hours: 5.0,
+    gap_max_hours: 6.0,
+    tz_offset_hours: 7,
+  },
 
   accounts: new Map(),      // id -> acc object
   labelIndex: new Map(),    // lower(label) -> id
@@ -441,6 +450,10 @@ const state = {
   remoteCmdQueues: new Map(),  // client_id -> Array<RemoteCmd>
   remoteHistory: [],           // recent command acks (max 100)
 
+  // Centralized VPN (.conf) Lease Coordinator (prevents 2 PCs picking same PrivateKey or exceeding 9/10 ProtonVPN slots)
+  vpnLeases: new Map(),        // vpn_name (lower) -> { vpn_name, client_id, client_ip, leased_at, expires_at, last_heartbeat }
+  vpnCooldowns: new Map(),     // vpn_name (lower) -> { until, prev_client, reason }
+
   // Watchdog Auto-Heal 24/7 + Telegram Bot + Bark iOS Critical Alarm (persisted in hub_settings:auto_heal_config)
   autoHeal: {
     enabled: true,
@@ -454,6 +467,7 @@ const state = {
     max_restarts_per_hour: 2,
     min_disk_gb: 3.0,
     out_disk_guard_gb: 16.0,
+    auto_refresh_401_enabled: true,
     auto_refresh_401_threshold: 20,
     auto_refresh_401_cooldown_s: 900,
     save_queue_stuck_threshold: 80,
@@ -464,7 +478,281 @@ const state = {
   autoHealRuntime: new Map(),  // client_id -> per-node timers/counters
   autoHealLogs: [],            // last 80 auto-heal events
   lastAutoRefresh401: 0,       // timestamp of last 0-Chrome cookie 401 refresh dispatch
+
+  // Strict Device Access Control (MAC allowlist on direct LAN + persistent trusted device cookie for Internet/4G/5G)
+  deviceAccess: {
+    enabled: false,
+    allowed_macs: [],          // normalized lowercase aa:bb:cc:dd:ee:ff
+    mac_labels: {},            // mac -> human label
+    blocked_client_ids: [],    // normalized lowercase client_id / computer_name blocked from /api/hub/*
+    allowed_client_ids: [],    // if non-empty, ONLY these client_ids may use worker endpoints on /api/hub/*
+    allow_local_loopback: false,
+    strict_disable_password_login: true,
+    trusted_devices: [],       // { id, label, token_hash, created_at, last_seen_at, last_ip, user_agent }
+    enroll_tokens: [],         // { id, label, token_hash, created_at, expires_at, max_uses, uses }
+  },
 };
+
+const _arpCache = { ts: 0, map: new Map() };
+
+function normalizeMac(raw) {
+  const s = String(raw || '').trim().toLowerCase().replace(/-/g, ':');
+  if (!/^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/.test(s)) return '';
+  if (s === '00:00:00:00:00:00' || s === 'ff:ff:ff:ff:ff:ff') return '';
+  return s;
+}
+
+function sha256Hex(raw) {
+  return crypto.createHash('sha256').update(String(raw || ''), 'utf8').digest('hex');
+}
+
+function isLanIpv4(ip) {
+  const parts = String(ip || '').trim().split('.').map((n) => parseInt(n, 10));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  const [a, b] = parts;
+  if (a === 192 && b === 168) return true;
+  if (a === 10) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  return false;
+}
+
+function readArpTable(force = false) {
+  const now = nowSec();
+  if (!force && now - _arpCache.ts < 2 && _arpCache.map.size > 0) {
+    return _arpCache.map;
+  }
+  const next = new Map();
+  try {
+    const raw = fs.readFileSync('/proc/net/arp', 'utf8');
+    const lines = raw.split(/\r?\n/);
+    for (let i = 1; i < lines.length; i++) {
+      const cols = lines[i].trim().split(/\s+/);
+      if (cols.length < 6) continue;
+      const ip = cols[0];
+      const flags = parseInt(cols[2], 16) || 0;
+      const mac = normalizeMac(cols[3]);
+      const dev = cols[5] || '';
+      if (!mac || dev === 'lo' || (flags & 0x2) === 0) continue;
+      next.set(ip, mac);
+    }
+  } catch (_) {}
+  _arpCache.ts = now;
+  _arpCache.map = next;
+  return next;
+}
+
+function getDirectLanPeerInfo(req) {
+  if (isProxiedRequest(req)) return null;
+  const directIp = String(req.socket?.remoteAddress || '').replace(/^::ffff:/, '').trim();
+  if (!directIp) return null;
+  if (directIp === '127.0.0.1' || directIp === '::1') {
+    const hostHdr = String(req.headers.host || '').split(':')[0].trim().toLowerCase();
+    const isLocalHost = hostHdr === '127.0.0.1' || hostHdr === 'localhost' || hostHdr === '::1';
+    if (isLocalHost && state.deviceAccess.allow_local_loopback) {
+      return { ip: directIp, mac: 'loopback', label: 'LOCALHOST' };
+    }
+    return null;
+  }
+  if (!isLanIpv4(directIp)) return null;
+  let mac = readArpTable(false).get(directIp) || '';
+  if (!mac) mac = readArpTable(true).get(directIp) || '';
+  if (!mac) return null;
+  const allowed = state.deviceAccess.allowed_macs || [];
+  if (!allowed.includes(mac)) return null;
+  const label = (state.deviceAccess.mac_labels && state.deviceAccess.mac_labels[mac]) || mac;
+  return { ip: directIp, mac, label };
+}
+
+function setDeviceCookie(req, res, token, maxAgeSec = DEVICE_COOKIE_TTL_SEC) {
+  const parts = [
+    `${DEVICE_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    `Max-Age=${maxAgeSec}`,
+  ];
+  if (isHttpsReq(req)) parts.push('Secure');
+  res.append('Set-Cookie', parts.join('; '));
+}
+
+function getTrustedDeviceFromReq(req) {
+  const cks = parseCookies(req);
+  const raw = String(cks[DEVICE_COOKIE_NAME] || '').trim();
+  if (!raw || raw.length < 24) return null;
+  const hash = sha256Hex(raw);
+  const list = state.deviceAccess.trusted_devices || [];
+  for (const dev of list) {
+    if (dev && dev.token_hash && timingSafeEquals(hash, dev.token_hash)) {
+      const now = nowInt();
+      if (!dev.last_seen_at || now - dev.last_seen_at >= 300) {
+        dev.last_seen_at = now;
+        dev.last_ip = getRealClientIp(req);
+        saveDeviceAccessPolicy().catch(() => {});
+      }
+      return { device: dev, rawToken: raw };
+    }
+  }
+  return null;
+}
+
+function applyDeviceAccessPolicyPatch(raw) {
+  if (!raw || typeof raw !== 'object') return;
+  const p = state.deviceAccess;
+  if (raw.enabled !== undefined) p.enabled = Boolean(raw.enabled);
+  if (raw.allow_local_loopback !== undefined) p.allow_local_loopback = Boolean(raw.allow_local_loopback);
+  if (raw.strict_disable_password_login !== undefined) p.strict_disable_password_login = Boolean(raw.strict_disable_password_login);
+  if (Array.isArray(raw.allowed_macs)) {
+    const uniq = [];
+    for (const m of raw.allowed_macs) {
+      const nm = normalizeMac(m);
+      if (nm && !uniq.includes(nm)) uniq.push(nm);
+    }
+    p.allowed_macs = uniq;
+  }
+  if (raw.mac_labels && typeof raw.mac_labels === 'object') {
+    const nextLabels = {};
+    for (const [k, v] of Object.entries(raw.mac_labels)) {
+      const nk = normalizeMac(k);
+      if (nk && v) nextLabels[nk] = String(v).trim().slice(0, 64);
+    }
+    p.mac_labels = nextLabels;
+  }
+  if (Array.isArray(raw.blocked_client_ids)) {
+    const uniqCids = [];
+    for (const c of raw.blocked_client_ids) {
+      const nc = sanitizeClientId(c).toLowerCase();
+      if (nc && !uniqCids.includes(nc)) uniqCids.push(nc);
+    }
+    p.blocked_client_ids = uniqCids;
+    purgeClientsWhere((cidLow) => uniqCids.includes(cidLow));
+  }
+  if (Array.isArray(raw.allowed_client_ids)) {
+    const uniqAllow = [];
+    for (const c of raw.allowed_client_ids) {
+      const nc = sanitizeClientId(c).toLowerCase();
+      if (nc && !uniqAllow.includes(nc)) uniqAllow.push(nc);
+    }
+    p.allowed_client_ids = uniqAllow;
+    if (uniqAllow.length > 0) {
+      purgeClientsWhere((cidLow) => !uniqAllow.includes(cidLow));
+    }
+  }
+  if (Array.isArray(raw.trusted_devices)) {
+    p.trusted_devices = raw.trusted_devices.filter((d) => d && typeof d.token_hash === 'string' && d.token_hash.length === 64);
+  }
+  if (Array.isArray(raw.enroll_tokens)) {
+    const now = nowInt();
+    p.enroll_tokens = raw.enroll_tokens.filter(
+      (t) => t && typeof t.token_hash === 'string' && t.token_hash.length === 64 && (t.expires_at || 0) > now && (t.uses || 0) < (t.max_uses || 1)
+    );
+  }
+}
+
+async function saveDeviceAccessPolicy() {
+  try {
+    const now = nowInt();
+    state.deviceAccess.enroll_tokens = (state.deviceAccess.enroll_tokens || []).filter(
+      (t) => t && (t.expires_at || 0) > now && (t.uses || 0) < (t.max_uses || 1)
+    );
+    await saveSetting('device_access_policy', JSON.stringify(state.deviceAccess));
+  } catch (err) {
+    console.error('[DeviceAccess] Save policy error:', err && err.message ? err.message : err);
+  }
+}
+
+function purgeClientsWhere(shouldEvictLower) {
+  for (const cid of Array.from(state.remoteNodes.keys())) {
+    if (shouldEvictLower(cid.toLowerCase())) state.remoteNodes.delete(cid);
+  }
+  for (const cid of Array.from(state.remoteCmdQueues.keys())) {
+    if (shouldEvictLower(cid.toLowerCase())) state.remoteCmdQueues.delete(cid);
+  }
+  for (const cid of Array.from(state.clients.keys())) {
+    if (shouldEvictLower(cid.toLowerCase())) state.clients.delete(cid);
+  }
+  for (const [vpnName, lease] of Array.from(state.vpnLeases.entries())) {
+    if (lease && shouldEvictLower(String(lease.client_id || '').toLowerCase())) {
+      state.vpnLeases.delete(vpnName);
+    }
+  }
+  for (const [aid, leases] of Array.from(state.activeLeases.entries())) {
+    const kept = [];
+    for (const l of leases) {
+      if (l && shouldEvictLower(String(l.client_id || '').toLowerCase())) {
+        if (l.lease_id) state.leaseLookup.delete(l.lease_id);
+      } else {
+        kept.push(l);
+      }
+    }
+    if (kept.length > 0) state.activeLeases.set(aid, kept);
+    else state.activeLeases.delete(aid);
+  }
+}
+
+function extractRequestClientIds(req) {
+  const cands = [
+    req.headers['x-client-id'],
+    req.headers['x-computer-name'],
+    req.body && req.body.client_id,
+    req.body && req.body.computer_name,
+    req.query && req.query.client_id,
+    req.query && req.query.computer_name,
+  ];
+  const out = [];
+  for (const raw of cands) {
+    const nc = sanitizeClientId(raw).toLowerCase();
+    if (nc && !out.includes(nc)) out.push(nc);
+  }
+  return out;
+}
+
+function isBlockedClientRequest(req) {
+  const list = state.deviceAccess.blocked_client_ids || [];
+  if (list.length === 0) return '';
+  const blocked = new Set(list);
+  for (const nc of extractRequestClientIds(req)) {
+    if (blocked.has(nc)) return nc;
+  }
+  return '';
+}
+
+const HUB_NON_WORKER_PATHS = new Set(['/config', '/status', '/vpn/status', '/machine-speeds', '/import', '/export']);
+
+function checkClientAllowlist(req) {
+  const allowList = state.deviceAccess.allowed_client_ids || [];
+  if (allowList.length === 0) return { ok: true };
+  const allowed = new Set(allowList);
+  const cids = extractRequestClientIds(req);
+  if (cids.length > 0) {
+    for (const nc of cids) {
+      if (!allowed.has(nc)) {
+        return { ok: false, detail: `Truy cập bị từ chối: máy trạm '${nc}' không nằm trong allowlist.` };
+      }
+    }
+    return { ok: true };
+  }
+  // No client_id supplied: permit only non-worker admin/readonly/speed endpoints (Dashboard, Widget, CLI stats).
+  if (HUB_NON_WORKER_PATHS.has(req.path)) {
+    const auth = resolveAuthRole(req);
+    if (auth.role === 'admin' || auth.role === 'readonly' || auth.role === 'speed') {
+      return { ok: true };
+    }
+  }
+  return { ok: false, detail: 'Truy cập bị từ chối: thiếu client_id được cấp phép trong allowlist.' };
+}
+
+function escapeHtml(s) {
+  return String(s || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function renderDeniedHtml() {
+  return `<!DOCTYPE html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>403 Forbidden</title><style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0b1120;color:#e2e8f0;font-family:system-ui,-apple-system,sans-serif;padding:20px}.box{max-width:420px;background:#131c31;border:1px solid #7f1d1d;border-radius:14px;padding:26px;text-align:center}h1{margin:0 0 8px;font-size:20px;color:#f87171}p{margin:0;color:#94a3b8;font-size:13.5px;line-height:1.5}</style></head><body><div class="box"><h1>403 — Truy cập bị từ chối</h1><p>Thiết bị này không nằm trong danh sách được cấp phép.</p></div></body></html>`;
+}
 
 function normalizeProxyList(raw) {
   let lines = [];
@@ -521,6 +809,10 @@ function rowToAccount(r) {
     checked_at: r.checked_at !== null && r.checked_at !== undefined ? Number(r.checked_at) : null,
     muse_locked: Boolean(r.muse_locked),
     quota: r.quota && typeof r.quota === 'object' ? r.quota : null,
+    daily_day: r.daily_day ? String(r.daily_day) : null,
+    daily_video_count: Math.max(0, parseInt(r.daily_video_count || 0, 10) || 0),
+    daily_rest_until: r.daily_rest_until !== null && r.daily_rest_until !== undefined ? Number(r.daily_rest_until) : null,
+    daily_last_video_at: r.daily_last_video_at !== null && r.daily_last_video_at !== undefined ? Number(r.daily_last_video_at) : null,
   };
   if (isPos(acc.cookies_exp.hatch_vml)) {
     acc.expires_at = Math.floor(Number(acc.cookies_exp.hatch_vml));
@@ -588,6 +880,10 @@ async function initDatabase() {
     );
     ALTER TABLE muse_accounts ADD COLUMN IF NOT EXISTS cooldown_until DOUBLE PRECISION;
     ALTER TABLE muse_accounts ADD COLUMN IF NOT EXISTS quota_streak INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE muse_accounts ADD COLUMN IF NOT EXISTS daily_day TEXT;
+    ALTER TABLE muse_accounts ADD COLUMN IF NOT EXISTS daily_video_count INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE muse_accounts ADD COLUMN IF NOT EXISTS daily_rest_until DOUBLE PRECISION;
+    ALTER TABLE muse_accounts ADD COLUMN IF NOT EXISTS daily_last_video_at BIGINT;
   `);
 
   const setRows = await hubPool.query('SELECT key, value FROM hub_settings');
@@ -595,6 +891,12 @@ async function initDatabase() {
     if (r.key === 'max_jobs_per_account') state.maxJobsPerAccount = parseInt(r.value, 10) >= 2 ? 2 : 1;
     else if (r.key === 'dispatch_mode' && ['even', 'smart', 'concentrate'].includes(r.value)) state.dispatchMode = r.value;
     else if (r.key === 'skip_exhausted') state.skipExhausted = r.value !== 'false' && r.value !== '0';
+    else if (r.key === 'daily_pacing_config') {
+      try {
+        const parsed = JSON.parse(r.value);
+        if (parsed && typeof parsed === 'object') applyDailyPacingConfigPatch(parsed);
+      } catch (_) {}
+    }
     else if (r.key === 'hub_proxy_pool') {
       try {
         const parsed = JSON.parse(r.value);
@@ -609,6 +911,13 @@ async function initDatabase() {
         const parsed = JSON.parse(r.value);
         if (parsed && typeof parsed === 'object') {
           applyAutoHealConfigPatch(parsed);
+        }
+      } catch (_) {}
+    } else if (r.key === 'device_access_policy') {
+      try {
+        const parsed = JSON.parse(r.value);
+        if (parsed && typeof parsed === 'object') {
+          applyDeviceAccessPolicyPatch(parsed);
         }
       } catch (_) {}
     }
@@ -646,13 +955,15 @@ async function upsertAccountRow(client, a) {
       created_at, last_used, last_keepalive, use_count, success_count,
       success_since_use, last_success_at, ok, note, synced_at,
       proxy, proxy_ip, proxy_status, proxy_error, proxy_assigned_at,
-      checked_at, muse_locked, quota, cooldown_until, quota_streak, updated_at
+      checked_at, muse_locked, quota, cooldown_until, quota_streak,
+      daily_day, daily_video_count, daily_rest_until, daily_last_video_at, updated_at
     ) VALUES (
       $1,$2,$3::jsonb,$4::jsonb,$5,$6,$7,
       $8,$9,$10,$11,$12,
       $13,$14,$15,$16,$17,
       $18,$19,$20,$21,$22,
-      $23,$24,$25::jsonb,$26,$27,NOW()
+      $23,$24,$25::jsonb,$26,$27,
+      $28,$29,$30,$31,NOW()
     )
     ON CONFLICT (id) DO UPDATE SET
       label = EXCLUDED.label,
@@ -680,6 +991,10 @@ async function upsertAccountRow(client, a) {
       quota = EXCLUDED.quota,
       cooldown_until = EXCLUDED.cooldown_until,
       quota_streak = EXCLUDED.quota_streak,
+      daily_day = EXCLUDED.daily_day,
+      daily_video_count = EXCLUDED.daily_video_count,
+      daily_rest_until = EXCLUDED.daily_rest_until,
+      daily_last_video_at = EXCLUDED.daily_last_video_at,
       updated_at = NOW()`,
     [
       a.id,
@@ -709,6 +1024,10 @@ async function upsertAccountRow(client, a) {
       a.quota ? JSON.stringify(a.quota) : null,
       cdVal,
       qsVal,
+      a.daily_day || null,
+      Math.max(0, Math.floor(Number(a.daily_video_count || 0))),
+      Number(a.daily_rest_until || 0) > nowSec() ? Number(a.daily_rest_until) : null,
+      a.daily_last_video_at ? Math.floor(Number(a.daily_last_video_at)) : null,
     ]
   );
 }
@@ -771,6 +1090,91 @@ function inCooldown(aid, now = nowSec()) {
   return (state.cooldownUntil.get(aid) || 0) > now;
 }
 
+function applyDailyPacingConfigPatch(raw) {
+  if (!raw || typeof raw !== 'object') return;
+  const p = state.dailyPacing;
+  if (raw.enabled !== undefined) p.enabled = Boolean(raw.enabled);
+  if (raw.max_videos_per_day !== undefined) {
+    const n = parseInt(raw.max_videos_per_day, 10);
+    if (Number.isFinite(n) && n >= 1 && n <= 100) p.max_videos_per_day = n;
+  }
+  if (raw.gap_min_hours !== undefined) {
+    const n = parseFloat(raw.gap_min_hours);
+    if (Number.isFinite(n) && n >= 0 && n <= 72) p.gap_min_hours = n;
+  }
+  if (raw.gap_max_hours !== undefined) {
+    const n = parseFloat(raw.gap_max_hours);
+    if (Number.isFinite(n) && n >= 0 && n <= 72) p.gap_max_hours = n;
+  }
+  if (p.gap_max_hours < p.gap_min_hours) p.gap_max_hours = p.gap_min_hours;
+  if (raw.tz_offset_hours !== undefined) {
+    const n = parseFloat(raw.tz_offset_hours);
+    if (Number.isFinite(n) && n >= -12 && n <= 14) p.tz_offset_hours = n;
+  }
+}
+
+function pacingDayKey(tsSec = nowSec()) {
+  const offMs = (Number(state.dailyPacing.tz_offset_hours) || 7) * 3600 * 1000;
+  return new Date(tsSec * 1000 + offMs).toISOString().slice(0, 10);
+}
+
+function startOfNextPacingDaySec(tsSec = nowSec()) {
+  const offSec = (Number(state.dailyPacing.tz_offset_hours) || 7) * 3600;
+  const dayStartShifted = Math.floor((tsSec + offSec) / 86400) * 86400;
+  return dayStartShifted + 86400 - offSec;
+}
+
+function randomPacingGapSec() {
+  const loH = Math.max(0, Number(state.dailyPacing.gap_min_hours) || 0);
+  const hiH = Math.max(loH, Number(state.dailyPacing.gap_max_hours) || 0);
+  const lo = loH * 3600;
+  const hi = hiH * 3600;
+  return Math.round(lo + Math.random() * (hi - lo));
+}
+
+function getDailyVideoCount(acc, now = nowSec()) {
+  if (!acc) return 0;
+  const today = pacingDayKey(now);
+  return acc.daily_day === today ? Math.max(0, parseInt(acc.daily_video_count || 0, 10) || 0) : 0;
+}
+
+function inDailyRest(acc, now = nowSec()) {
+  if (!state.dailyPacing.enabled || !acc) return false;
+  if ((Number(acc.daily_rest_until) || 0) > now) return true;
+  const maxDay = Math.max(1, parseInt(state.dailyPacing.max_videos_per_day, 10) || 2);
+  return getDailyVideoCount(acc, now) >= maxDay;
+}
+
+function dailyRestRemainingSec(acc, now = nowSec()) {
+  if (!state.dailyPacing.enabled || !acc) return 0;
+  const rem = Math.max(0, Math.floor((Number(acc.daily_rest_until) || 0) - now));
+  if (rem > 0) return rem;
+  const maxDay = Math.max(1, parseInt(state.dailyPacing.max_videos_per_day, 10) || 2);
+  if (getDailyVideoCount(acc, now) >= maxDay) {
+    return Math.max(0, Math.floor(startOfNextPacingDaySec(now) - now));
+  }
+  return 0;
+}
+
+function recordDailyVideoSuccess(acc, now = nowSec()) {
+  if (!acc) return;
+  if (acc.daily_last_video_at && now - Number(acc.daily_last_video_at) < 60) return;
+  const today = pacingDayKey(now);
+  const prevCnt = acc.daily_day === today ? Math.max(0, parseInt(acc.daily_video_count || 0, 10) || 0) : 0;
+  const nextCnt = prevCnt + 1;
+  acc.daily_day = today;
+  acc.daily_video_count = nextCnt;
+  acc.daily_last_video_at = Math.floor(now);
+  if (state.dailyPacing.enabled) {
+    const gapSec = randomPacingGapSec();
+    const maxDay = Math.max(1, parseInt(state.dailyPacing.max_videos_per_day, 10) || 2);
+    const nextRest = nextCnt >= maxDay
+      ? Math.max(startOfNextPacingDaySec(now), now + gapSec)
+      : now + gapSec;
+    acc.daily_rest_until = Math.max(Number(acc.daily_rest_until) || 0, Math.floor(nextRest));
+  }
+}
+
 function qualityRate(aid) {
   const arr = state.outcomes.get(aid);
   const n = arr ? arr.length : 0;
@@ -791,6 +1195,7 @@ function isAccountHealthy(acc, now = nowSec(), skipExhausted = null) {
   if (!acc || acc.enabled === false) return false;
   if (acc.muse_locked) return false;
   if (inCooldown(acc.id, now)) return false;
+  if (inDailyRest(acc, now)) return false;
   if (!acc.cookies || !acc.cookies.hatch_vml) return false;
   const useSkip = skipExhausted === null ? state.skipExhausted : Boolean(skipExhausted);
   if (useSkip && accountExhausted(acc)) return false;
@@ -857,7 +1262,8 @@ function recordTimeout(aid) {
   if (n >= 3) {
     const acc = state.accounts.get(aid);
     const neverOk = !acc || !acc.success_count;
-    const sec = neverOk ? 3 * 3600 : 3600;
+    const dryOver24h = !acc || !acc.last_success_at || (nowSec() - acc.last_success_at >= 24 * 3600);
+    const sec = (neverOk || dryOver24h) ? 4 * 3600 : 3600;
     state.cooldownUntil.set(aid, Math.max(state.cooldownUntil.get(aid) || 0, nowSec() + sec));
     markDirty(aid);
   }
@@ -1027,7 +1433,8 @@ function applyAccountFeedback(aid, clientId, fb) {
     acc.note = errMsg.includes('Noise OK') ? `${prefix}${errMsg}`.slice(0, 300) : 'Phiên hợp lệ · Sẵn sàng';
     recordVmOk(aid, fb.duration_s);
     markDirty(aid);
-  } else if (!isIp429 && !isNetworkFb && !isQuotaFb && !isTextOnlyFb && !isTimeoutFb && fb.outcome_ok !== undefined && fb.outcome_ok !== null) {
+  } else if (!isIp429 && !isNetworkFb && !isQuotaFb && fb.outcome_ok !== undefined && fb.outcome_ok !== null) {
+    // Feed smart dispatch scoring (effectiveLimit never freezes to 0 slots)
     recordOutcome(aid, Boolean(fb.outcome_ok));
   }
 
@@ -1038,8 +1445,10 @@ function applyAccountFeedback(aid, clientId, fb) {
   if (isQuotaFb) {
     recordQuotaExhausted(aid, isWeeklyQuotaText);
   } else if (fb.cooldown_seconds) {
-    const cd = Number(fb.cooldown_seconds);
+    let cd = Number(fb.cooldown_seconds);
     if (Number.isFinite(cd) && cd > 0) {
+      const dryOver24h = !acc.last_success_at || (nowSec() - acc.last_success_at >= 24 * 3600);
+      if (isTextOnlyFb && dryOver24h && cd < 4 * 3600) cd = 4 * 3600;
       state.cooldownUntil.set(aid, Math.max(state.cooldownUntil.get(aid) || 0, nowSec() + cd));
       markDirty(aid);
     }
@@ -1089,8 +1498,10 @@ function applyAccountFeedback(aid, clientId, fb) {
       else state.releaseCountedOk.delete(key);
     }
     if (shouldCount) {
+      const okNow = nowSec();
       acc.success_count = (acc.success_count || 0) + 1;
-      acc.last_success_at = nowInt();
+      acc.last_success_at = Math.floor(okNow);
+      recordDailyVideoSuccess(acc, okNow);
       state.quotaStreak.delete(aid);
       markDirty(aid);
     }
@@ -1158,6 +1569,10 @@ function addOrUpdateAccount({ label = '', cookies = {}, cookies_exp = {}, enable
     checked_at: null,
     muse_locked: !cookies.hatch_vml,
     quota: null,
+    daily_day: null,
+    daily_video_count: 0,
+    daily_rest_until: null,
+    daily_last_video_at: null,
   };
   state.accounts.set(aid, acc);
   state.labelIndex.set(acc.label.toLowerCase(), aid);
@@ -1204,7 +1619,7 @@ function getPoolSummary() {
   const total = all.length;
 
   const liveVml = all.filter(
-    (a) => a.enabled !== false && a.cookies && a.cookies.hatch_vml && !a.muse_locked && !inCooldown(a.id, now)
+    (a) => a.enabled !== false && a.cookies && a.cookies.hatch_vml && !a.muse_locked && !inCooldown(a.id, now) && !inDailyRest(a, now)
   );
   const allExhausted = liveVml.length > 0 && liveVml.every((a) => accountExhausted(a));
   const skipEx = allExhausted ? false : state.skipExhausted;
@@ -1215,7 +1630,10 @@ function getPoolSummary() {
   const cookieExpiredCount = all.filter((a) => isCookieExpiredLock(a)).length;
   const deadCount = all.filter((a) => isDeadLock(a)).length;
   const exhausted = all.filter((a) => accountExhausted(a)).length;
-  const cooldownCount = all.filter((a) => a.enabled !== false && !a.muse_locked && inCooldown(a.id, now)).length;
+  const maxDayLimit = Math.max(1, parseInt(state.dailyPacing.max_videos_per_day, 10) || 2);
+  const dailyRestCount = all.filter((a) => a.enabled !== false && !a.muse_locked && !inCooldown(a.id, now) && inDailyRest(a, now)).length;
+  const dailyDoneTodayCount = all.filter((a) => a.enabled !== false && !a.muse_locked && getDailyVideoCount(a, now) >= maxDayLimit).length;
+  const cooldownCount = all.filter((a) => a.enabled !== false && !a.muse_locked && (inCooldown(a.id, now) || inDailyRest(a, now))).length;
   const disabledCount = all.filter((a) => a.enabled === false).length;
 
   const maxPerAcc = state.maxJobsPerAccount || 1;
@@ -1279,6 +1697,9 @@ function getPoolSummary() {
     dead_accounts: deadCount,
     exhausted_accounts: exhausted,
     cooldown_accounts: cooldownCount,
+    daily_rest_accounts: dailyRestCount,
+    daily_done_today_accounts: dailyDoneTodayCount,
+    daily_pacing: Object.assign({}, state.dailyPacing, { day_key: pacingDayKey(now) }),
     disabled_accounts: disabledCount,
     low_quality_accounts: lowQualityCount,
     max_slots_per_account: maxPerAcc,
@@ -1433,18 +1854,42 @@ function checkCookieCsrf(req) {
 }
 
 function resolveAuthRole(req) {
+  const strictDev = Boolean(state.deviceAccess && state.deviceAccess.enabled);
+  const cand = extractKey(req);
+  if (cand) {
+    if (timingSafeEquals(cand, ADMIN_KEY)) return { role: 'admin', via: 'key' };
+    if (timingSafeEquals(cand, HUB_API_KEY)) return { role: 'worker', via: 'key' };
+    if (READONLY_KEY && timingSafeEquals(cand, READONLY_KEY)) return { role: 'readonly', via: 'key' };
+    if (timingSafeEquals(cand, SHOPEE_API_KEY)) return { role: 'speed', via: 'key' };
+    return { role: null, invalidKey: true, deviceDenied: strictDev };
+  }
+  if (strictDev) {
+    const lan = getDirectLanPeerInfo(req);
+    if (lan) {
+      if (!checkCookieCsrf(req)) return { role: null, csrfFailed: true };
+      return { role: 'admin', via: 'mac', mac: lan.mac, deviceLabel: lan.label };
+    }
+    const devHit = getTrustedDeviceFromReq(req);
+    if (devHit) {
+      if (!checkCookieCsrf(req)) return { role: null, csrfFailed: true };
+      return { role: 'admin', via: 'device', deviceId: devHit.device.id, deviceLabel: devHit.device.label, rawDeviceToken: devHit.rawToken };
+    }
+    // In strict mode, legacy browser session cookies are rejected on untrusted devices.
+    if (!state.deviceAccess.strict_disable_password_login) {
+      const sess = getSessionFromReq(req);
+      if (sess && sess.r) {
+        if (!checkCookieCsrf(req)) return { role: null, csrfFailed: true };
+        return { role: sess.r, via: 'cookie' };
+      }
+    }
+    return { role: null, deviceDenied: true };
+  }
   const sess = getSessionFromReq(req);
   if (sess && sess.r) {
     if (!checkCookieCsrf(req)) return { role: null, csrfFailed: true };
     return { role: sess.r, via: 'cookie' };
   }
-  const cand = extractKey(req);
-  if (!cand) return { role: null };
-  if (timingSafeEquals(cand, ADMIN_KEY)) return { role: 'admin', via: 'key' };
-  if (timingSafeEquals(cand, HUB_API_KEY)) return { role: 'worker', via: 'key' };
-  if (READONLY_KEY && timingSafeEquals(cand, READONLY_KEY)) return { role: 'readonly', via: 'key' };
-  if (timingSafeEquals(cand, SHOPEE_API_KEY)) return { role: 'speed', via: 'key' };
-  return { role: null, invalidKey: true };
+  return { role: null };
 }
 
 function requireRole(allowedRoles) {
@@ -1468,6 +1913,11 @@ function requireRole(allowedRoles) {
       });
     }
     if (auth.invalidKey) recordAuthFailure(ip);
+    if (auth.deviceDenied && !auth.invalidKey) {
+      return res.status(403).json({
+        detail: 'Truy cập bị từ chối: thiết bị không nằm trong danh sách được cấp phép.',
+      });
+    }
     return res.status(401).json({
       detail: 'Chưa xác thực hoặc khóa không hợp lệ.',
     });
@@ -1518,6 +1968,14 @@ app.post('/api/auth/login', (req, res) => {
   if (!checkAuthRateLimit(ip)) {
     return res.status(429).json({ ok: false, detail: 'Quá nhiều lần đăng nhập sai. Vui lòng thử lại sau 15 phút.' });
   }
+  if (state.deviceAccess.enabled && state.deviceAccess.strict_disable_password_login) {
+    const trusted = Boolean(getDirectLanPeerInfo(req) || getTrustedDeviceFromReq(req));
+    if (!trusted) {
+      recordAuthFailure(ip);
+      return res.status(403).json({ ok: false, detail: 'Truy cập bị từ chối: thiết bị không được phép.' });
+    }
+    return res.json({ ok: true, role: 'admin' });
+  }
   const key = String((req.body || {}).key || '').trim();
   if (!key) {
     return res.status(400).json({ ok: false, detail: 'Vui lòng nhập khóa truy cập.' });
@@ -1545,8 +2003,189 @@ app.post('/api/auth/logout', (req, res) => {
 
 app.get('/api/auth/session', (req, res) => {
   const auth = resolveAuthRole(req);
-  if (!auth.role) return res.status(401).json({ ok: false, authenticated: false });
-  return res.json({ ok: true, authenticated: true, role: auth.role });
+  if (!auth.role) {
+    return res.status(auth.deviceDenied ? 403 : 401).json({ ok: false, authenticated: false });
+  }
+  return res.json({
+    ok: true,
+    authenticated: true,
+    role: auth.role,
+    via: auth.via || '',
+    device_label: auth.deviceLabel || '',
+  });
+});
+
+// One-time device enrollment flow (GET renders confirm button so link-preview bots never consume the token)
+app.get('/pair/:token', (req, res) => {
+  res.setHeader('Content-Security-Policy', HTML_CSP);
+  res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+  res.setHeader('Referrer-Policy', 'same-origin');
+  const ip = getRealClientIp(req);
+  if (!checkAuthRateLimit(ip)) return res.status(429).type('html').send(renderDeniedHtml());
+  const tok = String(req.params.token || '').trim();
+  if (!/^[A-Za-z0-9_-]{20,128}$/.test(tok)) {
+    recordAuthFailure(ip);
+    console.log(`[Pair] GET denied (bad_format) ip=${ip}`);
+    return res.status(403).type('html').send(renderDeniedHtml());
+  }
+  const hash = sha256Hex(tok);
+  const now = nowInt();
+  const entry = (state.deviceAccess.enroll_tokens || []).find(
+    (t) => t && timingSafeEquals(t.token_hash, hash) && (t.expires_at || 0) > now && (t.uses || 0) < (t.max_uses || 1)
+  );
+  if (!entry) {
+    recordAuthFailure(ip);
+    console.log(`[Pair] GET denied (not_found_or_expired) ip=${ip}`);
+    return res.status(403).type('html').send(renderDeniedHtml());
+  }
+  console.log(`[Pair] GET ok label=${entry.label} ip=${ip} host=${req.headers.host || ''}`);
+  const safeLbl = escapeHtml(entry.label || 'Thiết bị mới');
+  const safeTok = escapeHtml(tok);
+  return res.status(200).type('html').send(
+    `<!DOCTYPE html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>Kích hoạt thiết bị</title><style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0b1120;color:#e2e8f0;font-family:system-ui,-apple-system,sans-serif;padding:20px}.box{max-width:400px;width:100%;background:#131c31;border:1px solid #24324c;border-radius:14px;padding:24px;text-align:center}h1{margin:0 0 8px;font-size:19px}p{margin:0 0 18px;color:#94a3b8;font-size:13.5px;line-height:1.5}button{width:100%;background:#16a34a;color:#fff;border:0;border-radius:9px;padding:12px 16px;font-size:15px;font-weight:700;cursor:pointer}</style></head><body><div class="box"><h1>Kích hoạt thiết bị tin cậy</h1><p>Thiết bị: <b>${safeLbl}</b><br>Link chỉ dùng 1 lần duy nhất. Bấm nút bên dưới trên chính trình duyệt bạn muốn xem Hub.</p><form method="POST" action="/pair/${safeTok}"><button type="submit">Kích hoạt thiết bị này</button></form></div></body></html>`
+  );
+});
+
+app.post('/pair/:token', async (req, res) => {
+  res.setHeader('Content-Security-Policy', HTML_CSP);
+  res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+  res.setHeader('Referrer-Policy', 'same-origin');
+  const ip = getRealClientIp(req);
+  if (!checkAuthRateLimit(ip)) return res.status(429).type('html').send(renderDeniedHtml());
+  const origin = String(req.headers.origin || '').trim();
+  const host = String(req.headers.host || '').trim();
+  const sfs = String(req.headers['sec-fetch-site'] || '').trim().toLowerCase();
+  if (sfs === 'cross-site') {
+    console.log(`[Pair] POST denied (cross_site) ip=${ip} origin=${origin} host=${host}`);
+    return res.status(403).type('html').send(renderDeniedHtml());
+  }
+  if (origin && origin.toLowerCase() !== 'null' && host) {
+    try {
+      const originHost = new URL(origin).host.toLowerCase();
+      if (originHost !== host.toLowerCase()) {
+        console.log(`[Pair] POST denied (origin_mismatch) ip=${ip} origin=${origin} host=${host}`);
+        return res.status(403).type('html').send(renderDeniedHtml());
+      }
+    } catch (_) {
+      console.log(`[Pair] POST denied (origin_parse) ip=${ip} origin=${origin} host=${host}`);
+      return res.status(403).type('html').send(renderDeniedHtml());
+    }
+  }
+  const tok = String(req.params.token || '').trim();
+  if (!/^[A-Za-z0-9_-]{20,128}$/.test(tok)) {
+    recordAuthFailure(ip);
+    console.log(`[Pair] POST denied (bad_format) ip=${ip}`);
+    return res.status(403).type('html').send(renderDeniedHtml());
+  }
+  const hash = sha256Hex(tok);
+  const now = nowInt();
+  const entry = (state.deviceAccess.enroll_tokens || []).find(
+    (t) => t && timingSafeEquals(t.token_hash, hash) && (t.expires_at || 0) > now && (t.uses || 0) < (t.max_uses || 1)
+  );
+  if (!entry) {
+    recordAuthFailure(ip);
+    console.log(`[Pair] POST denied (not_found_or_expired) ip=${ip}`);
+    return res.status(403).type('html').send(renderDeniedHtml());
+  }
+  entry.uses = (entry.uses || 0) + 1;
+  const rawDeviceToken = crypto.randomBytes(32).toString('base64url');
+  const devRec = {
+    id: 'dev_' + crypto.randomBytes(6).toString('hex'),
+    label: String(entry.label || 'Trusted Device').slice(0, 64),
+    token_hash: sha256Hex(rawDeviceToken),
+    created_at: now,
+    last_seen_at: now,
+    last_ip: ip,
+    user_agent: String(req.headers['user-agent'] || '').slice(0, 160),
+  };
+  state.deviceAccess.trusted_devices.push(devRec);
+  await saveDeviceAccessPolicy();
+  clearAuthFailures(ip);
+  setDeviceCookie(req, res, rawDeviceToken, DEVICE_COOKIE_TTL_SEC);
+  console.log(`[Pair] POST SUCCESS id=${devRec.id} label=${devRec.label} ip=${ip} origin=${origin || '(none)'}`);
+  const safeLbl = escapeHtml(devRec.label);
+  return res.status(200).type('html').send(
+    `<!DOCTYPE html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><meta http-equiv="refresh" content="1;url=/"><title>Kích hoạt thành công</title><style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0b1120;color:#e2e8f0;font-family:system-ui,-apple-system,sans-serif;padding:20px}.box{max-width:400px;width:100%;background:#131c31;border:1px solid #166534;border-radius:14px;padding:24px;text-align:center}h1{margin:0 0 8px;font-size:19px;color:#4ade80}p{margin:0 0 18px;color:#94a3b8;font-size:13.5px;line-height:1.5}a{display:block;background:#16a34a;color:#fff;text-decoration:none;border-radius:9px;padding:12px 16px;font-size:15px;font-weight:700}</style></head><body><div class="box"><h1>✅ Đã kích hoạt thành công</h1><p>Thiết bị <b>${safeLbl}</b> đã được lưu vĩnh viễn. Đang chuyển vào Dashboard...</p><a href="/">Mở Dashboard ngay →</a></div></body></html>`
+  );
+});
+
+app.get('/admin/security/device-access', adminAuth, (_req, res) => {
+  const p = state.deviceAccess;
+  const now = nowInt();
+  return res.json({
+    ok: true,
+    enabled: Boolean(p.enabled),
+    allowed_macs: p.allowed_macs || [],
+    mac_labels: p.mac_labels || {},
+    blocked_client_ids: p.blocked_client_ids || [],
+    allowed_client_ids: p.allowed_client_ids || [],
+    allow_local_loopback: Boolean(p.allow_local_loopback),
+    strict_disable_password_login: Boolean(p.strict_disable_password_login),
+    trusted_devices: (p.trusted_devices || []).map((d) => ({
+      id: d.id,
+      label: d.label,
+      created_at: d.created_at,
+      last_seen_at: d.last_seen_at,
+      last_ip: d.last_ip || '',
+      user_agent: d.user_agent || '',
+    })),
+    active_enroll_tokens_count: (p.enroll_tokens || []).filter((t) => (t.expires_at || 0) > now && (t.uses || 0) < (t.max_uses || 1)).length,
+  });
+});
+
+app.post('/admin/security/device-access', adminAuth, async (req, res) => {
+  applyDeviceAccessPolicyPatch(req.body || {});
+  await saveDeviceAccessPolicy();
+  return res.json({
+    ok: true,
+    enabled: state.deviceAccess.enabled,
+    allowed_macs: state.deviceAccess.allowed_macs,
+    mac_labels: state.deviceAccess.mac_labels,
+    blocked_client_ids: state.deviceAccess.blocked_client_ids,
+    allowed_client_ids: state.deviceAccess.allowed_client_ids,
+    strict_disable_password_login: state.deviceAccess.strict_disable_password_login,
+  });
+});
+
+app.post('/admin/security/device-access/pair-token', adminAuth, async (req, res) => {
+  const b = req.body || {};
+  const label = String(b.label || 'iPhone').trim().slice(0, 64) || 'iPhone';
+  const ttlSec = Math.max(60, Math.min(86400, parseInt(b.ttl_sec || '1800', 10) || 1800));
+  const maxUses = Math.max(1, Math.min(5, parseInt(b.max_uses || '1', 10) || 1));
+  const now = nowInt();
+  const rawTok = crypto.randomBytes(24).toString('base64url');
+  state.deviceAccess.enroll_tokens.push({
+    id: 'enr_' + crypto.randomBytes(4).toString('hex'),
+    label,
+    token_hash: sha256Hex(rawTok),
+    created_at: now,
+    expires_at: now + ttlSec,
+    max_uses: maxUses,
+    uses: 0,
+  });
+  await saveDeviceAccessPolicy();
+  return res.json({
+    ok: true,
+    label,
+    expires_at: now + ttlSec,
+    max_uses: maxUses,
+    pair_url: `${PUBLIC_BASE}/pair/${rawTok}`,
+  });
+});
+
+app.post('/admin/security/device-access/revoke', adminAuth, async (req, res) => {
+  const b = req.body || {};
+  if (b.revoke_all) {
+    state.deviceAccess.trusted_devices = [];
+    state.deviceAccess.enroll_tokens = [];
+  } else if (b.device_id) {
+    const did = String(b.device_id).trim();
+    state.deviceAccess.trusted_devices = (state.deviceAccess.trusted_devices || []).filter((d) => d.id !== did);
+  }
+  await saveDeviceAccessPolicy();
+  return res.json({ ok: true, trusted_count: state.deviceAccess.trusted_devices.length });
 });
 
 const adminHtmlPath = path.join(__dirname, 'public', 'admin.html');
@@ -1556,6 +2195,17 @@ const loginJsPath = path.join(__dirname, 'public', 'login.js');
 
 function servePortalPage(req, res) {
   res.setHeader('Content-Security-Policy', HTML_CSP);
+  if (state.deviceAccess.enabled) {
+    const auth = resolveAuthRole(req);
+    if (auth.role === 'admin' || auth.role === 'readonly') {
+      if (auth.via === 'device' && auth.rawDeviceToken) {
+        setDeviceCookie(req, res, auth.rawDeviceToken, DEVICE_COOKIE_TTL_SEC);
+      }
+      if (fs.existsSync(adminHtmlPath)) return res.sendFile(adminHtmlPath);
+      return res.status(404).send('Dashboard missing');
+    }
+    return res.status(403).type('html').send(renderDeniedHtml());
+  }
   const sess = getSessionFromReq(req);
   if (sess && (sess.r === 'admin' || sess.r === 'readonly')) {
     if (fs.existsSync(adminHtmlPath)) return res.sendFile(adminHtmlPath);
@@ -1570,6 +2220,7 @@ app.get('/admin', servePortalPage);
 
 app.get('/login.js', (_req, res) => {
   res.setHeader('Content-Security-Policy', HTML_CSP);
+  if (state.deviceAccess.enabled) return res.status(403).type('text/plain').send('Forbidden');
   if (fs.existsSync(loginJsPath)) return res.type('application/javascript; charset=utf-8').sendFile(loginJsPath);
   return res.status(404).send('missing');
 });
@@ -1581,6 +2232,24 @@ app.get('/admin/app.js', monitorAuth, (_req, res) => {
 });
 
 // ==================== /api/hub/* ENDPOINTS (100% WORKER COMPATIBLE) ====================
+app.use('/api/hub', (req, res, next) => {
+  const blockedCid = isBlockedClientRequest(req);
+  if (blockedCid) {
+    return res.status(403).json({
+      ok: false,
+      detail: `Truy cập bị từ chối: máy trạm '${blockedCid}' đã bị chặn.`,
+    });
+  }
+  const allowCheck = checkClientAllowlist(req);
+  if (!allowCheck.ok) {
+    return res.status(403).json({
+      ok: false,
+      detail: allowCheck.detail,
+    });
+  }
+  return next();
+});
+
 app.get('/api/hub/config', monitorAuth, (_req, res) => {
   res.json({
     success: true,
@@ -1668,7 +2337,7 @@ app.post('/api/hub/lease', hubAuth, (req, res) => {
 
   const all = Array.from(state.accounts.values());
   const liveVml = all.filter(
-    (a) => a.enabled !== false && a.cookies && a.cookies.hatch_vml && !a.muse_locked && !inCooldown(a.id, now)
+    (a) => a.enabled !== false && a.cookies && a.cookies.hatch_vml && !a.muse_locked && !inCooldown(a.id, now) && !inDailyRest(a, now)
   );
   if (useSkip && liveVml.length > 0 && liveVml.every((a) => accountExhausted(a))) {
     useSkip = false;
@@ -1676,9 +2345,13 @@ app.post('/api/hub/lease', hubAuth, (req, res) => {
 
   let pool = [];
   let aliveCount = 0;
+  const maxDayLimit = Math.max(1, parseInt(state.dailyPacing.max_videos_per_day, 10) || 2);
   for (const a of all) {
     if (!isAccountHealthy(a, now, useSkip)) continue;
-    const effLim = effectiveLimit(a.id, maxPerAcc, now);
+    let effLim = effectiveLimit(a.id, maxPerAcc, now);
+    if (state.dailyPacing.enabled) {
+      effLim = Math.min(effLim, Math.max(0, maxDayLimit - getDailyVideoCount(a, now)));
+    }
     if (effLim <= 0) continue;
     aliveCount++;
     const curSlots = (state.activeLeases.get(a.id) || []).length;
@@ -2012,7 +2685,8 @@ app.get('/admin/accounts', monitorAuth, (req, res) => {
   for (const a of state.accounts.values()) {
     const ck = a.cookies || {};
     const hasVml = Boolean(ck.hatch_vml);
-    const cdRem = Math.max(0, Math.floor((state.cooldownUntil.get(a.id) || 0) - now));
+    const dailyRestRem = dailyRestRemainingSec(a, now);
+    const cdRem = Math.max(Math.max(0, Math.floor((state.cooldownUntil.get(a.id) || 0) - now)), dailyRestRem);
     const busySlots = (state.activeLeases.get(a.id) || []).length;
     const { rate, n } = qualityRate(a.id);
     const exh = accountExhausted(a);
@@ -2053,6 +2727,9 @@ app.get('/admin/accounts', monitorAuth, (req, res) => {
       quota_exhausted: exh,
       quota: a.quota || null,
       cooldown_remaining: cdRem,
+      daily_video_count: getDailyVideoCount(a, now),
+      daily_video_limit: state.dailyPacing.max_videos_per_day,
+      daily_rest_remaining: dailyRestRem,
       busy_slots: busySlots,
       quality_rate: rate !== null ? Math.round(rate * 100) : null,
       quality_samples: n,
@@ -2333,11 +3010,16 @@ app.post('/admin/settings', adminAuth, async (req, res) => {
     state.skipExhausted = Boolean(b.skip_exhausted);
     await saveSetting('skip_exhausted', state.skipExhausted);
   }
+  if (b.daily_pacing && typeof b.daily_pacing === 'object') {
+    applyDailyPacingConfigPatch(b.daily_pacing);
+    await saveSetting('daily_pacing_config', JSON.stringify(state.dailyPacing));
+  }
   return res.json({
     success: true,
     max_jobs_per_account: state.maxJobsPerAccount,
     dispatch_mode: state.dispatchMode,
     skip_exhausted: state.skipExhausted,
+    daily_pacing: state.dailyPacing,
   });
 });
 
@@ -2447,6 +3129,7 @@ function applyAutoHealConfigPatch(patch) {
   if (patch.max_restarts_per_hour !== undefined) cfg.max_restarts_per_hour = Math.max(0, Math.min(10, parseInt(patch.max_restarts_per_hour, 10) || 2));
   if (patch.min_disk_gb !== undefined) cfg.min_disk_gb = Math.max(1.0, Math.min(50.0, Number(patch.min_disk_gb) || 3.0));
   if (patch.out_disk_guard_gb !== undefined) cfg.out_disk_guard_gb = Math.max(5.0, Math.min(100.0, Number(patch.out_disk_guard_gb) || 16.0));
+  if (patch.auto_refresh_401_enabled !== undefined) cfg.auto_refresh_401_enabled = Boolean(patch.auto_refresh_401_enabled);
   if (patch.auto_refresh_401_threshold !== undefined) cfg.auto_refresh_401_threshold = Math.max(5, Math.min(500, parseInt(patch.auto_refresh_401_threshold, 10) || 20));
   if (patch.auto_refresh_401_cooldown_s !== undefined) cfg.auto_refresh_401_cooldown_s = Math.max(180, Math.min(7200, parseInt(patch.auto_refresh_401_cooldown_s, 10) || 900));
   if (patch.save_queue_stuck_threshold !== undefined) cfg.save_queue_stuck_threshold = Math.max(20, Math.min(500, parseInt(patch.save_queue_stuck_threshold, 10) || 80));
@@ -2777,9 +3460,10 @@ async function runAutoHealTick() {
 
   // 0) Auto-Refresh HTTP-401 expired cookies (0-Chrome) delegated to the lowest-CPU online v1.3.23+ workstation
   //    Skip domains with broken OTP inbox (e.g. @monteam.net) so Watchdog never loops 0/250 every 30 minutes.
+  const refEnabled = cfg.auto_refresh_401_enabled !== false;
   const refThresh = Math.max(5, parseInt(cfg.auto_refresh_401_threshold, 10) || 20);
   const refCool = Math.max(180, parseInt(cfg.auto_refresh_401_cooldown_s, 10) || 900);
-  if (refreshable401Count >= refThresh && now - (state.lastAutoRefresh401 || 0) >= refCool) {
+  if (refEnabled && refreshable401Count >= refThresh && now - (state.lastAutoRefresh401 || 0) >= refCool) {
     const bestCid = pickBestRefreshNode(now);
     if (bestCid) {
       state.lastAutoRefresh401 = now;
@@ -3018,6 +3702,7 @@ app.get('/admin/autoheal', monitorAuth, (_req, res) => {
       min_disk_gb: cfg.min_disk_gb,
       save_queue_stuck_threshold: cfg.save_queue_stuck_threshold,
       offline_alert_minutes: cfg.offline_alert_minutes,
+      auto_refresh_401_enabled: cfg.auto_refresh_401_enabled !== false,
       node_enabled: cfg.node_enabled || {},
       paused_nodes: cfg.paused_nodes || {},
     },
@@ -3320,6 +4005,333 @@ app.post('/admin/remote/command', adminAuth, async (req, res) => {
     targets,
     commands: issued,
     acks,
+  });
+});
+
+// ==================== CENTRALIZED VPN LEASE POOL ====================
+const VPN_DEFAULT_TTL_SEC = 120;
+const VPN_MAX_TTL_SEC = 300;
+const VPN_DEFAULT_COOLDOWN_SEC = 190;
+
+function pruneVpnLeases(now) {
+  for (const [key, lease] of state.vpnLeases.entries()) {
+    if (!lease || (lease.expires_at || 0) <= now) {
+      state.vpnLeases.delete(key);
+    }
+  }
+  for (const [key, cd] of state.vpnCooldowns.entries()) {
+    if (!cd || (cd.until || 0) <= now) {
+      state.vpnCooldowns.delete(key);
+    }
+  }
+}
+
+function normVpnName(raw) {
+  return String(raw || '').trim().toLowerCase();
+}
+
+function vpnAccountGroup(name) {
+  const s = normVpnName(name);
+  const m = s.match(/^(?:wg|acc)(\d+)-/);
+  if (m && m[1]) return `acc${m[1]}`;
+  return 'acc1';
+}
+
+app.post('/api/hub/vpn/lease', hubAuth, (req, res) => {
+  const now = nowSec();
+  pruneVpnLeases(now);
+  const b = req.body || {};
+  const clientId = String(b.client_id || req.headers['x-client-id'] || '').trim().slice(0, 80);
+  if (!clientId) return res.status(400).json({ ok: false, detail: 'Thiếu client_id' });
+
+  const rawCandidates = Array.isArray(b.candidates) ? b.candidates : [];
+  const seen = new Set();
+  const candidates = [];
+  for (const c of rawCandidates) {
+    const k = normVpnName(c);
+    if (k && !seen.has(k)) {
+      seen.add(k);
+      candidates.push(k);
+    }
+  }
+  if (candidates.length === 0) {
+    return res.status(400).json({ ok: false, detail: 'Danh sách candidates rỗng' });
+  }
+
+  const ttlSec = Math.max(30, Math.min(VPN_MAX_TTL_SEC, parseInt(b.ttl_sec || VPN_DEFAULT_TTL_SEC, 10) || VPN_DEFAULT_TTL_SEC));
+  const maxPerClient = Math.max(1, Math.min(20, parseInt(b.max_per_client || '6', 10) || 6));
+  const maxGlobal = Math.max(1, Math.min(30, parseInt(b.max_global || '18', 10) || 18));
+  const maxPerAccount = Math.max(1, Math.min(10, parseInt(b.max_per_account || '9', 10) || 9));
+  const maxPerClientAccount = Math.max(1, Math.min(10, parseInt(b.max_per_client_account || '3', 10) || 3));
+  const shuffle = b.shuffle !== false;
+
+  let clientActive = 0;
+  const acctGlobal = {};
+  const acctClient = {};
+  for (const lease of state.vpnLeases.values()) {
+    const ag = lease.account_group || vpnAccountGroup(lease.vpn_name);
+    acctGlobal[ag] = (acctGlobal[ag] || 0) + 1;
+    if (lease.client_id === clientId) {
+      clientActive++;
+      acctClient[ag] = (acctClient[ag] || 0) + 1;
+    }
+  }
+  const globalActive = state.vpnLeases.size;
+
+  if (clientActive >= maxPerClient) {
+    return res.json({
+      ok: false,
+      reason: 'client_limit_reached',
+      wait_sec: 5,
+      client_active: clientActive,
+      global_active: globalActive,
+      max_per_client: maxPerClient,
+      max_global: maxGlobal,
+    });
+  }
+  if (globalActive >= maxGlobal) {
+    return res.json({
+      ok: false,
+      reason: 'global_limit_reached',
+      wait_sec: 10,
+      client_active: clientActive,
+      global_active: globalActive,
+      max_per_client: maxPerClient,
+      max_global: maxGlobal,
+    });
+  }
+
+  const order = candidates.slice();
+  if (shuffle && order.length > 1) {
+    for (let i = order.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      const tmp = order[i];
+      order[i] = order[j];
+      order[j] = tmp;
+    }
+  }
+  // Balance evenly across ProtonVPN accounts (prefer account with fewest leases on this client, then fewest globally)
+  order.sort((a, bName) => {
+    const ga = vpnAccountGroup(a);
+    const gb = vpnAccountGroup(bName);
+    const dc = (acctClient[ga] || 0) - (acctClient[gb] || 0);
+    if (dc !== 0) return dc;
+    return (acctGlobal[ga] || 0) - (acctGlobal[gb] || 0);
+  });
+
+  const canTakeAccount = (name) => {
+    const ag = vpnAccountGroup(name);
+    if ((acctGlobal[ag] || 0) >= maxPerAccount) return false;
+    if ((acctClient[ag] || 0) >= maxPerClientAccount) return false;
+    return true;
+  };
+
+  // Priority 1: completely free, within per-account cap, and not in any cooldown
+  // Priority 2: free, within per-account cap, and in cooldown only from this same client_id
+  let chosen = '';
+  for (const name of order) {
+    if (state.vpnLeases.has(name)) continue;
+    if (!canTakeAccount(name)) continue;
+    if (!state.vpnCooldowns.has(name)) {
+      chosen = name;
+      break;
+    }
+  }
+  if (!chosen) {
+    for (const name of order) {
+      if (state.vpnLeases.has(name)) continue;
+      if (!canTakeAccount(name)) continue;
+      const cd = state.vpnCooldowns.get(name);
+      if (cd && cd.prev_client === clientId) {
+        chosen = name;
+        break;
+      }
+    }
+  }
+
+  if (!chosen) {
+    return res.json({
+      ok: false,
+      reason: 'all_busy',
+      wait_sec: 10,
+      client_active: clientActive,
+      global_active: globalActive,
+      max_per_client: maxPerClient,
+      max_global: maxGlobal,
+    });
+  }
+
+  const chosenAcct = vpnAccountGroup(chosen);
+  const clientIp = String(req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for'] || req.ip || '').split(',')[0].trim();
+  state.vpnCooldowns.delete(chosen);
+  state.vpnLeases.set(chosen, {
+    vpn_name: chosen,
+    account_group: chosenAcct,
+    client_id: clientId,
+    client_ip: clientIp,
+    leased_at: now,
+    expires_at: now + ttlSec,
+    last_heartbeat: now,
+  });
+
+  return res.json({
+    ok: true,
+    vpn_name: chosen,
+    account_group: chosenAcct,
+    account_active: (acctGlobal[chosenAcct] || 0) + 1,
+    max_per_account: maxPerAccount,
+    lease_ttl: ttlSec,
+    client_active: clientActive + 1,
+    global_active: state.vpnLeases.size,
+    max_per_client: maxPerClient,
+    max_global: maxGlobal,
+  });
+});
+
+app.post('/api/hub/vpn/heartbeat', hubAuth, (req, res) => {
+  const now = nowSec();
+  pruneVpnLeases(now);
+  const b = req.body || {};
+  const clientId = String(b.client_id || req.headers['x-client-id'] || '').trim().slice(0, 80);
+  if (!clientId) return res.status(400).json({ ok: false, detail: 'Thiếu client_id' });
+
+  const ttlSec = Math.max(30, Math.min(VPN_MAX_TTL_SEC, parseInt(b.ttl_sec || VPN_DEFAULT_TTL_SEC, 10) || VPN_DEFAULT_TTL_SEC));
+  const maxPerClient = Math.max(1, Math.min(20, parseInt(b.max_per_client || '6', 10) || 6));
+  const maxGlobal = Math.max(1, Math.min(30, parseInt(b.max_global || '18', 10) || 18));
+  const maxPerAccount = Math.max(1, Math.min(10, parseInt(b.max_per_account || '9', 10) || 9));
+  const names = Array.isArray(b.vpn_names) ? b.vpn_names.map(normVpnName).filter(Boolean) : [];
+  const clientIp = String(req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for'] || req.ip || '').split(',')[0].trim();
+
+  let clientActive = 0;
+  const acctGlobal = {};
+  for (const lease of state.vpnLeases.values()) {
+    const ag = lease.account_group || vpnAccountGroup(lease.vpn_name);
+    acctGlobal[ag] = (acctGlobal[ag] || 0) + 1;
+    if (lease.client_id === clientId) clientActive++;
+  }
+
+  const renewed = [];
+  const lost = [];
+  for (const name of names) {
+    const cur = state.vpnLeases.get(name);
+    const ag = vpnAccountGroup(name);
+    if (cur && cur.client_id === clientId) {
+      cur.expires_at = now + ttlSec;
+      cur.last_heartbeat = now;
+      renewed.push(name);
+    } else if (
+      !cur &&
+      !state.vpnCooldowns.has(name) &&
+      clientActive < maxPerClient &&
+      state.vpnLeases.size < maxGlobal &&
+      (acctGlobal[ag] || 0) < maxPerAccount
+    ) {
+      // Restore after Hub restart if nobody else took it and it was not just released
+      state.vpnLeases.set(name, {
+        vpn_name: name,
+        account_group: ag,
+        client_id: clientId,
+        client_ip: clientIp,
+        leased_at: now,
+        expires_at: now + ttlSec,
+        last_heartbeat: now,
+      });
+      clientActive++;
+      acctGlobal[ag] = (acctGlobal[ag] || 0) + 1;
+      renewed.push(name);
+    } else {
+      lost.push({ vpn_name: name, held_by: cur ? cur.client_id : '' });
+    }
+  }
+  return res.json({
+    ok: true,
+    renewed,
+    lost,
+    global_active: state.vpnLeases.size,
+  });
+});
+
+app.post('/api/hub/vpn/release', hubAuth, (req, res) => {
+  const now = nowSec();
+  pruneVpnLeases(now);
+  const b = req.body || {};
+  const clientId = String(b.client_id || req.headers['x-client-id'] || '').trim().slice(0, 80);
+  if (!clientId) return res.status(400).json({ ok: false, detail: 'Thiếu client_id' });
+
+  const releaseAll = Boolean(b.release_all);
+  const cooldownSec = Math.max(0, Math.min(600, parseInt(b.cooldown_sec !== undefined ? b.cooldown_sec : VPN_DEFAULT_COOLDOWN_SEC, 10) || 0));
+  const reason = String(b.reason || 'released').slice(0, 80);
+  const targets = releaseAll
+    ? Array.from(state.vpnLeases.entries()).filter(([, l]) => l.client_id === clientId).map(([k]) => k)
+    : (Array.isArray(b.vpn_names) ? b.vpn_names.map(normVpnName).filter(Boolean) : []);
+
+  const released = [];
+  for (const name of targets) {
+    const cur = state.vpnLeases.get(name);
+    if (cur && cur.client_id === clientId) {
+      state.vpnLeases.delete(name);
+      if (cooldownSec > 0) {
+        state.vpnCooldowns.set(name, {
+          until: now + cooldownSec,
+          prev_client: clientId,
+          reason,
+        });
+      }
+      released.push(name);
+    }
+  }
+  return res.json({
+    ok: true,
+    released,
+    global_active: state.vpnLeases.size,
+  });
+});
+
+app.get('/api/hub/vpn/status', requireRole(['admin', 'readonly', 'worker']), (_req, res) => {
+  const now = nowSec();
+  pruneVpnLeases(now);
+  const leases = [];
+  const byClient = {};
+  const byAccount = {};
+  for (const l of state.vpnLeases.values()) {
+    const ag = l.account_group || vpnAccountGroup(l.vpn_name);
+    leases.push({
+      vpn_name: l.vpn_name,
+      account_group: ag,
+      client_id: l.client_id,
+      client_ip: l.client_ip || '',
+      held_sec: Math.max(0, Math.round(now - (l.leased_at || now))),
+      ttl_left_sec: Math.max(0, Math.round((l.expires_at || now) - now)),
+    });
+    if (!byClient[l.client_id]) byClient[l.client_id] = [];
+    byClient[l.client_id].push(l.vpn_name);
+    if (!byAccount[ag]) byAccount[ag] = [];
+    byAccount[ag].push(l.vpn_name);
+  }
+  const accountCounts = {};
+  for (const [ag, arr] of Object.entries(byAccount)) {
+    accountCounts[ag] = arr.length;
+  }
+  const cooldowns = [];
+  for (const [name, cd] of state.vpnCooldowns.entries()) {
+    cooldowns.push({
+      vpn_name: name,
+      account_group: vpnAccountGroup(name),
+      prev_client: cd.prev_client || '',
+      left_sec: Math.max(0, Math.round((cd.until || now) - now)),
+      reason: cd.reason || '',
+    });
+  }
+  return res.json({
+    ok: true,
+    server_time: now,
+    active_count: leases.length,
+    cooldown_count: cooldowns.length,
+    by_client: byClient,
+    by_account: byAccount,
+    account_counts: accountCounts,
+    leases,
+    cooldowns,
   });
 });
 

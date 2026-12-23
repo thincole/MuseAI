@@ -370,6 +370,15 @@ def _activate_session(
                 return "dead", cur_ck, cur_exp, f"dead:{status_val or vm_state}"
             if cur_ck.get("hatch_vml"):
                 break
+            if status_val == "unavailable":
+                try:
+                    rc = _call("GET", "https://muse.ai/api/auth/check", timeout=12.0)
+                    _merge_set_cookies(rc, cur_ck, cur_exp)
+                    rc_txt = (rc.text or "").lower()
+                    if rc.status_code == 403 and ("checkpoint" in rc_txt or "checkpoint_url" in rc_txt):
+                        return "checkpoint", cur_ck, cur_exp, "auth_check_403:checkpointRequired"
+                except Exception:
+                    pass
             last_err = f"no_vml:{status_val or '?'}"
         except Exception as exc:
             last_err = f"{type(exc).__name__}:{str(exc)[:80]}"
