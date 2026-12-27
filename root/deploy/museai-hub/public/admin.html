@@ -38,6 +38,11 @@
   .tbl-wrap { overflow-x:auto; }
   .sub-meta { font-size:11px; color:var(--dim); }
   .note-cell { max-width:260px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .chip-row { display:flex; flex-wrap:wrap; gap:6px; align-items:center; margin-bottom:8px; }
+  .chip { display:inline-flex; align-items:center; gap:5px; padding:3px 9px; border-radius:999px; font-size:11.5px; font-weight:600; background:rgba(34,197,94,.16); color:#4ade80; border:1px solid rgba(34,197,94,.35); font-family:ui-monospace,Consolas,monospace; }
+  .chip.blk { background:rgba(239,68,68,.16); color:#f87171; border-color:rgba(239,68,68,.35); }
+  .chip button { background:transparent; border:none; color:inherit; padding:0 2px; font-size:13px; line-height:1; cursor:pointer; opacity:.8; }
+  .chip button:hover { opacity:1; }
   .log-box { font-size:11.5px; color:var(--dim); font-family:ui-monospace,Consolas,monospace; background:#0b1120; border:1px solid #1e293b; border-radius:7px; padding:7px 9px; overflow-y:auto; }
   #toast { position:fixed; bottom:18px; right:18px; background:#0f172a; border:1px solid var(--pri); padding:10px 14px; border-radius:8px; display:none; font-size:13px; z-index:99; }
 </style>
@@ -122,11 +127,56 @@
         <label style="font-size:12px;color:var(--dim)">Chia TK:
           <select id="cfgMode"><option value="even">even</option><option value="smart">smart</option><option value="concentrate">concentrate</option></select>
         </label>
+        <label style="font-size:12px;color:var(--dim)" title="Giới hạn video tối đa/TK/ngày (UTC+7). 2/ngày: nghỉ 5–6h giữ TK Free bền qua tuần. 15/ngày: chạy liền không giãn cách.">Video/TK/ngày:
+          <select id="cfgDailyLimit">
+            <option value="2">2 video/acc/ngày (5–6h)</option>
+            <option value="15">15 video/acc/ngày (liền)</option>
+          </select>
+        </label>
         <button id="btnClearQuality" class="warn" type="button">Gỡ phạt Quality</button>
         <button id="btnResetAll" class="sec" type="button">Reset toàn bộ TK</button>
       </div>
     </div>
     <div id="clientsBox" class="tbl-wrap" style="font-size:12.5px;color:var(--dim)">Đang tải...</div>
+  </div>
+
+  <div class="card" id="deviceAccessCard">
+    <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+      <div>
+        <b>🔐 Cấp Phép Máy Trạm (allowed_client_ids) &amp; Bảo Mật Thiết Bị</b>
+        <span id="daStatusBadge" class="pill p-dim" style="margin-left:8px">Đang tải...</span>
+        <span id="daDirtyBadge" class="pill p-warn" style="margin-left:6px;display:none">Chưa lưu</span>
+      </div>
+      <div class="row">
+        <input id="daQuickAddClient" placeholder="Thêm nhanh Client ID (vd: vps-kt18)..." style="width:230px">
+        <button id="btnQuickAddClient" class="sec" type="button">➕ Thêm &amp; Lưu</button>
+        <button id="btnSaveClientAllowlist" class="ok" type="button">💾 Lưu Allowlist / Blocklist</button>
+      </div>
+    </div>
+    <div style="font-size:12px;color:var(--dim);margin-bottom:8px">
+      Chỉ các máy trạm có Client ID nằm trong <code>allowed_client_ids</code> mới được lấy acc / gọi API Hub (để trống = cho phép tất cả máy có API Key). Nhập nhiều ID cách nhau bởi <b>dấu phẩy</b> hoặc <b>xuống dòng</b> — tự động chuẩn hóa chữ thường và áp dụng ngay.
+    </div>
+    <div id="daAllowedChips" class="chip-row"></div>
+    <div class="row" style="align-items:stretch;gap:10px;margin-bottom:10px">
+      <div style="flex:2;min-width:260px">
+        <label for="daAllowedClients" style="font-size:12px;color:var(--dim);display:block;margin-bottom:4px">
+          <b>allowed_client_ids</b> — Danh sách máy trạm được phép:
+        </label>
+        <textarea id="daAllowedClients" rows="2" style="width:100%;font-family:ui-monospace,Consolas,monospace" placeholder="xeon-ct2a, xeon-aptm, vps-kt18"></textarea>
+      </div>
+      <div style="flex:1;min-width:200px">
+        <label for="daBlockedClients" style="font-size:12px;color:var(--dim);display:block;margin-bottom:4px">
+          <b>blocked_client_ids</b> — Danh sách máy bị chặn:
+        </label>
+        <textarea id="daBlockedClients" rows="2" style="width:100%;font-family:ui-monospace,Consolas,monospace" placeholder="desktop-xxx (tùy chọn)"></textarea>
+      </div>
+    </div>
+    <div class="row" style="border-top:1px solid #1e293b;padding-top:10px;font-size:12px;color:var(--dim)">
+      <input id="daPairLabel" placeholder="Tên trình duyệt / thiết bị mới cần cấp phép vào Dashboard (vd: XEON-CT2A Chrome)..." style="flex:1;min-width:240px">
+      <button id="btnCreatePairLink" class="sec" type="button">🔗 Tạo Link Ghép Đôi (30 phút)</button>
+      <span id="daTrustedSummary" class="sub-meta"></span>
+    </div>
+    <div id="daPairUrlBox" class="log-box" style="margin-top:8px;display:none"></div>
   </div>
 
   <div class="card">
@@ -198,6 +248,6 @@
   </div>
 </div>
 <div id="toast"></div>
-<script src="/admin/app.js" defer></script>
+<script src="/admin/app.js?v=3" defer></script>
 </body>
 </html>

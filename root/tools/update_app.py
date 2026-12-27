@@ -11,6 +11,7 @@ Hỗ trợ đồng thời 2 chế độ:
 """
 from __future__ import annotations
 
+import base64
 import os
 import shutil
 import ssl
@@ -44,6 +45,8 @@ VERSION_FILE = os.path.join(_ROOT_DIR, "version.txt")
 REQUIREMENTS_FILE = os.path.join(_ROOT_DIR, "requirements.txt")
 TARGET_REPO = "https://github.com/thincole/MuseAI.git"
 
+GITHUB_API_ZIP_URL = "https://api.github.com/repos/thincole/MuseAI/zipball/main"
+
 GITHUB_ZIP_URLS = [
     "https://codeload.github.com/thincole/MuseAI/zip/refs/heads/main",
     "https://github.com/thincole/MuseAI/archive/refs/heads/main.zip",
@@ -52,6 +55,7 @@ GITHUB_ZIP_URLS = [
 # Danh mục thư mục & file bảo mật cá nhân — TUYỆT ĐỐI KHÔNG GHI ĐÈ KHI CẬP NHẬT
 PROTECTED_ITEMS = {
     ".env",
+    ".gh_token",
     ".git",
     "data",
     "output",
@@ -69,15 +73,103 @@ PROTECTED_EXTENSIONS = (
 )
 
 
-def run_cmd(cmd: list[str], check: bool = False, capture: bool = False) -> subprocess.CompletedProcess:
-    kwargs = {
+def run_cmd(
+    cmd: list[str],
+    check: bool = False,
+    capture: bool = False,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess:
+    kwargs: dict = {
         "cwd": BASE_DIR,
         "text": True,
     }
+    if env is not None:
+        kwargs["env"] = env
     if capture:
         kwargs["stdout"] = subprocess.PIPE
         kwargs["stderr"] = subprocess.PIPE
     return subprocess.run(cmd, check=check, **kwargs)
+
+
+def _get_token_file_path() -> str:
+    return os.path.join(os.path.expanduser("~"), ".github_read_token")
+
+
+def _normalize_token(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    for line in raw.splitlines():
+        token = line.strip().lstrip("\ufeff")
+        if token and not token.startswith("#"):
+            return token
+    return None
+
+
+def load_github_token() -> tuple[str | None, str | None]:
+    """Đọc GitHub Read-only PAT từ biến môi trường hoặc file cục bộ (KHÔNG hardcode trong repo)."""
+    for env_name in ("GH_READ_TOKEN", "GITHUB_TOKEN"):
+        t = _normalize_token(os.environ.get(env_name))
+        if t:
+            return t, f"biến môi trường {env_name}"
+
+    for path in (_get_token_file_path(), os.path.join(BASE_DIR, ".gh_token")):
+        if os.path.isfile(path):
+            try:
+                with open(path, "r", encoding="utf-8-sig") as f:
+                    t = _normalize_token(f.read())
+                if t:
+                    return t, path
+            except Exception:
+                pass
+    return None, None
+
+
+def save_github_token(token: str) -> str:
+    path = _get_token_file_path()
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(token.strip() + "\n")
+    return path
+
+
+def prompt_for_github_token(had_token: bool) -> str | None:
+    token_path = _get_token_file_path()
+    print()
+    if had_token:
+        print("[!] Repo là Private hoặc GitHub Read-only token hiện tại đã hết hạn / không đủ quyền.")
+    else:
+        print("[!] Repo đang ở chế độ Private — cần GitHub Read-only PAT (Contents: Read-only) để tải cập nhật.")
+
+    if not (sys.stdin and sys.stdin.isatty()):
+        print(f"    -> Hãy lưu token vào file: {token_path}")
+        print("    -> Hoặc đặt biến môi trường GH_READ_TOKEN rồi chạy lại.")
+        return None
+
+    try:
+        raw = input("    Dán GitHub Read-only PAT (chỉ cần nhập 1 lần cho máy này, Enter để hủy): ")
+    except (EOFError, KeyboardInterrupt):
+        return None
+
+    token = _normalize_token(raw)
+    if not token:
+        return None
+
+    try:
+        saved = save_github_token(token)
+        print(f"[✓] Đã lưu token cục bộ tại: {saved} (dùng chung cho mọi tool trên máy này).")
+    except Exception as exc:
+        print(f"[!] Không lưu được file token ({exc}), vẫn tiếp tục dùng cho lần cập nhật này.")
+    return token
+
+
+def _git_token_args(token: str) -> tuple[list[str], dict[str, str]]:
+    b64 = base64.b64encode(f"x-access-token:{token}".encode("ascii")).decode("ascii")
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GCM_INTERACTIVE"] = "never"
+    return [
+        "-c", "credential.helper=",
+        "-c", f"http.https://github.com/.extraheader=AUTHORIZATION: basic {b64}",
+    ], env
 
 
 def get_version() -> str:
@@ -137,13 +229,29 @@ def try_git_update(git_exe: str) -> bool:
             run_cmd([git_exe, "remote", "add", "origin", TARGET_REPO], capture=True)
 
         print("[*] Đang kéo mã nguồn mới nhất (git pull origin main)...")
-        run_cmd([git_exe, "fetch", "origin", "main", "--tags"], capture=True)
-        pull_res = run_cmd([git_exe, "pull", "origin", "main"])
+        token, _ = load_github_token()
+        git_prefix: list[str] = []
+        git_env: dict[str, str] | None = None
+
+        fetch_res = None
+        if token:
+            tok_prefix, tok_env = _git_token_args(token)
+            fetch_res = run_cmd([git_exe, *tok_prefix, "fetch", "origin", "main", "--tags"], capture=True, env=tok_env)
+            if fetch_res.returncode == 0:
+                git_prefix, git_env = tok_prefix, tok_env
+
+        if fetch_res is None or fetch_res.returncode != 0:
+            fetch_res = run_cmd([git_exe, "fetch", "origin", "main", "--tags"], capture=True)
+            if fetch_res.returncode != 0:
+                print("[!] Git fetch chưa thành công. Tự động chuyển sang tải trực tiếp từ GitHub...")
+                return False
+
+        pull_res = run_cmd([git_exe, *git_prefix, "pull", "origin", "main"], env=git_env)
 
         if pull_res.returncode != 0:
             print("[!] Phát hiện có thay đổi tệp cục bộ, đang lưu trữ tạm (stash)...")
             run_cmd([git_exe, "stash"])
-            retry_pull = run_cmd([git_exe, "pull", "origin", "main"])
+            retry_pull = run_cmd([git_exe, *git_prefix, "pull", "origin", "main"], env=git_env)
             run_cmd([git_exe, "stash", "pop"], capture=True)
             if retry_pull.returncode != 0:
                 print("[!] Git pull chưa thành công. Tự động chuyển sang tải trực tiếp từ GitHub...")
@@ -165,53 +273,84 @@ def update_via_direct_download() -> bool:
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
 
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) MuseAI-Updater/1.0",
-        "Accept": "application/vnd.github.v3+json, application/zip, */*",
-    }
+    def _download_zip(url: str, auth_token: str | None = None) -> bytes:
+        req_headers = {
+            "User-Agent": "MuseAI-Updater/1.0",
+            "Accept": "application/vnd.github+json" if auth_token else "application/vnd.github.v3+json, application/zip, */*",
+        }
+        if auth_token:
+            req_headers["Authorization"] = f"Bearer {auth_token}"
+            req_headers["X-GitHub-Api-Version"] = "2022-11-28"
+
+        print(f"[*] Đang tải từ: {url} ...")
+        req = urllib.request.Request(url, headers=req_headers)
+        with urllib.request.urlopen(req, context=ctx, timeout=45) as resp:
+            total_size = resp.getheader("Content-Length")
+            total_bytes = int(total_size) if total_size and total_size.isdigit() else 0
+
+            chunks = []
+            downloaded = 0
+            start_t = time.time()
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                downloaded += len(chunk)
+                if total_bytes > 0:
+                    pct = int(downloaded * 100 / total_bytes)
+                    mb = downloaded / (1024 * 1024)
+                    total_mb = total_bytes / (1024 * 1024)
+                    print(f"\r    -> Tiến độ: {mb:.2f} MB / {total_mb:.2f} MB ({pct}%)", end="", flush=True)
+                else:
+                    mb = downloaded / (1024 * 1024)
+                    print(f"\r    -> Tiến độ: Đã tải {mb:.2f} MB", end="", flush=True)
+
+            print()
+            data = b"".join(chunks)
+            if data:
+                elapsed = time.time() - start_t
+                print(f"[✓] Tải thành công ({len(data) / (1024 * 1024):.2f} MB) trong {elapsed:.1f}s!")
+            return data
+
+    token, token_src = load_github_token()
+    attempts: list[tuple[str, str | None]] = []
+    if token:
+        print(f"[*] Phát hiện GitHub Read-only token ({token_src}) -> tải qua GitHub Zipball API...")
+        attempts.append((GITHUB_API_ZIP_URL, token))
+    else:
+        attempts.extend((u, None) for u in GITHUB_ZIP_URLS)
 
     zip_data = None
     last_error = None
+    saw_auth_error = False
 
-    for url in GITHUB_ZIP_URLS:
+    for url, auth_token in attempts:
         try:
-            print(f"[*] Đang tải từ: {url} ...")
-            req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, context=ctx, timeout=40) as resp:
-                total_size = resp.getheader("Content-Length")
-                total_bytes = int(total_size) if total_size and total_size.isdigit() else 0
-
-                chunks = []
-                downloaded = 0
-                start_t = time.time()
-                while True:
-                    chunk = resp.read(65536)
-                    if not chunk:
-                        break
-                    chunks.append(chunk)
-                    downloaded += len(chunk)
-                    if total_bytes > 0:
-                        pct = int(downloaded * 100 / total_bytes)
-                        mb = downloaded / (1024 * 1024)
-                        total_mb = total_bytes / (1024 * 1024)
-                        print(f"\r    -> Tiến độ: {mb:.2f} MB / {total_mb:.2f} MB ({pct}%)", end="", flush=True)
-                    else:
-                        mb = downloaded / (1024 * 1024)
-                        print(f"\r    -> Tiến độ: Đã tải {mb:.2f} MB", end="", flush=True)
-
-                print()
-                zip_data = b"".join(chunks)
-                if zip_data:
-                    elapsed = time.time() - start_t
-                    print(f"[✓] Tải thành công ({len(zip_data) / (1024 * 1024):.2f} MB) trong {elapsed:.1f}s!")
-                    break
+            zip_data = _download_zip(url, auth_token)
+            if zip_data:
+                break
+        except urllib.error.HTTPError as exc:
+            last_error = exc
+            if exc.code in (401, 403, 404):
+                saw_auth_error = True
+            print(f"\n[!] Thử tải từ nguồn này không thành công (HTTP {exc.code}: {exc.reason})...")
         except Exception as exc:
             last_error = exc
             print(f"\n[!] Thử tải từ nguồn này không thành công ({exc}), đang thử nguồn dự phòng...")
 
+    if not zip_data and saw_auth_error:
+        new_token = prompt_for_github_token(had_token=bool(token))
+        if new_token:
+            try:
+                zip_data = _download_zip(GITHUB_API_ZIP_URL, new_token)
+            except Exception as exc:
+                last_error = exc
+                print(f"\n[!] Tải bằng token mới thất bại: {exc}")
+
     if not zip_data:
         print(f"\n[LỖI] Không thể tải bản cập nhật từ GitHub: {last_error}")
-        print("Vui lòng kiểm tra lại kết nối mạng Internet của máy tính.")
+        print(f"Vui lòng kiểm tra kết nối mạng hoặc GitHub Read-only PAT tại: {_get_token_file_path()}")
         return False
 
     # Giải nén gói cập nhật ra thư mục tạm

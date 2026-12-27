@@ -10,9 +10,11 @@ import logging
 import os
 import random
 import re
+import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -20,6 +22,7 @@ import requests
 
 from config import CFG
 from store import Store
+import vpn_budget
 store = Store(CFG)
 
 log = logging.getLogger("proxy_manager")
@@ -59,9 +62,14 @@ _hma_port: int | None = None
 _hma_meta: dict = {}
 _ovpn_proc: subprocess.Popen | None = None
 _wg_service_installed: bool = False
-_vpn_tunnels: list[dict] = []  # Multi-Tunnel OpenVPN: mỗi phần tử gồm {profile, code, ovpn_proc, bridge_proc, port, proxy, if_index, local_ip, adapter, isolated, started_at}
+_vpn_tunnels: list[dict] = []  # Multi-Tunnel OpenVPN: mỗi phần tử gồm {profile, code, account_group, ovpn_proc, bridge_proc, port, proxy, if_index, local_ip, adapter, isolated, started_at}
 _ovpn_starting: bool = False
-MAX_VPN_TUNNELS = 10
+MAX_VPN_TUNNELS = vpn_budget.MACHINE_MAX_VPNS
+_VPN_BUDGET_OWNER = vpn_budget.make_owner_id("museai")
+_HUB_VPN_LEASE_LOCK = threading.Lock()
+_HUB_VPN_LEASED_NAMES: set[str] = set()
+_HUB_VPN_LAST_HB: float = 0.0
+atexit.register(lambda: vpn_budget.clear_owner(_VPN_BUDGET_OWNER))
 
 
 def _read_settings() -> dict:
@@ -541,6 +549,15 @@ def _ovpn_is_running_unlocked() -> bool:
     )
 
 
+def _wireproxy_is_running_unlocked() -> bool:
+    return any(
+        t.get("proto") == "wireguard"
+        and t.get("wireproxy_proc") is not None
+        and t["wireproxy_proc"].poll() is None
+        for t in _vpn_tunnels
+    )
+
+
 def _read_vpn_meta() -> dict:
     try:
         with open(VPN_META_FILE, "r", encoding="utf-8") as f:
@@ -729,12 +746,377 @@ def _kill_orphan_managed_openvpn(exclude_pids: set[int] | None = None) -> int:
     return killed
 
 
-def stop_managed_vpn(kill_orphans: bool = True) -> dict:
-    """Dừng sạch mọi tiến trình openvpn.exe do MuseAI khởi chạy (cả đơn lẻ, Multi-Tunnel lẫn mồ côi) và gỡ dịch vụ WireGuard."""
+def _read_hub_vpn_cfg() -> tuple[str, str, str]:
+    """Đọc cấu hình Hub (url, api_key, client_id) để đồng bộ slot VPN lên hub.aptm.io.vn (best-effort)."""
+    cfg_path = os.path.join(CFG.data_dir, "hub_config.json")
+    url = ""
+    api_key = ""
+    client_id = ""
+    try:
+        if os.path.isfile(cfg_path):
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                d = json.load(f)
+            if isinstance(d, dict):
+                url = str(d.get("hub_server") or d.get("hub_url") or "").strip().rstrip("/")
+                api_key = str(d.get("api_key") or d.get("hub_api_key") or "").strip()
+                client_id = str(d.get("client_id") or "").strip()
+    except Exception:
+        pass
+    if not url:
+        url = str(os.environ.get("MUSE2API_HUB_SERVER") or "").strip().rstrip("/")
+    if not client_id:
+        client_id = str(os.environ.get("SHOPEE_CLIENT_ID") or os.environ.get("COMPUTERNAME") or "").strip()
+    return url, api_key, client_id
+
+
+def _hub_vpn_headers(api_key: str, client_id: str) -> dict[str, str]:
+    return {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "X-Client-Id": client_id,
+        "X-Hub-Key": api_key,
+        "X-Admin-Key": api_key,
+        "Authorization": f"Bearer {api_key}",
+        "User-Agent": "MuseAI-VpnLease/1.0",
+    }
+
+
+_MASTER_DB_VPN_404_UNTIL: float = 0.0
+
+
+def _read_master_db_vpn_cfg() -> tuple[str, str, str]:
+    """Đọc cấu hình Master Phone DB (https://db.aptm.io.vn) dùng chung cho cả 3 máy (dù chạy hub / hub2 / hub3)."""
+    url = str(os.environ.get("SHOPEE_SERVER_URL") or "").strip().rstrip("/")
+    api_key = str(os.environ.get("SHOPEE_API_KEY") or "").strip()
+    client_id = str(os.environ.get("SHOPEE_CLIENT_ID") or "").strip()
+    try:
+        sp_path = os.path.join(CFG.data_dir, "shopee_settings.json")
+        if os.path.isfile(sp_path):
+            d = json.load(open(sp_path, "r", encoding="utf-8"))
+            if isinstance(d, dict):
+                url = url or str(d.get("server_url") or d.get("db_url") or "").strip().rstrip("/")
+                api_key = api_key or str(d.get("api_key") or "").strip()
+                client_id = client_id or str(d.get("client_id") or "").strip()
+    except Exception:
+        pass
+    _hub_u, _hub_k, hub_cid = _read_hub_vpn_cfg()
+    url = url or "https://db.aptm.io.vn"
+    api_key = api_key or "shopee_secret_2026"
+    client_id = client_id or hub_cid or str(os.environ.get("COMPUTERNAME") or socket.gethostname() or "pc").strip()
+    return url, api_key, client_id
+
+
+def _vpn_lease_backends() -> list[tuple[str, str, str, dict[str, str], str]]:
+    """Danh sách backend điều phối VPN theo thứ tự ưu tiên: Master Phone DB (/api/vpn/*) -> Hub (/api/hub/vpn/*)."""
+    out: list[tuple[str, str, str, dict[str, str], str]] = []
+    db_url, db_key, db_cid = _read_master_db_vpn_cfg()
+    if db_url and db_key and db_cid and time.time() >= _MASTER_DB_VPN_404_UNTIL:
+        out.append((
+            "db",
+            db_url,
+            "/api/vpn",
+            {
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "X-API-Key": db_key,
+                "X-Client-Id": db_cid,
+                "Authorization": f"Bearer {db_key}",
+                "User-Agent": "MuseAI-VpnLease/2.0",
+            },
+            db_cid,
+        ))
+    hub_url, hub_key, hub_cid = _read_hub_vpn_cfg()
+    if hub_url and hub_key and hub_cid:
+        out.append((
+            "hub",
+            hub_url,
+            "/api/hub/vpn",
+            _hub_vpn_headers(hub_key, hub_cid),
+            hub_cid,
+        ))
+    return out
+
+
+def _hub_vpn_lease_conf(candidates: list[str], *, max_per_client: int = MAX_VPN_TUNNELS, shuffle: bool = True) -> tuple[str, str]:
+    """Xin Master DB (hoặc dự phòng Hub) cấp độc quyền 1 file WireGuard .conf — không bao giờ trùng PrivateKey giữa 3 máy."""
+    global _MASTER_DB_VPN_404_UNTIL
+    clean_cands = [str(c).strip().lower() for c in (candidates or []) if str(c).strip()]
+    if not clean_cands:
+        return "", "unavailable"
+    for kind, b_url, prefix, hdrs, client_id in _vpn_lease_backends():
+        try:
+            resp = requests.post(
+                f"{b_url}{prefix}/lease",
+                json={
+                    "client_id": client_id,
+                    "tool": "museai",
+                    "candidates": clean_cands,
+                    "ttl_sec": 120,
+                    "max_per_client": max(1, min(int(max_per_client or MAX_VPN_TUNNELS), MAX_VPN_TUNNELS)),
+                    "max_global": 18,
+                    "max_per_account": 9,
+                    "max_per_client_account": vpn_budget.MACHINE_MAX_PER_ACCOUNT,
+                    "shuffle": bool(shuffle),
+                },
+                headers=hdrs,
+                timeout=6.0,
+            )
+            if resp.status_code == 404:
+                if kind == "db":
+                    _MASTER_DB_VPN_404_UNTIL = time.time() + 180.0
+                continue
+            if not resp.ok:
+                continue
+            d = resp.json() if resp.text else {}
+            if isinstance(d, dict) and d.get("ok") and d.get("vpn_name"):
+                name = str(d["vpn_name"]).strip().lower()
+                with _HUB_VPN_LEASE_LOCK:
+                    _HUB_VPN_LEASED_NAMES.add(name)
+                return name, "leased"
+            return "", "busy"
+        except Exception:
+            continue
+    return "", "unavailable"
+
+
+def _hub_vpn_release_names(names: list[str], *, cooldown_sec: int = 190, reason: str = "museai_stopped") -> None:
+    global _MASTER_DB_VPN_404_UNTIL
+    clean = [str(n).strip().lower() for n in (names or []) if str(n).strip()]
+    if not clean:
+        return
+    with _HUB_VPN_LEASE_LOCK:
+        for n in clean:
+            _HUB_VPN_LEASED_NAMES.discard(n)
+    for kind, b_url, prefix, hdrs, client_id in _vpn_lease_backends():
+        try:
+            resp = requests.post(
+                f"{b_url}{prefix}/release",
+                json={
+                    "client_id": client_id,
+                    "tool": "museai",
+                    "vpn_names": clean,
+                    "release_all": False,
+                    "cooldown_sec": max(0, int(cooldown_sec)),
+                    "reason": reason,
+                },
+                headers=hdrs,
+                timeout=4.0,
+            )
+            if resp.ok:
+                return
+            if resp.status_code == 404 and kind == "db":
+                _MASTER_DB_VPN_404_UNTIL = time.time() + 180.0
+        except Exception:
+            continue
+
+
+def _hub_vpn_sync_names(tunnels_payload: list[dict], *, release_removed: bool = True) -> None:
+    """Báo nhịp / nhả slot VPN (WireGuard .conf thật hoặc OpenVPN) của MuseAI lên Master DB (dự phòng Hub)."""
+    global _HUB_VPN_LAST_HB, _MASTER_DB_VPN_404_UNTIL
+    backends = _vpn_lease_backends()
+    if not backends:
+        return
+    primary_cid = backends[0][4]
+    cid_slug = re.sub(r"[^a-z0-9]+", "-", primary_cid.lower()).strip("-")[:28] or "pc"
+    desired: list[str] = []
+    for idx, t in enumerate(tunnels_payload or []):
+        ag = vpn_budget.norm_account_group(t.get("account_group"))
+        raw_name = str(t.get("name") or f"t{idx}").strip().lower()
+        proto = str(t.get("proto") or "").lower()
+        if proto == "wireguard" and raw_name.endswith(".conf"):
+            desired.append(os.path.basename(raw_name))
+        else:
+            code_slug = re.sub(r"[^a-z0-9]+", "", raw_name.split(".")[0])[:16] or f"t{idx}"
+            proto_tag = "wg" if proto == "wireguard" else "ovpn"
+            desired.append(f"{ag}-{proto_tag}-{cid_slug}-{idx}-{code_slug}")
+
+    with _HUB_VPN_LEASE_LOCK:
+        prev = set(_HUB_VPN_LEASED_NAMES)
+        removed = sorted(prev - set(desired))
+        _HUB_VPN_LEASED_NAMES.clear()
+        _HUB_VPN_LEASED_NAMES.update(desired)
+
+    if release_removed and removed:
+        wg_removed = [n for n in removed if n.endswith(".conf")]
+        other_removed = [n for n in removed if not n.endswith(".conf")]
+        if wg_removed:
+            _hub_vpn_release_names(wg_removed, cooldown_sec=190, reason="museai_wg_stopped")
+        if other_removed:
+            _hub_vpn_release_names(other_removed, cooldown_sec=15, reason="museai_stopped")
+    if desired:
+        for kind, b_url, prefix, hdrs, client_id in backends:
+            try:
+                resp = requests.post(
+                    f"{b_url}{prefix}/heartbeat",
+                    json={
+                        "client_id": client_id,
+                        "tool": "museai",
+                        "vpn_names": desired,
+                        "ttl_sec": 120,
+                        "max_per_client": MAX_VPN_TUNNELS,
+                        "max_global": 18,
+                        "max_per_account": 9,
+                    },
+                    headers=hdrs,
+                    timeout=3.5,
+                )
+                if resp.status_code == 404 and kind == "db":
+                    _MASTER_DB_VPN_404_UNTIL = time.time() + 180.0
+                    continue
+                if resp.ok:
+                    _HUB_VPN_LAST_HB = time.monotonic()
+                    return
+            except Exception:
+                continue
+
+
+def get_global_vpn_status() -> dict:
+    """Đọc trạng thái giữ VPN toàn hệ thống (cả 3 máy) từ Master Phone DB (dự phòng Hub)."""
+    global _MASTER_DB_VPN_404_UNTIL
+    last_err = ""
+    for kind, b_url, prefix, hdrs, _cid in _vpn_lease_backends():
+        try:
+            r = requests.get(f"{b_url}{prefix}/status", headers=hdrs, timeout=6.0)
+            if r.status_code == 404:
+                last_err = f"{b_url}{prefix}/status -> HTTP 404"
+                if kind == "db":
+                    _MASTER_DB_VPN_404_UNTIL = time.time() + 180.0
+                continue
+            if r.ok:
+                d = r.json() if r.text else {}
+                if isinstance(d, dict):
+                    d.setdefault("source", "master_db" if kind == "db" else "hub")
+                    d.setdefault("endpoint", b_url)
+                    return d
+            last_err = f"{b_url}: HTTP {r.status_code}"
+        except Exception as exc:
+            last_err = f"{b_url}: {exc}"
+    return {"ok": False, "error": last_err or "Không kết nối được Master DB / Hub"}
+
+
+def reset_global_vpn_leases(client_id: str = "", tool: str = "") -> dict:
+    """Xóa sạch bảng vpn_leases trên Master Phone DB (db.aptm.io.vn) để reset trạng thái giữ VPN của 3 máy."""
+    db_url, db_key, _cid = _read_master_db_vpn_cfg()
+    r = requests.post(
+        f"{db_url}/api/vpn/reset",
+        json={"client_id": (client_id or "").strip(), "tool": (tool or "").strip().lower()},
+        headers={"Content-Type": "application/json", "X-API-Key": db_key, "Authorization": f"Bearer {db_key}"},
+        timeout=6.0,
+    )
+    if not r.ok:
+        raise RuntimeError(f"Master DB trả lỗi HTTP {r.status_code}: {r.text[:160]}")
+    return r.json() if r.text else {"ok": True}
+
+
+def _collect_own_vpn_tunnels_payload() -> tuple[list[dict], set[int]]:
+    tunnels_payload: list[dict] = []
+    own_pids: set[int] = set()
+    with _hma_lock:
+        for t in _vpn_tunnels:
+            proc = t.get("wireproxy_proc") or t.get("ovpn_proc")
+            if proc is not None and proc.poll() is None:
+                pid = int(getattr(proc, "pid", 0) or 0)
+                if pid > 0:
+                    own_pids.add(pid)
+                tunnels_payload.append({
+                    "pid": pid,
+                    "name": str(t.get("profile") or t.get("code") or "vpn"),
+                    "account_group": vpn_budget.norm_account_group(t.get("account_group")),
+                    "proto": str(t.get("proto") or "openvpn"),
+                })
+        if not tunnels_payload and _ovpn_proc is not None and _ovpn_proc.poll() is None:
+            pid = int(getattr(_ovpn_proc, "pid", 0) or 0)
+            if pid > 0:
+                own_pids.add(pid)
+            tunnels_payload.append({
+                "pid": pid,
+                "name": "active.ovpn",
+                "account_group": "acc1",
+                "proto": "openvpn",
+            })
+        if _wg_service_installed:
+            tunnels_payload.append({
+                "pid": 0,
+                "name": WG_TUNNEL_NAME,
+                "account_group": "acc1",
+                "proto": "wireguard",
+            })
+    return tunnels_payload, own_pids
+
+
+def _sync_museai_vpn_budget(*, clear_reserve: bool = False, sync_hub: bool = True) -> list[dict]:
+    payload, _own_pids = _collect_own_vpn_tunnels_payload()
+    try:
+        vpn_budget.sync_tunnels(_VPN_BUDGET_OWNER, "museai", payload, clear_reserve=clear_reserve)
+    except Exception:
+        pass
+    if sync_hub:
+        threading.Thread(target=_hub_vpn_sync_names, args=(list(payload),), daemon=True).start()
+    return payload
+
+
+def _secure_remove_file(path: str) -> None:
+    if not path or not os.path.isfile(path):
+        return
+    try:
+        sz = os.path.getsize(path)
+        if sz > 0:
+            with open(path, "r+b") as fh:
+                fh.write(b"\x00" * sz)
+                fh.flush()
+    except Exception:
+        pass
+    try:
+        os.remove(path)
+    except Exception:
+        pass
+
+
+def _kill_orphan_museai_wireproxy(exclude_pids: set[int] | None = None) -> int:
+    """Dọn các tiến trình wireproxy.exe mồ côi của RIÊNG MuseAI (cmdline chứa 'muse_wg_ma_'),
+    TUYỆT ĐỐI không đụng tới wireproxy.exe của E:\\00- Reg MuseAcc ('muse_wg_')."""
+    if os.name != "nt":
+        return 0
+    excl = set(exclude_pids or ())
+    orphan_pids: list[int] = []
+    try:
+        import psutil
+        for p in psutil.process_iter(["pid", "name", "cmdline"]):
+            try:
+                if str(p.info.get("name") or "").lower() != "wireproxy.exe":
+                    continue
+                pid = int(p.info.get("pid") or 0)
+                if not pid or pid in excl:
+                    continue
+                cmd_str = " ".join(p.info.get("cmdline") or []).lower()
+                if "muse_wg_ma_" in cmd_str:
+                    orphan_pids.append(pid)
+            except Exception:
+                continue
+    except Exception:
+        pass
+    killed = 0
+    flags = 0x08000000
+    for pid in orphan_pids:
+        try:
+            r = subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True, text=True, timeout=5, creationflags=flags)
+            if r.returncode == 0:
+                killed += 1
+        except Exception:
+            pass
+    if killed:
+        log.info("🛡️ [WireGuard] Đã dọn %d tiến trình wireproxy.exe mồ côi của MuseAI", killed)
+    return killed
+
+
+def stop_managed_vpn(kill_orphans: bool = True, clear_budget: bool = True) -> dict:
+    """Dừng sạch mọi tiến trình openvpn.exe & wireproxy.exe do MuseAI khởi chạy (cả đơn lẻ, Multi-Tunnel lẫn mồ côi) và gỡ dịch vụ WireGuard."""
     global _ovpn_proc, _wg_service_installed
     stopped_ovpn = False
     stopped_wg = False
     procs: list[subprocess.Popen] = []
+    wp_procs: list[subprocess.Popen] = []
+    tmp_cleanups: list[tuple[str, str]] = []
     uninstall_wg = False
     with _hma_lock:
         if _ovpn_proc is not None:
@@ -745,6 +1127,14 @@ def stop_managed_vpn(kill_orphans: bool = True) -> dict:
             if op is not None:
                 procs.append(op)
                 t["ovpn_proc"] = None
+            wp = t.get("wireproxy_proc")
+            if wp is not None:
+                wp_procs.append(wp)
+                t["wireproxy_proc"] = None
+            if t.get("tmp_conf") or t.get("tmp_dir"):
+                tmp_cleanups.append((str(t.get("tmp_conf") or ""), str(t.get("tmp_dir") or "")))
+                t["tmp_conf"] = ""
+                t["tmp_dir"] = ""
         uninstall_wg = _wg_service_installed
         _wg_service_installed = False
 
@@ -760,8 +1150,26 @@ def stop_managed_vpn(kill_orphans: bool = True) -> dict:
     if stopped_ovpn:
         log.info("🛡️ [OpenVPN] Đã dừng %d tiến trình openvpn.exe của MuseAI", max(1, len(seen_pids)))
 
+    seen_wp_pids: set[int] = set()
+    for proc in wp_procs:
+        pid = getattr(proc, "pid", 0) or 0
+        if pid and pid in seen_wp_pids:
+            continue
+        if pid:
+            seen_wp_pids.add(pid)
+        if _terminate_proc_safe(proc):
+            stopped_wg = True
+    if seen_wp_pids:
+        log.info("🛡️ [WireGuard] Đã dừng %d tiến trình wireproxy.exe của MuseAI", len(seen_wp_pids))
+    for tmp_conf, tmp_dir in tmp_cleanups:
+        _secure_remove_file(tmp_conf)
+        if tmp_dir and os.path.isdir(tmp_dir):
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
     if kill_orphans and _kill_orphan_managed_openvpn(exclude_pids=seen_pids) > 0:
         stopped_ovpn = True
+    if kill_orphans and _kill_orphan_museai_wireproxy(exclude_pids=seen_wp_pids) > 0:
+        stopped_wg = True
 
     # Luôn kiểm tra gỡ dịch vụ museai_wg nếu đã cài trong phiên này (hoặc sót từ lần trước khi kill_orphans=True)
     if uninstall_wg or (kill_orphans and os.path.isfile(WG_CONF_FILE)):
@@ -783,6 +1191,13 @@ def stop_managed_vpn(kill_orphans: bool = True) -> dict:
         except Exception as exc:  # noqa: BLE001
             if uninstall_wg:
                 log.warning("Lỗi gỡ WireGuard tunnel %s: %s", WG_TUNNEL_NAME, exc)
+
+    if clear_budget:
+        try:
+            vpn_budget.clear_owner(_VPN_BUDGET_OWNER)
+        except Exception:
+            pass
+        threading.Thread(target=_hub_vpn_sync_names, args=([],), daemon=True).start()
 
     return {"stopped_ovpn": stopped_ovpn, "stopped_wg": stopped_wg}
 
@@ -1029,6 +1444,32 @@ def list_ovpn_profiles() -> list[dict]:
     return found
 
 
+def _read_auth_file_meta(path: str, default_group: str = "acc1") -> dict | None:
+    """Đọc file auth.txt / auth2.txt (2 dòng user/pass + hỗ trợ dòng chú thích '# account=acc2')."""
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        raw_lines = open(path, "r", encoding="utf-8", errors="ignore").read().splitlines()
+    except Exception:
+        return None
+    group = vpn_budget.norm_account_group(default_group)
+    creds: list[str] = []
+    for raw in raw_lines:
+        s = raw.strip()
+        if not s:
+            continue
+        if s.startswith(("#", ";")):
+            m = re.search(r"account\s*[:=]\s*(acc\d+|\d+)", s, re.I)
+            if m:
+                tok = m.group(1).lower()
+                group = tok if tok.startswith("acc") else f"acc{tok}"
+            continue
+        creds.append(s)
+    if len(creds) < 2:
+        return None
+    return {"path": path, "username": creds[0], "account_group": group}
+
+
 def find_shared_ovpn_auth_file() -> str | None:
     """Tìm file auth.txt (2 dòng user/pass OpenVPN): ưu tiên data/vpn/auth.txt, fallback sang OpenVPN/auth.txt."""
     if os.path.isfile(OVPN_AUTH_FILE):
@@ -1038,6 +1479,69 @@ def find_shared_ovpn_auth_file() -> str | None:
         if os.path.isfile(cand):
             return cand
     return None
+
+
+def find_ovpn_auth_accounts(primary_auth_path: str | None = None) -> list[dict]:
+    """Quét toàn bộ tài khoản OpenVPN sẵn có (auth.txt = acc1, auth2.txt = acc2, auth3.txt = acc3)
+    để tự chia đều các tunnel Multi-Tunnel giữa 2 tài khoản ProtonVPN (tối đa 3 tunnel/TK/máy)."""
+    accounts: list[dict] = []
+    seen_users: set[str] = set()
+    seen_groups: set[str] = set()
+
+    def _try_add(path: str | None, default_group: str) -> None:
+        if not path:
+            return
+        info = _read_auth_file_meta(path, default_group=default_group)
+        if not info:
+            return
+        u_key = info["username"].strip().lower()
+        if u_key in seen_users:
+            return
+        ag = info["account_group"]
+        if ag in seen_groups:
+            n = 1
+            while f"acc{n}" in seen_groups:
+                n += 1
+            ag = f"acc{n}"
+            info["account_group"] = ag
+        seen_users.add(u_key)
+        seen_groups.add(ag)
+        accounts.append(info)
+
+    _try_add(primary_auth_path or find_shared_ovpn_auth_file(), "acc1")
+    for idx in (2, 3):
+        fname = f"auth{idx}.txt"
+        default_g = f"acc{idx}"
+        cand_data = os.path.join(VPN_DATA_DIR, fname)
+        if os.path.isfile(cand_data):
+            _try_add(cand_data, default_g)
+        for folder in get_ovpn_search_dirs():
+            cand = os.path.join(folder, fname)
+            if os.path.isfile(cand):
+                _try_add(cand, default_g)
+    return accounts
+
+
+def _plan_ovpn_account_assignments(
+    count: int,
+    auth_accounts: list[dict],
+    other_by_account: dict[str, int] | None = None,
+) -> tuple[list[dict | None], dict[str, int]]:
+    """Chọn tài khoản ProtonVPN cho từng tunnel sao cho cân bằng giữa acc1/acc2 (ưu tiên TK đang ít slot hơn)."""
+    if not auth_accounts:
+        return [None] * count, {"acc1": count} if count > 0 else {}
+    used: dict[str, int] = {k: int(v or 0) for k, v in (other_by_account or {}).items()}
+    assigned: list[dict | None] = []
+    planned: dict[str, int] = {}
+    for _ in range(count):
+        best = min(
+            auth_accounts,
+            key=lambda a: (used.get(a["account_group"], 0) + planned.get(a["account_group"], 0), a["account_group"]),
+        )
+        ag = best["account_group"]
+        assigned.append(best)
+        planned[ag] = planned.get(ag, 0) + 1
+    return assigned, planned
 
 
 def start_managed_openvpn(
@@ -1051,8 +1555,8 @@ def start_managed_openvpn(
     auto_connect: bool | None = None,
     profile_names: list[str] | None = None,
 ) -> dict:
-    """Khởi chạy 1 hoặc nhiều tunnel openvpn.exe (tối đa MAX_VPN_TUNNELS=4 nước song song) ở chế độ cô lập hoàn toàn,
-    gắn mỗi tunnel vào 1 cầu nối hma_proxy.py riêng (127.0.0.1:18888, 18889, 18890...) để tự chia đều TK qua nhiều IP."""
+    """Khởi chạy 1 hoặc nhiều tunnel openvpn.exe (tối đa MAX_VPN_TUNNELS=6 nước/máy, chia chung trần 6 VPN với Reg MuseAcc)
+    ở chế độ cô lập hoàn toàn, gắn mỗi tunnel vào 1 cầu nối hma_proxy.py riêng (127.0.0.1:18888+)."""
     global _ovpn_proc, _hma_proc, _hma_port, _hma_meta, _ovpn_starting
     import hma_proxy
 
@@ -1140,22 +1644,67 @@ def start_managed_openvpn(
         _update_settings(ovpn_auto_connect=bool(auto_connect))
 
     # Kiểm tra & chuẩn hoá toàn bộ file .ovpn trước khi tắt VPN cũ
+    auth_accounts = find_ovpn_auth_accounts(primary_auth_path=auth_path)
+    has_any_auth = bool(auth_path or auth_accounts)
     prepared: list[tuple[str, str, dict]] = []
     for pname, raw_text in specs:
-        clean_ovpn, ovpn_info = hma_proxy.sanitize_ovpn_config(raw_text, strip_auth_user_pass=bool(auth_path))
-        if ovpn_info.get("needs_auth") and not auth_path:
+        clean_ovpn, ovpn_info = hma_proxy.sanitize_ovpn_config(raw_text, strip_auth_user_pass=has_any_auth)
+        if ovpn_info.get("needs_auth") and not has_any_auth:
             raise RuntimeError(
                 f"File '{pname}' yêu cầu Username & Password OpenVPN — nhập tài khoản VPN vào 2 ô bên cạnh rồi bấm Kết nối lại."
             )
         prepared.append((pname, clean_ovpn, ovpn_info))
 
+    # Kiểm tra & đặt chỗ trong hạn mức 6 VPN chung toàn máy (MuseAI + Reg MuseAcc <= 6 VPN/máy)
+    _cur_payload, own_live_pids = _collect_own_vpn_tunnels_payload()
+    pre_snap = vpn_budget.get_snapshot(
+        self_owner_id=_VPN_BUDGET_OWNER,
+        own_pids=own_live_pids,
+        include_reservations=False,
+        force_proc_scan=True,
+    )
+    _tmp_assigns, planned_accts = _plan_ovpn_account_assignments(
+        len(prepared),
+        auth_accounts,
+        other_by_account=pre_snap.get("other_live_by_account"),
+    )
+    allowed_count, budget_snap = vpn_budget.wait_for_budget(
+        _VPN_BUDGET_OWNER,
+        "museai",
+        wanted_count=len(prepared),
+        accounts=planned_accts,
+        own_pids=own_live_pids,
+        timeout=12.0,
+    )
+    budget_note = ""
+    if allowed_count <= 0:
+        vpn_budget.clear_reservation(_VPN_BUDGET_OWNER)
+        other_txt = budget_snap.get("other_tools_summary") or f"ứng dụng khác ({budget_snap.get('other_live', 0)} VPN)"
+        raise RuntimeError(
+            f"Máy đã đạt trần {MAX_VPN_TUNNELS}/{MAX_VPN_TUNNELS} VPN ({other_txt} đang giữ hết slot). "
+            f"Hãy giảm/tạm dừng Reg MuseAcc hoặc chờ vài giây để nhả slot rồi bấm Kết nối lại."
+        )
+    if allowed_count < len(prepared):
+        other_txt = budget_snap.get("other_tools_summary") or f"tool khác: {budget_snap.get('other_live', 0)}"
+        budget_note = (
+            f"Trần {MAX_VPN_TUNNELS} VPN/máy ({other_txt}) -> tự giới hạn MuseAI xuống {allowed_count}/{len(prepared)} tunnel"
+        )
+        log.warning("🛡️ [VPN Budget] %s", budget_note)
+        prepared = prepared[:allowed_count]
+
+    assigned_auths, planned_accts = _plan_ovpn_account_assignments(
+        len(prepared),
+        auth_accounts,
+        other_by_account=budget_snap.get("other_live_by_account"),
+    )
+    vpn_budget.set_reservation(_VPN_BUDGET_OWNER, "museai", len(prepared), accounts=planned_accts)
+
     # Khóa _ovpn_starting để các luồng nền (health sweep / load_proxies) không chen vào gọi start_hma_bridge giữa chừng
     with _hma_lock:
         _ovpn_starting = True
     try:
-        # Dừng cầu nối / VPN cũ của RIÊNG bản này trước, rồi mới quét card ovpn-dco còn trống
-        # (tuyệt đối không tranh card đang được bản MuseAI khác sử dụng!)
-        stop_hma_bridge(restore_routes=False, stop_managed=True)
+        # Dừng cầu nối / VPN cũ của RIÊNG bản này trước (giữ nguyên reservation để Reg MuseAcc không tranh slot giữa lúc nối lại)
+        stop_hma_bridge(restore_routes=False, stop_managed=True, clear_budget=False)
         time.sleep(0.45)
 
         busy_ads = [
@@ -1203,7 +1752,10 @@ def start_managed_openvpn(
                 log_file = os.path.join(VPN_DATA_DIR, f"openvpn_{idx}_{int(time.time())}.log")
 
             dev_node = dco_nodes[idx] if idx < len(dco_nodes) else ""
-            cmd = hma_proxy.build_openvpn_command(ovpn_exe, run_file, log_file, auth_path, dev_node=dev_node)
+            t_auth_info = assigned_auths[idx] if idx < len(assigned_auths) else None
+            t_auth_path = (t_auth_info or {}).get("path") or auth_path
+            t_account_group = (t_auth_info or {}).get("account_group") or "acc1"
+            cmd = hma_proxy.build_openvpn_command(ovpn_exe, run_file, log_file, t_auth_path, dev_node=dev_node)
             proc = subprocess.Popen(
                 cmd,
                 cwd=VPN_DATA_DIR,
@@ -1219,6 +1771,7 @@ def start_managed_openvpn(
                 "dev_node": dev_node,
                 "log_file": log_file,
                 "proc": proc,
+                "account_group": t_account_group,
                 "connected": False,
                 "err": "",
             })
@@ -1371,6 +1924,7 @@ def start_managed_openvpn(
             t_rec = {
                 "profile": pname,
                 "code": code,
+                "account_group": item.get("account_group") or "acc1",
                 "ovpn_proc": proc,
                 "bridge_proc": bproc,
                 "port": actual_port,
@@ -1384,8 +1938,8 @@ def start_managed_openvpn(
             }
             started_tunnels.append(t_rec)
             log.info(
-                "🛡️ [OpenVPN Tunnel #%d] %s -> 127.0.0.1:%d (%s, ifIndex=%d, IP ảo=%s, isolated=%s)",
-                len(started_tunnels), pname, actual_port, chosen_ad.get("name"), if_idx, local_ip, isolated,
+                "🛡️ [OpenVPN Tunnel #%d] %s [%s] -> 127.0.0.1:%d (%s, ifIndex=%d, IP ảo=%s, isolated=%s)",
+                len(started_tunnels), pname, t_rec["account_group"], actual_port, chosen_ad.get("name"), if_idx, local_ip, isolated,
             )
 
         if not started_tunnels:
@@ -1411,13 +1965,22 @@ def start_managed_openvpn(
     finally:
         with _hma_lock:
             _ovpn_starting = False
+        _sync_museai_vpn_budget(clear_reserve=True, sync_hub=True)
 
-    _update_settings(hma_port=first["port"])
+    _update_settings(hma_port=first["port"], vpn_preferred_mode="openvpn")
     _ensure_ovpn_watchdog_started()
+    account_warning = ""
+    if len(auth_accounts) <= 1 and len(started_tunnels) > vpn_budget.MACHINE_MAX_PER_ACCOUNT:
+        account_warning = (
+            f"Chỉ có 1 tài khoản OpenVPN (auth.txt) nhưng đang mở {len(started_tunnels)} tunnel (>3/TK) — "
+            "nên thêm file OpenVPN\\auth2.txt (TK ProtonVPN thứ 2) để tự chia đều 3+3 giữa 2 TK trên cả 3 máy."
+        )
+        log.warning("🛡️ [VPN Budget] %s", account_warning)
     public_tunnels = [
         {
             "profile": t["profile"],
             "code": t["code"],
+            "account_group": t.get("account_group") or "acc1",
             "port": t["port"],
             "proxy": t["proxy"],
             "if_index": t["if_index"],
@@ -1427,6 +1990,16 @@ def start_managed_openvpn(
         }
         for t in started_tunnels
     ]
+    msg_parts = [
+        f"Đã mở {len(started_tunnels)} tunnel OpenVPN song song ("
+        + ", ".join(f"{t['code']}:{t['port']}[{t.get('account_group','acc1')}]" for t in started_tunnels) + ")"
+        if len(started_tunnels) > 1
+        else f"Đã bật OpenVPN ({first['profile']} [{first.get('account_group','acc1')}]) tại {first['proxy']}"
+    ]
+    if budget_note:
+        msg_parts.append(budget_note)
+    if account_warning:
+        msg_parts.append(account_warning)
     return {
         "ok": True,
         "running": True,
@@ -1443,12 +2016,539 @@ def start_managed_openvpn(
         "tunnels": public_tunnels,
         "failed_tunnels": failed_tunnels,
         "remotes": first["remotes"],
-        "message": (
-            f"Đã mở {len(started_tunnels)} tunnel OpenVPN song song ("
-            + ", ".join(f"{t['code']}:{t['port']}" for t in started_tunnels) + ")"
-            if len(started_tunnels) > 1
-            else f"Đã bật OpenVPN ({first['profile']}) tại {first['proxy']}"
-        ),
+        "budget_note": budget_note,
+        "account_warning": account_warning,
+        "ovpn_auth_accounts": len(auth_accounts),
+        "machine_vpn_budget": vpn_budget.get_snapshot(self_owner_id=_VPN_BUDGET_OWNER),
+        "message": " | ".join(msg_parts),
+    }
+
+
+_WG_EU_CODES = {
+    "AT", "BE", "BG", "CY", "CZ", "DE", "DK", "EE", "ES", "FI", "FR", "GR",
+    "HR", "HU", "IE", "IT", "LT", "LU", "LV", "MT", "NL", "PL", "PT", "RO",
+    "SE", "SI", "SK",
+}
+
+
+def _is_valid_wg_conf_file(path: str) -> bool:
+    try:
+        txt = open(path, "r", encoding="utf-8", errors="ignore").read(4096).lower()
+        return "[interface]" in txt and "privatekey" in txt and "[peer]" in txt and "publickey" in txt
+    except Exception:
+        return False
+
+
+def find_wireguard_wg_dir(preferred: str = "") -> str:
+    """Tự tìm thư mục chứa các file WireGuard .conf ProtonVPN (ưu tiên E:\\00- Reg MuseAcc\\wg)."""
+    root_dir = os.path.dirname(os.path.abspath(__file__))
+    parent_dir = os.path.dirname(root_dir)
+    drive_root = os.path.splitdrive(parent_dir)[0] + os.sep if os.path.splitdrive(parent_dir)[0] else ""
+    st = _read_settings()
+    candidates: list[str] = [
+        (preferred or "").strip(),
+        str(st.get("wg_dir") or "").strip(),
+        str(os.environ.get("MUSE_WG_DIR") or "").strip(),
+        r"E:\00- Reg MuseAcc\wg",
+        r"D:\00- Reg MuseAcc\wg",
+        r"C:\00- Reg MuseAcc\wg",
+        os.path.join(parent_dir, "wg"),
+        os.path.join(root_dir, "wg"),
+    ]
+    if drive_root:
+        candidates.append(os.path.join(drive_root, "00- Reg MuseAcc", "wg"))
+    # Quet cac thu muc cung o dia co ten chua 'reg' va 'muse'
+    try:
+        parent_parent = os.path.dirname(parent_dir)
+        if parent_parent and os.path.isdir(parent_parent):
+            for entry in sorted(os.listdir(parent_parent)):
+                low = entry.lower()
+                if "reg" in low and "muse" in low:
+                    candidates.append(os.path.join(parent_parent, entry, "wg"))
+    except Exception:
+        pass
+    seen: set[str] = set()
+    for c in candidates:
+        if not c:
+            continue
+        norm = os.path.normcase(os.path.abspath(c))
+        if norm in seen:
+            continue
+        seen.add(norm)
+        if os.path.isdir(c):
+            try:
+                if any(f.lower().endswith(".conf") for f in os.listdir(c)):
+                    return os.path.abspath(c)
+            except OSError:
+                continue
+    return ""
+
+
+def find_wireproxy_exe(wg_dir: str = "", preferred: str = "") -> str:
+    """Tìm wireproxy.exe (đi kèm thư mục E:\\00- Reg MuseAcc\\bin\\wireproxy.exe hoặc trong MuseAI)."""
+    root_dir = os.path.dirname(os.path.abspath(__file__))
+    parent_dir = os.path.dirname(root_dir)
+    st = _read_settings()
+    candidates: list[str] = [
+        (preferred or "").strip(),
+        str(st.get("wireproxy_exe") or "").strip(),
+        str(os.environ.get("MUSE_WIREPROXY_EXE") or "").strip(),
+    ]
+    if wg_dir:
+        wg_parent = os.path.dirname(os.path.abspath(wg_dir))
+        candidates.extend([
+            os.path.join(wg_parent, "bin", "wireproxy.exe"),
+            os.path.join(wg_parent, "wireproxy.exe"),
+        ])
+    candidates.extend([
+        os.path.join(parent_dir, "bin", "wireproxy.exe"),
+        os.path.join(root_dir, "bin", "wireproxy.exe"),
+        r"E:\00- Reg MuseAcc\bin\wireproxy.exe",
+        r"D:\00- Reg MuseAcc\bin\wireproxy.exe",
+        r"C:\00- Reg MuseAcc\bin\wireproxy.exe",
+        shutil.which("wireproxy.exe") or "",
+        shutil.which("wireproxy") or "",
+    ])
+    for c in candidates:
+        if c and os.path.isfile(c):
+            return os.path.abspath(c)
+    return ""
+
+
+def list_wireproxy_profiles(wg_dir: str = "") -> list[dict]:
+    """Liệt kê toàn bộ file WireGuard .conf hợp lệ (nhận diện tự động acc1=wg-*, acc2=wg2-* và mã nước)."""
+    folder = find_wireguard_wg_dir(wg_dir) if not (wg_dir and os.path.isdir(wg_dir)) else os.path.abspath(wg_dir)
+    if not folder or not os.path.isdir(folder):
+        return []
+    out: list[dict] = []
+    try:
+        entries = sorted(os.listdir(folder), key=lambda s: s.lower())
+    except OSError:
+        return []
+    for fn in entries:
+        if not fn.lower().endswith(".conf"):
+            continue
+        full = os.path.join(folder, fn)
+        if not os.path.isfile(full) or not _is_valid_wg_conf_file(full):
+            continue
+        low = fn.lower()
+        ag = vpn_budget.norm_account_group(low)
+        parts = re.split(r"[-_. ]+", os.path.splitext(fn)[0])
+        cc = parts[1].upper() if len(parts) >= 2 and re.match(r"^[A-Za-z]{2,3}$", parts[1]) else (parts[0].upper()[:4] or "WG")
+        out.append({
+            "name": fn,
+            "key": low,
+            "path": full,
+            "account_group": ag,
+            "code": cc,
+            "is_eu": cc in _WG_EU_CODES,
+        })
+    return out
+
+
+def _strip_ipv6_csv(val: str) -> str:
+    items = [x.strip() for x in val.split(",") if x.strip()]
+    v4 = [x for x in items if ":" not in x]
+    return ", ".join(v4) if v4 else val
+
+
+def _build_wireproxy_conf_file(wg_conf_path: str, work_dir: str, bind_port: int) -> str:
+    """Tạo file cấu hình wireproxy userspace (HTTP proxy 127.0.0.1:<bind_port>, KHÔNG cần Admin, KHÔNG đổi IP máy)."""
+    out_lines: list[str] = []
+    section = ""
+    has_keepalive = False
+    with open(wg_conf_path, "r", encoding="utf-8", errors="ignore") as fh:
+        for raw in fh:
+            line = raw.strip()
+            if not line or line.startswith(("#", ";")):
+                continue
+            low = line.lower()
+            if line.startswith("[") and line.endswith("]"):
+                section = low
+                if section in ("[interface]", "[peer]"):
+                    out_lines.append(line)
+                continue
+            if section not in ("[interface]", "[peer]") or "=" not in line:
+                continue
+            k, v = [p.strip() for p in line.split("=", 1)]
+            kl = k.lower()
+            if kl in ("address", "allowedips", "dns"):
+                v = _strip_ipv6_csv(v)
+                if not v:
+                    continue
+            if kl == "persistentkeepalive":
+                has_keepalive = True
+            if kl in ("table", "preup", "postup", "predown", "postdown", "saveconfig"):
+                continue
+            out_lines.append(f"{k} = {v}")
+    if not has_keepalive:
+        out_lines.append("PersistentKeepalive = 25")
+    out_lines.extend(["", "[http]", f"BindAddress = 127.0.0.1:{int(bind_port)}"])
+    out_path = os.path.join(work_dir, "wireproxy.conf")
+    with open(out_path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write("\n".join(out_lines) + "\n")
+    return out_path
+
+
+def _find_free_local_port(preferred_start: int = DEFAULT_HMA_PORT, used: set[int] | None = None) -> int:
+    used_set = used or set()
+    for p in range(max(1025, int(preferred_start)), min(65000, int(preferred_start) + 200)):
+        if p in used_set:
+            continue
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", p))
+                return p
+        except OSError:
+            continue
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def start_managed_wireproxy_multi(
+    tunnel_count: int = 2,
+    wg_dir: str = "",
+    countries: list[str] | str | None = None,
+    selected_files: list[str] | None = None,
+    port: int | None = None,
+    timeout: float = 22.0,
+    auto_connect: bool | None = None,
+) -> dict:
+    """Chạy 1..6 tunnel WireGuard ProtonVPN bằng wireproxy.exe từ thư mục E:\\00- Reg MuseAcc\\wg (KHÔNG cần Admin,
+    KHÔNG cần auth2.txt, tự cân bằng 2 TK wg-* / wg2-*, chung trần 6 VPN/máy & chống trùng PrivateKey với Reg MuseAcc)."""
+    global _hma_proc, _hma_port, _hma_meta, _ovpn_proc, _ovpn_starting
+    import concurrent.futures
+
+    resolved_wg_dir = find_wireguard_wg_dir(wg_dir)
+    if not resolved_wg_dir:
+        raise RuntimeError(
+            "Không tìm thấy thư mục WireGuard .conf (vd: E:\\00- Reg MuseAcc\\wg). "
+            "Hãy nhập đúng đường dẫn thư mục chứa các file wg-*.conf / wg2-*.conf."
+        )
+    wp_exe = find_wireproxy_exe(resolved_wg_dir)
+    if not wp_exe:
+        raise RuntimeError(
+            f"Không tìm thấy wireproxy.exe (cần đặt tại E:\\00- Reg MuseAcc\\bin\\wireproxy.exe hoặc bin\\wireproxy.exe)."
+        )
+    all_profiles = list_wireproxy_profiles(resolved_wg_dir)
+    if not all_profiles:
+        raise RuntimeError(f"Thư mục '{resolved_wg_dir}' không có file WireGuard .conf hợp lệ nào.")
+
+    # Loc theo danh sach file cu the hoac danh sach quoc gia (neu nguoi dung chi dinh)
+    if isinstance(countries, str):
+        want_countries = [c.strip().upper() for c in re.split(r"[\s,;]+", countries) if c.strip()]
+    else:
+        want_countries = [str(c).strip().upper() for c in (countries or []) if str(c).strip()]
+    want_files = {str(x).strip().lower() for x in (selected_files or []) if str(x).strip()}
+
+    filtered = list(all_profiles)
+    if want_files:
+        f_sub = [p for p in filtered if p["key"] in want_files]
+        if f_sub:
+            filtered = f_sub
+    elif want_countries:
+        c_set = set(want_countries)
+        c_sub = [p for p in filtered if p["code"] in c_set]
+        if c_sub:
+            filtered = c_sub
+    else:
+        # Mac dinh uu tien server ngoai EU (Muse hay chan vung EU/DE -> status=unavailable)
+        non_eu = [p for p in filtered if not p["is_eu"]]
+        if len(non_eu) >= 2:
+            filtered = non_eu
+
+    avail_groups = sorted({p["account_group"] for p in filtered}) or ["acc1"]
+    req_count = max(1, min(int(tunnel_count or 2), MAX_VPN_TUNNELS, len(filtered)))
+
+    # 1) Dat cho trong tran 6 VPN chung toan may (MuseAI + Reg MuseAcc <= 6 VPN/may, <= 3/TK/may)
+    _cur_payload, own_live_pids = _collect_own_vpn_tunnels_payload()
+    pre_snap = vpn_budget.get_snapshot(
+        self_owner_id=_VPN_BUDGET_OWNER,
+        own_pids=own_live_pids,
+        include_reservations=False,
+        force_proc_scan=True,
+    )
+    other_accts_pre = dict(pre_snap.get("other_live_by_account") or {})
+
+    def _plan_group_slots(target_n: int, other_accts: dict[str, int]) -> list[str]:
+        plan: list[str] = []
+        used = {g: int(other_accts.get(g, 0)) for g in avail_groups}
+        cap_per_acc = vpn_budget.MACHINE_MAX_PER_ACCOUNT
+        for _ in range(target_n):
+            cands_g = [g for g in avail_groups if used.get(g, 0) < cap_per_acc]
+            if not cands_g:
+                break
+            best_g = min(cands_g, key=lambda g: (used.get(g, 0), g))
+            plan.append(best_g)
+            used[best_g] = used.get(best_g, 0) + 1
+        return plan
+
+    pre_plan = _plan_group_slots(req_count, other_accts_pre)
+    planned_acct_map: dict[str, int] = {}
+    for g in pre_plan:
+        planned_acct_map[g] = planned_acct_map.get(g, 0) + 1
+
+    allowed_count, budget_snap = vpn_budget.wait_for_budget(
+        _VPN_BUDGET_OWNER,
+        "museai",
+        wanted_count=req_count,
+        accounts=planned_acct_map or None,
+        own_pids=own_live_pids,
+        timeout=12.0,
+    )
+    budget_note = ""
+    if allowed_count <= 0:
+        vpn_budget.clear_reservation(_VPN_BUDGET_OWNER)
+        other_txt = budget_snap.get("other_tools_summary") or f"ứng dụng khác ({budget_snap.get('other_live', 0)} VPN)"
+        raise RuntimeError(
+            f"Máy đã đạt trần {MAX_VPN_TUNNELS}/{MAX_VPN_TUNELS} VPN ({other_txt} đang giữ hết slot). "
+            "Hãy giảm/tạm dừng Reg MuseAcc rồi thử lại sau vài giây."
+        )
+
+    other_accts_live = dict(budget_snap.get("other_live_by_account") or {})
+    target_groups = _plan_group_slots(allowed_count, other_accts_live)
+    if not target_groups:
+        # Neu tat ca nhom TK da cham 3/3 do tool khac chua kip nhuong, van giu gioi han theo free_for_self
+        target_groups = [avail_groups[i % len(avail_groups)] for i in range(allowed_count)]
+    eff_want = len(target_groups)
+    if eff_want < req_count:
+        other_txt = budget_snap.get("other_tools_summary") or f"tool khác: {budget_snap.get('other_live', 0)}"
+        budget_note = f"Trần {MAX_VPN_TUNNELS} VPN/máy ({other_txt}) -> tự giới hạn MuseAI xuống {eff_want}/{req_count} tunnel"
+        log.warning("🛡️ [VPN Budget] %s", budget_note)
+
+    plan_counts_final: dict[str, int] = {}
+    for g in target_groups:
+        plan_counts_final[g] = plan_counts_final.get(g, 0) + 1
+    vpn_budget.set_reservation(_VPN_BUDGET_OWNER, "museai", eff_want, accounts=plan_counts_final)
+
+    if auto_connect is not None:
+        _update_settings(ovpn_auto_connect=bool(auto_connect))
+
+    with _hma_lock:
+        _ovpn_starting = True
+    started_tunnels: list[dict] = []
+    failed_tunnels: list[dict] = []
+    try:
+        # Dung VPN cu cua RIENG MuseAI (giu reservation de Reg MuseAcc khong tranh slot)
+        stop_hma_bridge(restore_routes=False, stop_managed=True, clear_budget=False)
+        time.sleep(0.35)
+
+        fresh_snap = vpn_budget.get_snapshot(
+            self_owner_id=_VPN_BUDGET_OWNER,
+            own_pids=set(),
+            include_reservations=False,
+            force_proc_scan=True,
+        )
+        other_names_busy = {str(x).strip().lower() for x in (fresh_snap.get("other_tunnel_names") or []) if str(x).strip()}
+        picked_keys: set[str] = set(other_names_busy)
+        by_key = {p["key"]: p for p in filtered}
+        base_port = int(port or get_hma_port_pref() or DEFAULT_HMA_PORT)
+        used_ports: set[int] = set()
+        flags = 0x08000000 if os.name == "nt" else 0
+
+        def _pick_profile_for_group(ag: str) -> tuple[dict | None, bool]:
+            """Chon 1 file .conf thuoc nhom `ag` chua trung PrivateKey (uu tien muon qua Hub)."""
+            cands = [p for p in filtered if p["account_group"] == ag and p["key"] not in picked_keys]
+            if not cands:
+                cands = [p for p in filtered if p["key"] not in picked_keys]
+            if not cands:
+                return None, False
+            cand_names = [p["key"] for p in cands]
+            leased_name, l_st = _hub_vpn_lease_conf(cand_names, max_per_client=eff_want, shuffle=True)
+            if l_st == "leased" and leased_name in by_key and leased_name not in picked_keys:
+                picked_keys.add(leased_name)
+                return by_key[leased_name], True
+            if l_st == "busy":
+                # Thu lai tren tat ca nhom trong truong hop 1 nhom het slot toan he thong
+                other_cands = [p for p in filtered if p["key"] not in picked_keys]
+                leased2, l_st2 = _hub_vpn_lease_conf([p["key"] for p in other_cands], max_per_client=eff_want, shuffle=True)
+                if l_st2 == "leased" and leased2 in by_key and leased2 not in picked_keys:
+                    picked_keys.add(leased2)
+                    return by_key[leased2], True
+            chosen = random.choice(cands)
+            picked_keys.add(chosen["key"])
+            return chosen, False
+
+        def _launch_one(slot_idx: int, ag: str) -> dict:
+            last_err = "Không chọn được file .conf WireGuard khả dụng"
+            for attempt in range(2):
+                prof, is_hub_leased = _pick_profile_for_group(ag)
+                if prof is None:
+                    break
+                with _hma_lock:
+                    bind_port = _find_free_local_port(base_port + slot_idx, used_ports)
+                    used_ports.add(bind_port)
+                work_dir = tempfile.mkdtemp(prefix=f"muse_wg_ma_{slot_idx}_")
+                tmp_conf = ""
+                proc = None
+                try:
+                    tmp_conf = _build_wireproxy_conf_file(prof["path"], work_dir, bind_port)
+                    proc = subprocess.Popen(
+                        [wp_exe, "-s", "-c", tmp_conf],
+                        cwd=work_dir,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        creationflags=flags,
+                    )
+                    # Cho cong HTTP localhost mo
+                    listen_dl = time.time() + 5.0
+                    listening = False
+                    while time.time() < listen_dl:
+                        if proc.poll() is not None:
+                            raise RuntimeError(f"wireproxy thoát sớm (mã {proc.returncode})")
+                        try:
+                            with socket.create_connection(("127.0.0.1", bind_port), timeout=0.35):
+                                listening = True
+                                break
+                        except OSError:
+                            time.sleep(0.15)
+                    if not listening:
+                        raise RuntimeError(f"wireproxy không mở cổng 127.0.0.1:{bind_port}")
+
+                    # Kiem tra IP thoat qua tunnel
+                    px_str = f"127.0.0.1:{bind_port}"
+                    ok_ip = False
+                    ip_or_err = ""
+                    ip_dl = time.time() + max(10.0, float(timeout))
+                    while time.time() < ip_dl:
+                        if proc.poll() is not None:
+                            raise RuntimeError(f"wireproxy tắt giữa chừng (mã {proc.returncode})")
+                        ok_ip, ip_or_err = test_proxy(px_str, timeout=min(7.0, max(3.0, ip_dl - time.time())))
+                        if ok_ip:
+                            break
+                        time.sleep(0.6)
+                    if not ok_ip:
+                        raise RuntimeError(f"Handshake WireGuard thất bại ({ip_or_err})")
+
+                    return {
+                        "ok": True,
+                        "record": {
+                            "proto": "wireguard",
+                            "profile": prof["name"],
+                            "code": prof["code"],
+                            "account_group": prof["account_group"],
+                            "ovpn_proc": None,
+                            "bridge_proc": proc,
+                            "wireproxy_proc": proc,
+                            "tmp_conf": tmp_conf,
+                            "tmp_dir": work_dir,
+                            "port": bind_port,
+                            "proxy": px_str,
+                            "if_index": 0,
+                            "local_ip": "wireproxy",
+                            "adapter": {"name": f"wireproxy ({prof['name']})", "description": "ProtonVPN WireGuard Userspace", "ip": "127.0.0.1"},
+                            "isolated": True,
+                            "public_ip": ip_or_err,
+                            "hub_leased": is_hub_leased,
+                            "remotes": [],
+                            "started_at": int(time.time()),
+                        },
+                    }
+                except Exception as exc:
+                    last_err = f"{prof['name']}: {exc}"
+                    if proc is not None:
+                        _terminate_proc_safe(proc)
+                    _secure_remove_file(tmp_conf)
+                    shutil.rmtree(work_dir, ignore_errors=True)
+                    if is_hub_leased:
+                        _hub_vpn_release_names([prof["key"]], cooldown_sec=30, reason="start_failed")
+                    log.warning("🛡️ [WireGuard Tunnel #%d] Thử %d thất bại (%s)", slot_idx + 1, attempt + 1, last_err)
+            return {"ok": False, "error": last_err, "profile": f"slot-{slot_idx + 1}({ag})"}
+
+        # Khoi chay song song toan bo tunnel wireproxy (~3-6s tong)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, eff_want)) as ex:
+            futs = [ex.submit(_launch_one, idx, ag) for idx, ag in enumerate(target_groups)]
+            for fut in futs:
+                res = fut.result()
+                if res.get("ok") and res.get("record"):
+                    rec = res["record"]
+                    started_tunnels.append(rec)
+                    log.info(
+                        "🛡️ [WireGuard Tunnel #%d] %s [%s] -> %s (Exit IP %s)",
+                        len(started_tunnels), rec["profile"], rec["account_group"], rec["proxy"], rec.get("public_ip") or "?",
+                    )
+                else:
+                    failed_tunnels.append({"profile": res.get("profile") or "wg", "error": res.get("error") or "Lỗi"})
+
+        if not started_tunnels:
+            err_sum = "; ".join(f"{x['profile']}: {x['error']}" for x in failed_tunnels) or "Không bật được tunnel WireGuard nào"
+            raise RuntimeError(err_sum)
+
+        first = started_tunnels[0]
+        with _hma_lock:
+            _vpn_tunnels.clear()
+            _vpn_tunnels.extend(started_tunnels)
+            _ovpn_proc = None
+            _hma_proc = first["bridge_proc"]
+            _hma_port = first["port"]
+            _hma_meta = {
+                "if_index": 0,
+                "local_ip": "wireproxy",
+                "adapter": first["adapter"],
+                "isolated": True,
+                "started_at": first["started_at"],
+                "updated_at": int(time.time()),
+            }
+        clear_unhealthy_proxies()
+    finally:
+        with _hma_lock:
+            _ovpn_starting = False
+        _sync_museai_vpn_budget(clear_reserve=True, sync_hub=True)
+
+    _update_settings(
+        hma_port=first["port"],
+        wg_dir=resolved_wg_dir,
+        wg_tunnel_count=req_count,
+        wg_countries=",".join(want_countries),
+        vpn_preferred_mode="wireguard",
+    )
+    _write_vpn_meta(
+        wg_filename=first["profile"],
+        wg_profiles_active=[t["profile"] for t in started_tunnels],
+        vpn_preferred_mode="wireguard",
+    )
+    _ensure_ovpn_watchdog_started()
+
+    public_tunnels = [
+        {
+            "proto": "wireguard",
+            "profile": t["profile"],
+            "code": t["code"],
+            "account_group": t["account_group"],
+            "port": t["port"],
+            "proxy": t["proxy"],
+            "if_index": 0,
+            "local_ip": "wireproxy",
+            "adapter": t["adapter"],
+            "isolated": True,
+            "public_ip": t.get("public_ip"),
+        }
+        for t in started_tunnels
+    ]
+    desc = ", ".join(f"{t['code']}:{t['port']}[{t['account_group']}]" for t in started_tunnels)
+    msg_parts = [f"Đã mở {len(started_tunnels)} tunnel WireGuard wireproxy ({desc})"]
+    if budget_note:
+        msg_parts.append(budget_note)
+    return {
+        "ok": True,
+        "running": True,
+        "port": first["port"],
+        "ports": [t["port"] for t in started_tunnels],
+        "proxy": first["proxy"],
+        "proxies": [t["proxy"] for t in started_tunnels],
+        "adapter": first["adapter"],
+        "isolated": True,
+        "is_admin": True,
+        "vpn_mode": "wireproxy_multi" if len(started_tunnels) > 1 else "wireproxy",
+        "wg_filename": first["profile"],
+        "wg_dir": resolved_wg_dir,
+        "tunnels": public_tunnels,
+        "failed_tunnels": failed_tunnels,
+        "budget_note": budget_note,
+        "machine_vpn_budget": vpn_budget.get_snapshot(self_owner_id=_VPN_BUDGET_OWNER),
+        "message": " | ".join(msg_parts),
     }
 
 
@@ -1501,7 +2601,24 @@ def start_managed_wireguard(
     else:
         raise RuntimeError("Chưa chọn file WireGuard .conf")
 
-    stop_hma_bridge(restore_routes=False, stop_managed=True)
+    _cur_payload, own_live_pids = _collect_own_vpn_tunnels_payload()
+    allowed_wg, wg_budget_snap = vpn_budget.wait_for_budget(
+        _VPN_BUDGET_OWNER,
+        "museai",
+        wanted_count=1,
+        accounts={"acc1": 1},
+        own_pids=own_live_pids,
+        timeout=10.0,
+    )
+    if allowed_wg < 1:
+        vpn_budget.clear_reservation(_VPN_BUDGET_OWNER)
+        other_txt = wg_budget_snap.get("other_tools_summary") or f"tool khác ({wg_budget_snap.get('other_live', 0)} VPN)"
+        raise RuntimeError(
+            f"Máy đã đạt trần {MAX_VPN_TUNNELS}/{MAX_VPN_TUNNELS} VPN ({other_txt} đang giữ hết slot). "
+            "Hãy giảm/tạm dừng Reg MuseAcc rồi thử lại."
+        )
+
+    stop_hma_bridge(restore_routes=False, stop_managed=True, clear_budget=False)
     time.sleep(0.4)
 
     flags = 0x08000000 if os.name == "nt" else 0
@@ -1515,11 +2632,13 @@ def start_managed_wireguard(
         creationflags=flags,
     )
     if r.returncode != 0:
+        vpn_budget.clear_reservation(_VPN_BUDGET_OWNER)
         err = (r.stderr or r.stdout or "").strip() or f"mã {r.returncode}"
         raise RuntimeError(f"Không khởi động được WireGuard tunnel service ({err})")
 
     with _hma_lock:
         _wg_service_installed = True
+    _sync_museai_vpn_budget(clear_reserve=True, sync_hub=True)
 
     chosen_ad = None
     deadline = time.time() + max(8.0, float(timeout))
@@ -1553,7 +2672,7 @@ def start_managed_wireguard(
     return br
 
 
-def stop_hma_bridge(restore_routes: bool = False, stop_managed: bool = True, kill_orphans: bool = True) -> dict:
+def stop_hma_bridge(restore_routes: bool = False, stop_managed: bool = True, kill_orphans: bool = True, clear_budget: bool = True) -> dict:
     """Dừng toàn bộ cầu nối VPN cục bộ (đơn lẻ & Multi-Tunnel) và dừng openvpn.exe / WireGuard tunnel do MuseAI bật."""
     global _hma_proc, _hma_port, _hma_meta
     if_idx = None
@@ -1580,7 +2699,7 @@ def stop_hma_bridge(restore_routes: bool = False, stop_managed: bool = True, kil
             seen_bp.add(pid)
         _terminate_proc_safe(bp)
 
-    managed_res = stop_managed_vpn(kill_orphans=kill_orphans) if stop_managed else {"stopped_ovpn": False, "stopped_wg": False}
+    managed_res = stop_managed_vpn(kill_orphans=kill_orphans, clear_budget=clear_budget) if stop_managed else {"stopped_ovpn": False, "stopped_wg": False}
     with _hma_lock:
         _vpn_tunnels.clear()
 
@@ -1624,14 +2743,17 @@ def get_hma_status(check_ip: bool = False) -> dict:
         port = ports[0] if ports else None
         meta = dict(_hma_meta)
         ovpn_running = _ovpn_is_running_unlocked()
-        wg_running = bool(_wg_service_installed)
+        wireproxy_running = _wireproxy_is_running_unlocked()
+        wg_running = bool(_wg_service_installed or wireproxy_running)
     proxy_str = proxies[0] if proxies else ""
     profiles = list_ovpn_profiles()
     saved_multi = [str(x).strip() for x in (meta_file.get("ovpn_profiles_selected") or []) if str(x).strip()]
     tunnels_out: list[dict] = [
         {
+            "proto": t.get("proto") or "openvpn",
             "profile": t.get("profile") or "",
             "code": t.get("code") or "",
+            "account_group": t.get("account_group") or "acc1",
             "port": t.get("port"),
             "proxy": t.get("proxy") or f"127.0.0.1:{t.get('port')}",
             "if_index": t.get("if_index"),
@@ -1643,6 +2765,22 @@ def get_hma_status(check_ip: bool = False) -> dict:
         }
         for t in live_tunnels
     ]
+    _own_payload, _own_pids = _collect_own_vpn_tunnels_payload()
+    machine_budget = vpn_budget.get_snapshot(self_owner_id=_VPN_BUDGET_OWNER, own_pids=_own_pids)
+    auth_accounts_list = find_ovpn_auth_accounts()
+    st_now = _read_settings()
+    wg_dir_found = find_wireguard_wg_dir()
+    wp_exe_found = find_wireproxy_exe(wg_dir_found)
+    wg_profiles_all = list_wireproxy_profiles(wg_dir_found) if wg_dir_found else []
+    wg_acc_counts: dict[str, int] = {}
+    wg_countries_avail: set[str] = set()
+    for wp_item in wg_profiles_all:
+        ag = wp_item["account_group"]
+        wg_acc_counts[ag] = wg_acc_counts.get(ag, 0) + 1
+        wg_countries_avail.add(wp_item["code"])
+    pref_mode = str(st_now.get("vpn_preferred_mode") or "").strip().lower()
+    if pref_mode not in ("wireguard", "openvpn"):
+        pref_mode = "wireguard" if (wireproxy_running or (wg_profiles_all and wp_exe_found and not ovpn_running)) else "openvpn"
     out = {
         "ok": True,
         "running": running,
@@ -1653,6 +2791,18 @@ def get_hma_status(check_ip: bool = False) -> dict:
         "tunnels": tunnels_out,
         "tunnel_count": len(tunnels_out) if tunnels_out else (1 if running else 0),
         "max_tunnels": MAX_VPN_TUNNELS,
+        "machine_vpn_budget": machine_budget,
+        "ovpn_auth_accounts": len(auth_accounts_list),
+        "vpn_preferred_mode": pref_mode,
+        "managed_wireproxy_running": wireproxy_running,
+        "wireproxy_installed": bool(wp_exe_found),
+        "wireproxy_path": wp_exe_found or "",
+        "wg_dir": wg_dir_found or str(st_now.get("wg_dir") or r"E:\00- Reg MuseAcc\wg"),
+        "wg_conf_count": len(wg_profiles_all),
+        "wg_acc_counts": wg_acc_counts,
+        "wg_countries_avail": sorted(wg_countries_avail),
+        "wg_tunnel_count_saved": max(1, min(int(st_now.get("wg_tunnel_count") or 2), MAX_VPN_TUNNELS)),
+        "wg_countries_saved": str(st_now.get("wg_countries") or ""),
         "provider_active": get_provider() == PROVIDER_HMA and is_proxy_enabled(),
         "is_admin": hma_proxy.is_admin(),
         "openvpn_installed": bool(ovpn_exe),
@@ -1912,17 +3062,20 @@ def _ovpn_liveness_watchdog() -> None:
                     continue
                 snapshot = [
                     {
+                        "proto": t.get("proto") or "openvpn",
                         "profile": t.get("profile") or "",
                         "code": t.get("code") or "?",
                         "port": int(t.get("port") or 0),
                         "ovpn_proc": t.get("ovpn_proc"),
+                        "wireproxy_proc": t.get("wireproxy_proc"),
                         "bridge_proc": t.get("bridge_proc"),
                     }
                     for t in _vpn_tunnels
                 ]
+            is_wg_mode = any(t["proto"] == "wireguard" for t in snapshot)
             dead: list[str] = []
             for t in snapshot:
-                op = t["ovpn_proc"]
+                op = t["wireproxy_proc"] if t["proto"] == "wireguard" else t["ovpn_proc"]
                 bp = t["bridge_proc"]
                 port = t["port"]
                 px_local = f"127.0.0.1:{port}" if port > 0 else ""
@@ -1937,10 +3090,14 @@ def _ovpn_liveness_watchdog() -> None:
                     mark_proxy_healthy(px_local)
             if not dead:
                 fail_streak = 0
+                _sync_museai_vpn_budget(
+                    clear_reserve=False,
+                    sync_hub=(time.monotonic() - _HUB_VPN_LAST_HB) >= 35.0,
+                )
                 continue
             fail_streak += 1
             log.warning(
-                "🛡️ [OpenVPN Watchdog] Tunnel mất lưu thông (%d/3): %s",
+                "🛡️ [VPN Watchdog] Tunnel mất lưu thông (%d/3): %s",
                 fail_streak, ", ".join(dead),
             )
             if fail_streak < 3:
@@ -1949,17 +3106,31 @@ def _ovpn_liveness_watchdog() -> None:
             if (now_m - last_reconnect_at) < 90.0:
                 continue
             if not _host_internet_alive(timeout=3.5):
-                log.warning("🛡️ [OpenVPN Watchdog] Mạng gốc Ethernet cũng đang mất kết nối -> tạm chờ, chưa khởi động lại VPN")
+                log.warning("🛡️ [VPN Watchdog] Mạng gốc Ethernet cũng đang mất kết nối -> tạm chờ, chưa khởi động lại VPN")
                 fail_streak = 1
                 continue
             profiles = [t["profile"] for t in snapshot if t["profile"]]
             last_reconnect_at = now_m
             fail_streak = 0
-            log.warning(
-                "🛡️ [OpenVPN Watchdog] Tunnel kẹt ngầm 3 lần liên tiếp (%s) -> tự động kết nối lại OpenVPN (%s)...",
-                ", ".join(dead), ", ".join(profiles) or "saved",
-            )
-            br = start_managed_openvpn(profile_names=profiles or None, timeout=30.0)
+            if is_wg_mode:
+                st_wg = _read_settings()
+                want_cnt = max(1, min(int(st_wg.get("wg_tunnel_count") or len(snapshot) or 2), MAX_VPN_TUNNELS))
+                log.warning(
+                    "🛡️ [VPN Watchdog] Tunnel WireGuard chết 3 lần liên tiếp (%s) -> tự động nối lại %d tunnel mới...",
+                    ", ".join(dead), want_cnt,
+                )
+                br = start_managed_wireproxy_multi(
+                    tunnel_count=want_cnt,
+                    wg_dir=str(st_wg.get("wg_dir") or ""),
+                    countries=str(st_wg.get("wg_countries") or ""),
+                    timeout=22.0,
+                )
+            else:
+                log.warning(
+                    "🛡️ [VPN Watchdog] Tunnel kẹt ngầm 3 lần liên tiếp (%s) -> tự động kết nối lại OpenVPN (%s)...",
+                    ", ".join(dead), ", ".join(profiles) or "saved",
+                )
+                br = start_managed_openvpn(profile_names=profiles or None, timeout=30.0)
             proxies = br.get("proxies") or ([br["proxy"]] if br.get("proxy") else [])
             ok_ips = []
             for px in proxies:
@@ -1994,7 +3165,7 @@ def _ensure_ovpn_watchdog_started() -> None:
 
 
 def auto_connect_saved_ovpn_if_enabled() -> None:
-    """Tự động bật lại OpenVPN riêng (1 nước hoặc nhiều nước Multi-Tunnel) đã chọn trên máy này khi mở MuseAI."""
+    """Tự động bật lại VPN riêng (WireGuard wireproxy hoặc OpenVPN) đã chọn trên máy này khi mở MuseAI."""
     try:
         import hma_proxy
         st = _read_settings()
@@ -2002,15 +3173,33 @@ def auto_connect_saved_ovpn_if_enabled() -> None:
             return
         if get_provider() != PROVIDER_HMA or not is_proxy_enabled():
             return
+        with _hma_lock:
+            if _hma_is_running_unlocked() and (_ovpn_is_running_unlocked() or _wireproxy_is_running_unlocked()):
+                return
+        pref_mode = str(st.get("vpn_preferred_mode") or "").strip().lower()
+        if pref_mode == "wireguard":
+            wg_dir = find_wireguard_wg_dir(str(st.get("wg_dir") or ""))
+            if not wg_dir or not find_wireproxy_exe(wg_dir):
+                return
+            want_cnt = max(1, min(int(st.get("wg_tunnel_count") or 2), MAX_VPN_TUNNELS))
+            br = start_managed_wireproxy_multi(
+                tunnel_count=want_cnt,
+                wg_dir=wg_dir,
+                countries=str(st.get("wg_countries") or ""),
+                timeout=22.0,
+            )
+            proxies = br.get("proxies") or ([br["proxy"]] if br.get("proxy") else [])
+            if proxies:
+                sync_all_accounts_with_homeproxy(rebalance=True)
+                log.info("🛡️ [WireGuard AutoStart] Đã tự nối %d tunnel: %s", len(proxies), ", ".join(proxies))
+            return
+
         if not hma_proxy.find_openvpn_exe() or not hma_proxy.is_admin():
             return
         meta_file = _read_vpn_meta()
         saved_multi = [str(x).strip() for x in (meta_file.get("ovpn_profiles_selected") or []) if str(x).strip()]
         if not saved_multi and not os.path.isfile(OVPN_RAW_FILE):
             return
-        with _hma_lock:
-            if _hma_is_running_unlocked() and _ovpn_is_running_unlocked():
-                return
         br = start_managed_openvpn(profile_names=saved_multi or None, timeout=30.0)
         proxies = br.get("proxies") or ([br["proxy"]] if br.get("proxy") else [])
         ok_ips = []
@@ -2024,7 +3213,7 @@ def auto_connect_saved_ovpn_if_enabled() -> None:
         else:
             log.warning("🛡️ [OpenVPN AutoStart] Bridge %s mở nhưng chưa ra mạng", proxies)
     except Exception as exc:  # noqa: BLE001
-        log.warning("🛡️ [OpenVPN AutoStart] Không tự bật được OpenVPN khi khởi động: %s", exc)
+        log.warning("🛡️ [VPN AutoStart] Không tự bật được VPN khi khởi động: %s", exc)
 
 
 POOL_SOURCE_HOMEPROXY = "homeproxy_api"

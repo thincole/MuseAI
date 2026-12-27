@@ -1113,6 +1113,50 @@ function applyDailyPacingConfigPatch(raw) {
   }
 }
 
+const DAILY_PACING_PRESETS = Object.freeze({
+  2: Object.freeze({ enabled: true, max_videos_per_day: 2, gap_min_hours: 5.0, gap_max_hours: 6.0, tz_offset_hours: 7 }),
+  15: Object.freeze({ enabled: true, max_videos_per_day: 15, gap_min_hours: 0.0, gap_max_hours: 0.0, tz_offset_hours: 7 }),
+});
+
+function recomputeDailyRestAfterConfigChange(now = nowSec()) {
+  let unlocked = 0;
+  let locked = 0;
+  let changed = 0;
+  const enabled = Boolean(state.dailyPacing.enabled);
+  const maxDay = Math.max(1, parseInt(state.dailyPacing.max_videos_per_day, 10) || 2);
+  const gapMaxSec = Math.max(0, Number(state.dailyPacing.gap_max_hours) || 0) * 3600;
+  const nextDayStart = startOfNextPacingDaySec(now);
+  for (const acc of state.accounts.values()) {
+    const oldRest = Number(acc.daily_rest_until) || 0;
+    let newRest = oldRest;
+    if (!enabled) {
+      newRest = 0;
+    } else {
+      const cnt = getDailyVideoCount(acc, now);
+      const lastAt = Number(acc.daily_last_video_at) || 0;
+      if (cnt >= maxDay) {
+        const capTarget = gapMaxSec > 0 && lastAt > 0
+          ? Math.max(nextDayStart, Math.floor(lastAt + gapMaxSec))
+          : nextDayStart;
+        if (oldRest < capTarget) newRest = capTarget;
+      } else if (gapMaxSec <= 0) {
+        newRest = 0;
+      } else if (oldRest > now) {
+        newRest = lastAt > 0 ? Math.min(oldRest, Math.floor(lastAt + gapMaxSec)) : 0;
+        if (newRest <= now) newRest = 0;
+      }
+    }
+    if (newRest !== oldRest) {
+      acc.daily_rest_until = newRest;
+      markDirty(acc.id);
+      changed++;
+      if (oldRest > now && newRest <= now) unlocked++;
+      else if (oldRest <= now && newRest > now) locked++;
+    }
+  }
+  return { unlocked, locked, changed };
+}
+
 function pacingDayKey(tsSec = nowSec()) {
   const offMs = (Number(state.dailyPacing.tz_offset_hours) || 7) * 3600 * 1000;
   return new Date(tsSec * 1000 + offMs).toISOString().slice(0, 10);
@@ -1238,9 +1282,11 @@ function recordQuotaExhausted(aid, isWeekly = false) {
   const n = (state.quotaStreak.get(aid) || 0) + 1;
   state.quotaStreak.set(aid, n);
   const effectiveIdx = isWeekly
-    ? Math.min(Math.max(n, 2) - 1, QUOTA_COOLDOWN_TIERS.length - 1)
+    ? QUOTA_COOLDOWN_TIERS.length - 1
     : Math.min(n - 1, QUOTA_COOLDOWN_TIERS.length - 1);
-  const sec = QUOTA_COOLDOWN_TIERS[effectiveIdx];
+  const sec = isWeekly
+    ? Math.max(QUOTA_COOLDOWN_TIERS[effectiveIdx], 24 * 3600)
+    : QUOTA_COOLDOWN_TIERS[effectiveIdx];
   const until = nowSec() + sec;
   state.cooldownUntil.set(aid, Math.max(state.cooldownUntil.get(aid) || 0, until));
   markDirty(aid);
@@ -1442,8 +1488,9 @@ function applyAccountFeedback(aid, clientId, fb) {
   if (fb.attach_fail) state.attachStreak.set(aid, (state.attachStreak.get(aid) || 0) + 1);
   if (fb.timeout_fail) recordTimeout(aid);
 
+  const isWeeklyFb = Boolean(fb.weekly_quota_exhausted) || isWeeklyQuotaText;
   if (isQuotaFb) {
-    recordQuotaExhausted(aid, isWeeklyQuotaText);
+    recordQuotaExhausted(aid, isWeeklyFb);
   } else if (fb.cooldown_seconds) {
     let cd = Number(fb.cooldown_seconds);
     if (Number.isFinite(cd) && cd > 0) {
@@ -1617,6 +1664,10 @@ function getPoolSummary() {
   cleanupExpiredLeases(now);
   const all = Array.from(state.accounts.values());
   const total = all.length;
+  const todayKey = pacingDayKey(now);
+  const createdTodayCount = all.filter(
+    (a) => Number(a.created_at || 0) > 0 && pacingDayKey(Number(a.created_at)) === todayKey
+  ).length;
 
   const liveVml = all.filter(
     (a) => a.enabled !== false && a.cookies && a.cookies.hatch_vml && !a.muse_locked && !inCooldown(a.id, now) && !inDailyRest(a, now)
@@ -1691,6 +1742,7 @@ function getPoolSummary() {
     hub_mode: 'server',
     effective_role: 'server',
     total_accounts: total,
+    created_today_accounts: createdTodayCount,
     alive_accounts: alive,
     locked_accounts: locked,
     cookie_expired_accounts: cookieExpiredCount,
@@ -3010,8 +3062,10 @@ app.post('/admin/settings', adminAuth, async (req, res) => {
     state.skipExhausted = Boolean(b.skip_exhausted);
     await saveSetting('skip_exhausted', state.skipExhausted);
   }
+  let dailyPacingRecomputed = null;
   if (b.daily_pacing && typeof b.daily_pacing === 'object') {
     applyDailyPacingConfigPatch(b.daily_pacing);
+    dailyPacingRecomputed = recomputeDailyRestAfterConfigChange();
     await saveSetting('daily_pacing_config', JSON.stringify(state.dailyPacing));
   }
   return res.json({
@@ -3020,6 +3074,24 @@ app.post('/admin/settings', adminAuth, async (req, res) => {
     dispatch_mode: state.dispatchMode,
     skip_exhausted: state.skipExhausted,
     daily_pacing: state.dailyPacing,
+    daily_pacing_recomputed: dailyPacingRecomputed,
+  });
+});
+
+app.post('/api/hub/daily-pacing', hubAuth, async (req, res) => {
+  const raw = (req.body || {}).max_videos_per_day;
+  const n = parseInt(raw, 10);
+  const preset = DAILY_PACING_PRESETS[n];
+  if (!preset || String(n) !== String(raw).trim()) {
+    return res.status(400).json({ detail: 'Chỉ hỗ trợ preset 2 hoặc 15 video/acc/ngày.' });
+  }
+  applyDailyPacingConfigPatch(preset);
+  const recomputed = recomputeDailyRestAfterConfigChange();
+  await saveSetting('daily_pacing_config', JSON.stringify(state.dailyPacing));
+  return res.json({
+    success: true,
+    daily_pacing: Object.assign({}, state.dailyPacing, { day_key: pacingDayKey() }),
+    recomputed,
   });
 });
 
@@ -4012,6 +4084,14 @@ app.post('/admin/remote/command', adminAuth, async (req, res) => {
 const VPN_DEFAULT_TTL_SEC = 120;
 const VPN_MAX_TTL_SEC = 300;
 const VPN_DEFAULT_COOLDOWN_SEC = 190;
+const HUB_VPN_MAX_PER_CLIENT = Math.max(1, Math.min(20, parseInt(process.env.HUB_VPN_MAX_PER_CLIENT || '6', 10) || 6));
+const HUB_VPN_MAX_GLOBAL = Math.max(1, Math.min(30, parseInt(process.env.HUB_VPN_MAX_GLOBAL || '18', 10) || 18));
+const HUB_VPN_MAX_PER_ACCOUNT = Math.max(1, Math.min(10, parseInt(process.env.HUB_VPN_MAX_PER_ACCOUNT || '9', 10) || 9));
+const HUB_VPN_MAX_PER_CLIENT_ACCOUNT = Math.max(1, Math.min(10, parseInt(process.env.HUB_VPN_MAX_PER_CLIENT_ACCOUNT || '3', 10) || 3));
+
+function normClientId(raw) {
+  return String(raw || '').trim().toLowerCase();
+}
 
 function pruneVpnLeases(now) {
   for (const [key, lease] of state.vpnLeases.entries()) {
@@ -4042,7 +4122,8 @@ app.post('/api/hub/vpn/lease', hubAuth, (req, res) => {
   pruneVpnLeases(now);
   const b = req.body || {};
   const clientId = String(b.client_id || req.headers['x-client-id'] || '').trim().slice(0, 80);
-  if (!clientId) return res.status(400).json({ ok: false, detail: 'Thiếu client_id' });
+  const clientKey = normClientId(clientId);
+  if (!clientKey) return res.status(400).json({ ok: false, detail: 'Thiếu client_id' });
 
   const rawCandidates = Array.isArray(b.candidates) ? b.candidates : [];
   const seen = new Set();
@@ -4059,10 +4140,10 @@ app.post('/api/hub/vpn/lease', hubAuth, (req, res) => {
   }
 
   const ttlSec = Math.max(30, Math.min(VPN_MAX_TTL_SEC, parseInt(b.ttl_sec || VPN_DEFAULT_TTL_SEC, 10) || VPN_DEFAULT_TTL_SEC));
-  const maxPerClient = Math.max(1, Math.min(20, parseInt(b.max_per_client || '6', 10) || 6));
-  const maxGlobal = Math.max(1, Math.min(30, parseInt(b.max_global || '18', 10) || 18));
-  const maxPerAccount = Math.max(1, Math.min(10, parseInt(b.max_per_account || '9', 10) || 9));
-  const maxPerClientAccount = Math.max(1, Math.min(10, parseInt(b.max_per_client_account || '3', 10) || 3));
+  const maxPerClient = Math.max(1, Math.min(HUB_VPN_MAX_PER_CLIENT, parseInt(b.max_per_client || String(HUB_VPN_MAX_PER_CLIENT), 10) || HUB_VPN_MAX_PER_CLIENT));
+  const maxGlobal = Math.max(1, Math.min(HUB_VPN_MAX_GLOBAL, parseInt(b.max_global || String(HUB_VPN_MAX_GLOBAL), 10) || HUB_VPN_MAX_GLOBAL));
+  const maxPerAccount = Math.max(1, Math.min(HUB_VPN_MAX_PER_ACCOUNT, parseInt(b.max_per_account || String(HUB_VPN_MAX_PER_ACCOUNT), 10) || HUB_VPN_MAX_PER_ACCOUNT));
+  const maxPerClientAccount = Math.max(1, Math.min(HUB_VPN_MAX_PER_CLIENT_ACCOUNT, parseInt(b.max_per_client_account || String(HUB_VPN_MAX_PER_CLIENT_ACCOUNT), 10) || HUB_VPN_MAX_PER_CLIENT_ACCOUNT));
   const shuffle = b.shuffle !== false;
 
   let clientActive = 0;
@@ -4071,7 +4152,7 @@ app.post('/api/hub/vpn/lease', hubAuth, (req, res) => {
   for (const lease of state.vpnLeases.values()) {
     const ag = lease.account_group || vpnAccountGroup(lease.vpn_name);
     acctGlobal[ag] = (acctGlobal[ag] || 0) + 1;
-    if (lease.client_id === clientId) {
+    if (normClientId(lease.client_id) === clientKey) {
       clientActive++;
       acctClient[ag] = (acctClient[ag] || 0) + 1;
     }
@@ -4142,7 +4223,7 @@ app.post('/api/hub/vpn/lease', hubAuth, (req, res) => {
       if (state.vpnLeases.has(name)) continue;
       if (!canTakeAccount(name)) continue;
       const cd = state.vpnCooldowns.get(name);
-      if (cd && cd.prev_client === clientId) {
+      if (cd && normClientId(cd.prev_client) === clientKey) {
         chosen = name;
         break;
       }
@@ -4193,12 +4274,13 @@ app.post('/api/hub/vpn/heartbeat', hubAuth, (req, res) => {
   pruneVpnLeases(now);
   const b = req.body || {};
   const clientId = String(b.client_id || req.headers['x-client-id'] || '').trim().slice(0, 80);
-  if (!clientId) return res.status(400).json({ ok: false, detail: 'Thiếu client_id' });
+  const clientKey = normClientId(clientId);
+  if (!clientKey) return res.status(400).json({ ok: false, detail: 'Thiếu client_id' });
 
   const ttlSec = Math.max(30, Math.min(VPN_MAX_TTL_SEC, parseInt(b.ttl_sec || VPN_DEFAULT_TTL_SEC, 10) || VPN_DEFAULT_TTL_SEC));
-  const maxPerClient = Math.max(1, Math.min(20, parseInt(b.max_per_client || '6', 10) || 6));
-  const maxGlobal = Math.max(1, Math.min(30, parseInt(b.max_global || '18', 10) || 18));
-  const maxPerAccount = Math.max(1, Math.min(10, parseInt(b.max_per_account || '9', 10) || 9));
+  const maxPerClient = Math.max(1, Math.min(HUB_VPN_MAX_PER_CLIENT, parseInt(b.max_per_client || String(HUB_VPN_MAX_PER_CLIENT), 10) || HUB_VPN_MAX_PER_CLIENT));
+  const maxGlobal = Math.max(1, Math.min(HUB_VPN_MAX_GLOBAL, parseInt(b.max_global || String(HUB_VPN_MAX_GLOBAL), 10) || HUB_VPN_MAX_GLOBAL));
+  const maxPerAccount = Math.max(1, Math.min(HUB_VPN_MAX_PER_ACCOUNT, parseInt(b.max_per_account || String(HUB_VPN_MAX_PER_ACCOUNT), 10) || HUB_VPN_MAX_PER_ACCOUNT));
   const names = Array.isArray(b.vpn_names) ? b.vpn_names.map(normVpnName).filter(Boolean) : [];
   const clientIp = String(req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for'] || req.ip || '').split(',')[0].trim();
 
@@ -4207,7 +4289,7 @@ app.post('/api/hub/vpn/heartbeat', hubAuth, (req, res) => {
   for (const lease of state.vpnLeases.values()) {
     const ag = lease.account_group || vpnAccountGroup(lease.vpn_name);
     acctGlobal[ag] = (acctGlobal[ag] || 0) + 1;
-    if (lease.client_id === clientId) clientActive++;
+    if (normClientId(lease.client_id) === clientKey) clientActive++;
   }
 
   const renewed = [];
@@ -4215,7 +4297,7 @@ app.post('/api/hub/vpn/heartbeat', hubAuth, (req, res) => {
   for (const name of names) {
     const cur = state.vpnLeases.get(name);
     const ag = vpnAccountGroup(name);
-    if (cur && cur.client_id === clientId) {
+    if (cur && normClientId(cur.client_id) === clientKey) {
       cur.expires_at = now + ttlSec;
       cur.last_heartbeat = now;
       renewed.push(name);
@@ -4256,19 +4338,20 @@ app.post('/api/hub/vpn/release', hubAuth, (req, res) => {
   pruneVpnLeases(now);
   const b = req.body || {};
   const clientId = String(b.client_id || req.headers['x-client-id'] || '').trim().slice(0, 80);
-  if (!clientId) return res.status(400).json({ ok: false, detail: 'Thiếu client_id' });
+  const clientKey = normClientId(clientId);
+  if (!clientKey) return res.status(400).json({ ok: false, detail: 'Thiếu client_id' });
 
   const releaseAll = Boolean(b.release_all);
   const cooldownSec = Math.max(0, Math.min(600, parseInt(b.cooldown_sec !== undefined ? b.cooldown_sec : VPN_DEFAULT_COOLDOWN_SEC, 10) || 0));
   const reason = String(b.reason || 'released').slice(0, 80);
   const targets = releaseAll
-    ? Array.from(state.vpnLeases.entries()).filter(([, l]) => l.client_id === clientId).map(([k]) => k)
+    ? Array.from(state.vpnLeases.entries()).filter(([, l]) => normClientId(l.client_id) === clientKey).map(([k]) => k)
     : (Array.isArray(b.vpn_names) ? b.vpn_names.map(normVpnName).filter(Boolean) : []);
 
   const released = [];
   for (const name of targets) {
     const cur = state.vpnLeases.get(name);
-    if (cur && cur.client_id === clientId) {
+    if (cur && normClientId(cur.client_id) === clientKey) {
       state.vpnLeases.delete(name);
       if (cooldownSec > 0) {
         state.vpnCooldowns.set(name, {
@@ -4303,8 +4386,9 @@ app.get('/api/hub/vpn/status', requireRole(['admin', 'readonly', 'worker']), (_r
       held_sec: Math.max(0, Math.round(now - (l.leased_at || now))),
       ttl_left_sec: Math.max(0, Math.round((l.expires_at || now) - now)),
     });
-    if (!byClient[l.client_id]) byClient[l.client_id] = [];
-    byClient[l.client_id].push(l.vpn_name);
+    const cidNorm = String(l.client_id || '').trim().toUpperCase();
+    if (!byClient[cidNorm]) byClient[cidNorm] = [];
+    byClient[cidNorm].push(l.vpn_name);
     if (!byAccount[ag]) byAccount[ag] = [];
     byAccount[ag].push(l.vpn_name);
   }

@@ -121,7 +121,20 @@ def setup_logging():
     if not any(isinstance(h, logging.FileHandler) and getattr(h, "baseFilename", "") == os.path.abspath(LOG_FILE) for h in root.handlers):
         root.addHandler(file_handler)
 
-    # 3. Chuyển hướng stdout và stderr để gom toàn bộ print() và traceback lỗi vào log.txt
+    # 3. Ép UTF-8 (errors='replace') cho console gốc để tránh spam traceback cp1252 khi in emoji
+    for _stream in (
+        getattr(sys, "__stdout__", None),
+        getattr(sys, "__stderr__", None),
+        sys.stdout,
+        sys.stderr,
+    ):
+        try:
+            if _stream is not None and hasattr(_stream, "reconfigure"):
+                _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+    # 4. Chuyển hướng stdout và stderr để gom toàn bộ print() và traceback lỗi vào log.txt
     try:
         if not isinstance(sys.stdout, _TeeStream):
             sys.stdout = _TeeStream(sys.stdout, LOG_FILE)

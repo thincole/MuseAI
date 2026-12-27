@@ -64,7 +64,13 @@ log = logging.getLogger("muse2api")
 log.setLevel(logging.INFO)
 if not log.handlers:
     # Dùng stdout gốc (không phải _TeeStream) để dòng log không bị ghi trùng vào log.txt (FileHandler đã ghi rồi)
-    _h = logging.StreamHandler(getattr(sys, "__stdout__", None) or sys.stdout)
+    _raw_stdout = getattr(sys, "__stdout__", None) or sys.stdout
+    try:
+        if _raw_stdout is not None and hasattr(_raw_stdout, "reconfigure"):
+            _raw_stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+    _h = logging.StreamHandler(_raw_stdout)
     _h.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
     log.addHandler(_h)
 
@@ -708,6 +714,40 @@ def api_test_vps_connection(req: dict = Body(default={})):
         base_url=body.get("base_url"),
         api_key=body.get("api_key"),
     )
+
+
+@app.get("/api/engine/vps/sync")
+def api_get_vps_sync_status(refresh: bool = False):
+    import vps_video_sync
+    cfg = vps_video_sync.get_sync_config(mask_secret=True)
+    st = vps_video_sync.get_sync_status()
+    rem = vps_video_sync.fetch_remote_summary() if refresh else None
+    return {"ok": True, "config": cfg, "status": st, "remote": rem}
+
+
+@app.post("/api/engine/vps/sync/config")
+def api_save_vps_sync_config(req: dict = Body(default={})):
+    import vps_video_sync
+    saved = vps_video_sync.save_sync_config(req if isinstance(req, dict) else {})
+    rem = vps_video_sync.fetch_remote_summary()
+    return {"ok": True, "config": saved, "remote": rem}
+
+
+@app.post("/api/engine/vps/sync/start")
+def api_start_vps_sync(req: dict = Body(default={})):
+    import vps_video_sync
+    if isinstance(req, dict) and req:
+        vps_video_sync.save_sync_config(req)
+    res = vps_video_sync.start_sync_background()
+    if not res.get("ok"):
+        raise HTTPException(400, res.get("error") or "Không bắt đầu được đồng bộ")
+    return res
+
+
+@app.post("/api/engine/vps/sync/stop")
+def api_stop_vps_sync():
+    import vps_video_sync
+    return vps_video_sync.stop_sync()
 
 
 @app.middleware("http")
@@ -2236,8 +2276,15 @@ def _run_generation(prompt: str, kind: str, timeout: int,
                     log.warning("🚫 [Hết sạch Token] TK %s (%s) đã cạn 0 tokens left -> tự đánh dấu hết sạch và nghỉ 24h",
                                 cur_acc["id"], cur_acc.get("label"))
                 elif is_quota:
-                    # Muse TỪ CHỐI thật vì hết hạn mức 24h (50 vid/24h): bậc thang nghỉ 2h -> 4h -> 6h (giảm ~80% lượt hỏi vô ích)
-                    cd_sec = store.record_quota_exhausted(cur_acc["id"])
+                    # Tách riêng hết hạn ngạch 7 ngày (nghỉ thẳng >=24h) và hạn ngạch 24h (bậc thang 6h -> 12h -> 24h)
+                    _err_low_q = err_str.lower()
+                    is_weekly_quota = (
+                        "7 ngày" in _err_low_q
+                        or "7-day" in _err_low_q
+                        or "7 days" in _err_low_q
+                        or "weekly" in _err_low_q
+                    )
+                    cd_sec = store.record_quota_exhausted(cur_acc["id"], is_weekly=is_weekly_quota)
                     cd_hrs = max(1, int(round(cd_sec / 3600.0)))
                     if token_out_soft:
                         store.mark(cur_acc["id"], True,
@@ -2249,8 +2296,12 @@ def _run_generation(prompt: str, kind: str, timeout: int,
                         engine.close_session_for_account(cur_acc["id"])
                     except Exception:
                         pass
-                    log.warning("🚫 [Hạn mức 24h] Muse từ chối TK %s (%s) vì hết hạn ngạch 24h -> cho nghỉ %d giờ (bậc thang), đổi TK khác ngay",
-                                cur_acc["id"], cur_acc.get("label"), cd_hrs)
+                    if is_weekly_quota:
+                        log.warning("🚫 [Hạn mức 7 ngày] Muse từ chối TK %s (%s) vì hết hạn ngạch 7 ngày -> cho nghỉ %d giờ, đổi TK khác ngay",
+                                    cur_acc["id"], cur_acc.get("label"), cd_hrs)
+                    else:
+                        log.warning("🚫 [Hạn mức 24h] Muse từ chối TK %s (%s) vì hết hạn ngạch 24h -> cho nghỉ %d giờ (bậc thang), đổi TK khác ngay",
+                                    cur_acc["id"], cur_acc.get("label"), cd_hrs)
                 if is_region:
                     # Proxy hiện tại hoặc chính gốc TK Meta/IG bị chặn vùng địa lý (403 Region Blocked / video_not_available)
                     reg_streak = getattr(store, "_REGION_STREAK", None)
@@ -4928,7 +4979,56 @@ def _get_shopee_settings() -> dict:
 def get_shopee_settings():
     cfg = _get_shopee_settings()
     cfg["ssd_staging_info"] = shopee_engine.get_ssd_staging_info(out_dir=cfg.get("out_dir"))
+    cfg["is_hub_client"] = store.is_hub_client()
+    hub_dp = store.get_hub_daily_pacing(force=False) if cfg["is_hub_client"] else None
+    cfg["hub_daily_pacing"] = hub_dp
+    if hub_dp and hub_dp.get("enabled"):
+        cfg["daily_video_limit"] = int(hub_dp.get("max_videos_per_day") or 2)
+    else:
+        cfg["daily_video_limit"] = 15 if int(cfg.get("daily_video_limit") or 2) >= 15 else 2
     return cfg
+
+
+@app.get("/api/shopee/daily-video-limit")
+def get_shopee_daily_video_limit():
+    cfg = _get_shopee_settings()
+    is_hc = store.is_hub_client()
+    hub_dp = store.get_hub_daily_pacing(force=True) if is_hc else None
+    val = int(hub_dp.get("max_videos_per_day") or 2) if (hub_dp and hub_dp.get("enabled")) else (15 if int(cfg.get("daily_video_limit") or 2) >= 15 else 2)
+    return {"success": True, "daily_video_limit": val, "is_hub_client": is_hc, "daily_pacing": hub_dp}
+
+
+@app.post("/api/shopee/daily-video-limit")
+def set_shopee_daily_video_limit(req: dict = Body(...)):
+    raw = (req or {}).get("max_videos_per_day")
+    try:
+        n = int(raw)
+    except (TypeError, ValueError):
+        raise HTTPException(400, "Giá trị không hợp lệ (chỉ hỗ trợ 2 hoặc 15 video/acc/ngày).")
+    if n not in (2, 15):
+        raise HTTPException(400, "Chỉ hỗ trợ preset 2 hoặc 15 video/acc/ngày.")
+    is_hc = store.is_hub_client()
+    hub_dp = None
+    recomputed = None
+    if is_hc:
+        ok, resp = store.set_hub_daily_pacing(n)
+        if not ok:
+            detail = (resp or {}).get("detail") or "Không thể cập nhật Hub."
+            raise HTTPException(502, f"Đồng bộ Hub thất bại: {detail}")
+        hub_dp = resp.get("daily_pacing")
+        recomputed = resp.get("recomputed")
+    cfg = _get_shopee_settings()
+    cfg["daily_video_limit"] = n
+    os.makedirs(CFG.data_dir, exist_ok=True)
+    with open(SHOPEE_SETTINGS_FILE, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    return {
+        "success": True,
+        "daily_video_limit": n,
+        "is_hub_client": is_hc,
+        "daily_pacing": hub_dp,
+        "recomputed": recomputed,
+    }
 
 
 @app.get("/api/shopee/ssd-staging")
@@ -8417,12 +8517,13 @@ def _finalize_local_vpn_activation(br: dict, cleanup_on_fail: bool = False) -> d
     except Exception as exc:  # noqa: BLE001
         log.warning("Làm mới phiên trình duyệt sau khi bật VPN riêng lỗi: %s", exc)
     failed_tunnels = list(br.get("failed_tunnels") or [])
+    proto_lbl = "WireGuard (wireproxy)" if str(br.get("vpn_mode") or "").startswith("wireproxy") else "OpenVPN"
     if len(tunnels_in) > 1:
         t_desc = ", ".join(f"{t.get('code') or '?'}:{t.get('port')}->{t.get('public_ip') or 'lỗi'}" for t in tunnels_in)
-        msg = f"Đã bật {len(ok_proxies)}/{len(tunnels_in)} tunnel OpenVPN ({t_desc}) — đã chia đều {sync_res.get('total_accounts', 0)} TK"
+        msg = f"Đã bật {len(ok_proxies)}/{len(tunnels_in)} tunnel {proto_lbl} ({t_desc}) — đã chia đều {sync_res.get('total_accounts', 0)} TK"
     else:
         msg = (
-            f"Đã bật VPN riêng cho MuseAI ({ok_proxies[0]} -> IP {ips_ok[0]}"
+            f"Đã bật {proto_lbl} riêng cho MuseAI ({ok_proxies[0]} -> IP {ips_ok[0]}"
             + (f", IP gốc máy: {host_ip})" if host_ip else ")")
         )
     return {
@@ -8442,6 +8543,9 @@ def _finalize_local_vpn_activation(br: dict, cleanup_on_fail: bool = False) -> d
         "ovpn_filename": br.get("ovpn_filename") or "",
         "ovpn_profiles_selected": br.get("ovpn_profiles_selected") or [],
         "wg_filename": br.get("wg_filename") or "",
+        "wg_dir": br.get("wg_dir") or "",
+        "budget_note": br.get("budget_note") or "",
+        "account_warning": br.get("account_warning") or "",
         "hma_ip": hma_ip_summary,
         "host_ip": host_ip,
         "split_verified": bool(host_ip and all(ip != host_ip for ip in ips_ok)),
@@ -8455,6 +8559,28 @@ async def get_hma_proxy_status(check_ip: bool = False):
     """Kiểm tra OpenVPN/WireGuard, card mạng ảo VPN, trạng thái cô lập route, cổng bridge 127.0.0.1:18888 và IP."""
     import proxy_manager
     return await asyncio.to_thread(proxy_manager.get_hma_status, bool(check_ip))
+
+
+@app.get("/api/proxy/hma/global-status")
+async def get_global_vpn_pool_status():
+    """Xem trạng thái mượn VPN chung của cả 3 máy trên Master Phone DB (db.aptm.io.vn)."""
+    import proxy_manager
+    return await asyncio.to_thread(proxy_manager.get_global_vpn_status)
+
+
+@app.post("/api/proxy/hma/global-reset")
+async def reset_global_vpn_pool(req: dict | None = None):
+    """Xóa bảng vpn_leases trên Master Phone DB (db.aptm.io.vn) để reset trạng thái giữ VPN của các máy."""
+    import proxy_manager
+    req = req or {}
+    try:
+        return await asyncio.to_thread(
+            proxy_manager.reset_global_vpn_leases,
+            str(req.get("client_id") or ""),
+            str(req.get("tool") or ""),
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(502, str(exc)) from exc
 
 
 @app.post("/api/proxy/hma/enable")
@@ -8506,6 +8632,39 @@ async def connect_managed_openvpn(req: dict | None = None):
             password=password,
             profile_name=profile_name,
             profile_names=profile_names or None,
+            auto_connect=auto_connect_val,
+        )
+        return _finalize_local_vpn_activation(br, cleanup_on_fail=True)
+
+    try:
+        return await asyncio.to_thread(_do)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(502, str(exc)) from exc
+
+
+@app.post("/api/proxy/hma/wireproxy-connect")
+async def connect_managed_wireproxy(req: dict | None = None):
+    """Chạy 1..6 tunnel WireGuard ProtonVPN bằng wireproxy.exe từ thư mục E:\\00- Reg MuseAcc\\wg
+    (KHÔNG cần Admin, tự cân bằng 2 TK wg-*/wg2-*, chung trần 6 VPN/máy & chống trùng PrivateKey với Reg MuseAcc)."""
+    import proxy_manager
+    req = req or {}
+    tunnel_count = int(req.get("tunnel_count") or 2)
+    wg_dir = str(req.get("wg_dir") or "").strip()
+    countries = req.get("countries") or ""
+    raw_files = req.get("selected_files")
+    selected_files = [str(x).strip() for x in raw_files if str(x).strip()] if isinstance(raw_files, list) else None
+    auto_connect = req.get("auto_connect")
+    auto_connect_val = None if auto_connect is None else bool(auto_connect)
+
+    def _do():
+        old_prov = proxy_manager.get_provider()
+        if old_prov != proxy_manager.PROVIDER_HMA:
+            proxy_manager._update_settings(hma_prev_provider=old_prov)
+        br = proxy_manager.start_managed_wireproxy_multi(
+            tunnel_count=tunnel_count,
+            wg_dir=wg_dir,
+            countries=countries,
+            selected_files=selected_files,
             auto_connect=auto_connect_val,
         )
         return _finalize_local_vpn_activation(br, cleanup_on_fail=True)
@@ -10299,20 +10458,31 @@ _HUB_RELAY_LOCK = threading.Lock()
 
 
 def _remote_reconnect_vpn_sync(params: dict | None = None) -> dict:
-    """Kết nối lại Multi-Tunnel ProtonVPN đã lưu (hoặc profile_names chỉ định) mà không làm dừng batch."""
+    """Kết nối lại Multi-Tunnel ProtonVPN (WireGuard wireproxy hoặc OpenVPN) mà không làm dừng batch."""
     import proxy_manager
     p = params if isinstance(params, dict) else {}
+    st = proxy_manager._read_settings()
+    pref_mode = str(p.get("mode") or st.get("vpn_preferred_mode") or "").strip().lower()
     raw_multi = p.get("profile_names")
     profiles = [str(x).strip() for x in raw_multi if str(x).strip()] if isinstance(raw_multi, list) else []
-    if not profiles:
-        try:
-            meta = proxy_manager._read_vpn_meta()
-            profiles = [str(x).strip() for x in (meta.get("ovpn_profiles_selected") or []) if str(x).strip()]
-        except Exception:
-            profiles = []
     proxy_manager.set_proxy_enabled(True)
     proxy_manager.set_provider(proxy_manager.PROVIDER_HMA)
-    br = proxy_manager.start_managed_openvpn(profile_names=profiles or None, timeout=35.0)
+    if pref_mode == "wireguard" and not profiles:
+        want_cnt = int(p.get("tunnel_count") or st.get("wg_tunnel_count") or 2)
+        br = proxy_manager.start_managed_wireproxy_multi(
+            tunnel_count=want_cnt,
+            wg_dir=str(p.get("wg_dir") or st.get("wg_dir") or ""),
+            countries=str(p.get("countries") or st.get("wg_countries") or ""),
+            timeout=25.0,
+        )
+    else:
+        if not profiles:
+            try:
+                meta = proxy_manager._read_vpn_meta()
+                profiles = [str(x).strip() for x in (meta.get("ovpn_profiles_selected") or []) if str(x).strip()]
+            except Exception:
+                profiles = []
+        br = proxy_manager.start_managed_openvpn(profile_names=profiles or None, timeout=35.0)
     hs = proxy_manager.get_hma_status(check_ip=False)
     cnt = int(hs.get("tunnel_count") or len(hs.get("ports") or []))
     return {
@@ -10320,6 +10490,7 @@ def _remote_reconnect_vpn_sync(params: dict | None = None) -> dict:
         "tunnel_count": cnt,
         "ports": hs.get("ports") or [],
         "profiles": profiles,
+        "vpn_mode": br.get("vpn_mode") if isinstance(br, dict) else "",
         "message": br.get("message") if isinstance(br, dict) else "",
     }
 
@@ -10409,8 +10580,13 @@ def _hub_relay_brief_capacity() -> dict:
         try:
             import proxy_manager
             if proxy_manager.is_proxy_enabled() and str(proxy_manager.get_provider() or "").lower() == getattr(proxy_manager, "PROVIDER_HMA", "hma"):
-                meta = proxy_manager._read_vpn_meta()
-                exp_vpn = len([x for x in (meta.get("ovpn_profiles_selected") or []) if str(x).strip()])
+                st_vpn = proxy_manager._read_settings()
+                if str(st_vpn.get("vpn_preferred_mode") or "").lower() == "wireguard":
+                    raw_exp = int(st_vpn.get("wg_tunnel_count") or 2)
+                else:
+                    meta = proxy_manager._read_vpn_meta()
+                    raw_exp = len([x for x in (meta.get("ovpn_profiles_selected") or []) if str(x).strip()])
+                exp_vpn = min(raw_exp, int(getattr(proxy_manager, "MAX_VPN_TUNNELS", 6) or 6))
         except Exception:
             pass
 

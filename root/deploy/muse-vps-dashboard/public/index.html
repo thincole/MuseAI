@@ -1,0 +1,508 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>Muse VPS Console — muse.aptm.io.vn</title>
+<style>
+  :root {
+    --bg:#0b1120; --card:#131c31; --card2:#0f172a; --bd:#24324c;
+    --txt:#e2e8f0; --dim:#94a3b8; --pri:#38bdf8; --pur:#c084fc;
+    --ok:#22c55e; --warn:#f59e0b; --err:#ef4444;
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--txt); padding:14px; }
+  .wrap { max-width:1360px; margin:0 auto; }
+  header { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; margin-bottom:14px; }
+  h1 { margin:0; font-size:20px; display:flex; align-items:center; gap:9px; flex-wrap:wrap; }
+  .badge { font-size:11px; padding:3px 9px; border-radius:999px; background:#1e293b; color:var(--pri); border:1px solid var(--bd); font-weight:700; }
+  .badge.pur { color:var(--pur); border-color:rgba(192,132,252,.4); background:rgba(168,85,247,.14); }
+  .row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+  .kpi-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(215px,1fr)); gap:10px; margin-bottom:14px; }
+  .stat { background:var(--card); border:1px solid var(--bd); border-radius:11px; padding:13px 14px; position:relative; overflow:hidden; }
+  .stat .k { font-size:11.5px; color:var(--dim); font-weight:600; display:flex; justify-content:space-between; align-items:center; }
+  .stat .v { font-size:24px; font-weight:800; margin-top:5px; letter-spacing:-.3px; }
+  .stat .sub { font-size:11.5px; color:var(--dim); margin-top:5px; line-height:1.4; }
+  .two-col { display:grid; grid-template-columns:1.25fr 1fr; gap:14px; margin-bottom:14px; }
+  @media (max-width:980px) { .two-col { grid-template-columns:1fr; } }
+  .card { background:var(--card); border:1px solid var(--bd); border-radius:11px; padding:14px 16px; margin-bottom:14px; }
+  .card-hd { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px; margin-bottom:10px; }
+  .card-title { font-size:14px; font-weight:700; display:flex; align-items:center; gap:7px; }
+  input, select { background:var(--card2); color:var(--txt); border:1px solid var(--bd); border-radius:7px; padding:7px 10px; font-size:13px; }
+  button { background:#1d4ed8; color:#fff; border:none; border-radius:7px; padding:7px 12px; font-size:12.5px; font-weight:600; cursor:pointer; }
+  button:hover { opacity:.92; }
+  button:disabled { opacity:.45; cursor:not-allowed; }
+  button.sec { background:#1e293b; border:1px solid var(--bd); color:var(--txt); }
+  button.ok { background:#15803d; }
+  button.warn { background:#b45309; }
+  button.err { background:#b91c1c; }
+  button.pur { background:#7c3aed; }
+  .pill { display:inline-block; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:700; }
+  .p-ok { background:rgba(34,197,94,.18); color:#4ade80; }
+  .p-warn { background:rgba(245,158,11,.18); color:#fbbf24; }
+  .p-err { background:rgba(239,68,68,.18); color:#f87171; }
+  .p-pri { background:rgba(56,189,248,.18); color:#38bdf8; }
+  .p-dim { background:rgba(148,163,184,.16); color:#cbd5e1; }
+  .tbl-wrap { overflow-x:auto; }
+  table { width:100%; border-collapse:collapse; font-size:12.5px; }
+  th, td { text-align:left; padding:7px 8px; border-bottom:1px solid #1e293b; white-space:nowrap; }
+  th { color:var(--dim); font-weight:600; font-size:11.5px; }
+  td.num, th.num { text-align:right; font-variant-numeric:tabular-nums; }
+  .chart-bars { display:grid; grid-template-columns:repeat(24,1fr); gap:4px; align-items:end; height:148px; padding:12px 6px 4px; background:var(--card2); border:1px solid #1e293b; border-radius:9px; }
+  .bar-col { display:flex; flex-direction:column; align-items:center; justify-content:flex-end; height:100%; gap:3px; min-width:0; }
+  .bar-val { font-size:9.5px; color:#93c5fd; font-weight:700; min-height:12px; }
+  .bar-fill { width:100%; max-width:22px; border-radius:4px 4px 1px 1px; background:linear-gradient(180deg,#38bdf8,#2563eb); transition:height .25s ease; min-height:2px; }
+  .bar-fill.zero { background:#1e293b; }
+  .bar-fill.cur { background:linear-gradient(180deg,#c084fc,#7c3aed); }
+  .bar-lbl { font-size:9.5px; color:var(--dim); }
+  .log-box { font-size:11.5px; color:#cbd5e1; font-family:ui-monospace,Consolas,monospace; background:var(--card2); border:1px solid #1e293b; border-radius:8px; padding:9px 11px; max-height:230px; overflow-y:auto; line-height:1.5; white-space:pre-wrap; word-break:break-word; }
+  .cfg-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(145px,1fr)); gap:10px; margin-bottom:10px; }
+  .cfg-field label { display:block; font-size:11.5px; color:var(--dim); margin-bottom:4px; font-weight:600; }
+  .cfg-field input { width:100%; }
+  .svc-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(230px,1fr)); gap:8px; }
+  .svc-item { background:var(--card2); border:1px solid #1e293b; border-radius:8px; padding:8px 10px; display:flex; justify-content:space-between; align-items:center; gap:8px; font-size:12px; }
+  .bar-meter { height:6px; background:#1e293b; border-radius:999px; overflow:hidden; margin-top:6px; }
+  .bar-meter > div { height:100%; background:linear-gradient(90deg,#22c55e,#38bdf8); border-radius:999px; }
+  #toast { position:fixed; bottom:18px; right:18px; background:#0f172a; border:1px solid var(--pri); padding:10px 15px; border-radius:9px; display:none; font-size:13px; z-index:99; max-width:420px; box-shadow:0 10px 30px rgba(0,0,0,.5); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>
+      <span id="dashTitleText">☁️ Muse VPS Console</span>
+      <span id="dashBadgeText" class="badge pur">muse.aptm.io.vn · kt18.shop</span>
+      <span id="serverTimeBadge" class="badge">Đang tải...</span>
+    </h1>
+    <div class="row">
+      <label style="font-size:12px;color:var(--dim);display:flex;align-items:center;gap:5px;cursor:pointer">
+        <input type="checkbox" id="autoRefreshChk" checked> Tự cập nhật (15s)
+      </label>
+      <button id="btnRefreshNow" class="sec" type="button">🔄 Tải lại (+Live ShopMail)</button>
+      <button id="btnLogout" class="err" type="button">Đăng xuất</button>
+    </div>
+  </header>
+
+  <div class="kpi-grid" id="kpiGrid"></div>
+
+  <div class="card">
+    <div class="card-hd">
+      <div class="card-title">
+        <span>🎬 Render Video 12s Tự Động 24/7 Trên VPS (Outro blur_card_pan_rl)</span>
+        <span id="renderStatePill" class="pill p-dim">Đang tải...</span>
+        <span id="renderMetricsBadge" class="badge pur">--</span>
+      </div>
+      <div class="row">
+        <button id="btnToggleRender" class="ok" type="button">▶ Bật Render 24/7</button>
+        <button id="btnSaveRenderCfg" class="pur" type="button">💾 Lưu cấu hình Render</button>
+        <button id="btnReleaseStuck" class="sec" type="button">🔓 Nhả SP kẹt</button>
+      </div>
+    </div>
+
+    <div class="cfg-grid" style="grid-template-columns:repeat(auto-fit,minmax(135px,1fr));">
+      <div class="cfg-field">
+        <label for="rdRoundMode">Chế độ vòng</label>
+        <select id="rdRoundMode" style="width:100%">
+          <option value="v2">V2 — Nhân bản SP ngon (HH &gt; 0)</option>
+          <option value="v1">V1 — Sản phẩm mới</option>
+          <option value="auto">Tự động (V1 → V2)</option>
+        </select>
+      </div>
+      <div class="cfg-field">
+        <label for="rdMarket">Thị trường</label>
+        <select id="rdMarket" style="width:100%">
+          <option value="PH">PH (Philippines)</option>
+          <option value="VN">VN (Việt Nam)</option>
+          <option value="MY">MY (Malaysia)</option>
+          <option value="TH">TH (Thái Lan)</option>
+          <option value="ID">ID (Indonesia)</option>
+          <option value="SG">SG (Singapore)</option>
+        </select>
+      </div>
+      <div class="cfg-field">
+        <label for="rdSortBy">Ưu tiên SP</label>
+        <select id="rdSortBy" style="width:100%">
+          <option value="commission">Hoa hồng cao nhất</option>
+          <option value="sold">Số bán cao nhất</option>
+        </select>
+      </div>
+      <div class="cfg-field">
+        <label for="rdMinComm">Hoa hồng từ</label>
+        <input id="rdMinComm" type="number" step="0.1" min="0" value="1">
+      </div>
+      <div class="cfg-field">
+        <label for="rdMinSold">SL bán từ</label>
+        <input id="rdMinSold" type="number" min="0" value="0">
+      </div>
+      <div class="cfg-field">
+        <label for="rdMinMonthly">Sale/tháng từ</label>
+        <input id="rdMinMonthly" type="number" min="0" value="0">
+      </div>
+      <div class="cfg-field">
+        <label for="rdMinPrice">Giá bán từ</label>
+        <input id="rdMinPrice" type="number" min="0" value="0">
+      </div>
+      <div class="cfg-field">
+        <label for="rdMaxPrice">Giá bán đến</label>
+        <input id="rdMaxPrice" type="number" min="0" placeholder="không giới hạn">
+      </div>
+      <div class="cfg-field">
+        <label for="rdMinItemId">ItemID từ</label>
+        <input id="rdMinItemId" type="number" min="0" value="1">
+      </div>
+      <div class="cfg-field">
+        <label id="rdThreadsLabel" for="rdThreads">Luồng render tối đa (1–120)</label>
+        <input id="rdThreads" type="number" min="1" max="120" value="20">
+      </div>
+      <div class="cfg-field">
+        <label for="rdFfmpeg">Luồng FFmpeg CPU</label>
+        <input id="rdFfmpeg" type="number" min="1" max="6" value="2">
+      </div>
+      <div class="cfg-field">
+        <label for="rdLang">Ngôn ngữ đọc</label>
+        <select id="rdLang" style="width:100%">
+          <option value="ph">Tiếng Philippines (ph)</option>
+          <option value="vi">Tiếng Việt (vi)</option>
+          <option value="my">Tiếng Malaysia (my)</option>
+          <option value="th">Tiếng Thái (th)</option>
+          <option value="id">Tiếng Indonesia (id)</option>
+          <option value="en">Tiếng Anh (en)</option>
+        </select>
+      </div>
+      <div class="cfg-field">
+        <label for="rdStyle">Phong cách review</label>
+        <select id="rdStyle" style="width:100%">
+          <option value="🎲 Random V2 (Không mặt)">🎲 Random V2 (Không mặt)</option>
+          <option value="POV Hands-On (V2)">POV Hands-On (V2)</option>
+          <option value="Macro Feature Demo (V2)">Macro Feature Demo (V2)</option>
+          <option value="Lifestyle Tabletop (V2)">Lifestyle Tabletop (V2)</option>
+          <option value="Hands Comparison (V2)">Hands Comparison (V2)</option>
+          <option value="Unboxing">Unboxing (V1)</option>
+          <option value="POV">POV (V1)</option>
+        </select>
+      </div>
+      <div class="cfg-field">
+        <label for="rdOutro">Outro 12s (8s + 4s)</label>
+        <select id="rdOutro" style="width:100%">
+          <option value="blur_card_pan_rl">blur_card_pan_rl (mặc định)</option>
+          <option value="v2_auto">Tự xoay 4 kiểu Outro V2</option>
+          <option value="blur_card_pan_lr">blur_card_pan_lr</option>
+          <option value="blur_card_zoom_out">blur_card_zoom_out</option>
+          <option value="diag_zoom_out">diag_zoom_out</option>
+          <option value="v1">v1 (Zoom-In full-bleed)</option>
+        </select>
+      </div>
+      <div class="cfg-field">
+        <label for="rdMinDisk">Chốt đĩa trống (GB)</label>
+        <input id="rdMinDisk" type="number" min="3" max="150" value="15">
+      </div>
+      <div class="cfg-field" style="grid-column:span 2;min-width:210px;">
+        <label for="rdOutputFolder">Thư mục output trên VPS</label>
+        <input id="rdOutputFolder" type="text" placeholder="Để trống = tự động (vd MY_V1, PH_V2) hoặc nhập MY, PH_V2...">
+      </div>
+    </div>
+
+    <div class="row" style="justify-content:space-between;margin-bottom:6px;font-size:12px;color:var(--dim);gap:10px;">
+      <div class="row" style="gap:14px;">
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+          <input type="checkbox" id="rdAutoThreads" checked> Tự điều luồng theo trần TK sẵn sàng
+        </label>
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+          <input type="checkbox" id="rdGroupByDate" checked> Chia thư mục theo ngày (DD-MM-YYYY)
+        </label>
+      </div>
+      <span id="renderStorageSummary" style="font-weight:700;color:#38bdf8;">Kho chờ tải: 0 video (0 MB)</span>
+    </div>
+    <div id="rdOutputPreview" style="font-family:monospace;font-size:11.5px;color:#a5b4fc;background:#0b1120;border:1px solid #1e293b;border-radius:8px;padding:6px 10px;margin-bottom:10px;word-break:break-all;">
+      📁 Đường dẫn lưu trên VPS: /var/lib/shopapi/muse/videos/PH_V2/&lt;DD-MM-YYYY&gt;/&lt;item_id&gt;.mp4
+    </div>
+
+    <div class="two-col" style="margin-bottom:0;">
+      <div class="tbl-wrap" style="max-height:175px;overflow-y:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th>Thư mục chờ tải về PC</th>
+              <th class="num">Số Video 12s</th>
+              <th class="num">Dung lượng</th>
+            </tr>
+          </thead>
+          <tbody id="renderFoldersTbody"></tbody>
+        </table>
+      </div>
+      <div class="log-box" id="renderLogBox" style="max-height:175px;">Chưa có nhật ký render trên VPS.</div>
+    </div>
+  </div>
+
+  <!-- Kéo tài khoản từ Hub hoặc nạp Cookie vào kho Video VPS -->
+  <div class="card" id="hubImportCard">
+    <div class="card-hd">
+      <div class="card-title">
+        <span id="hubCardTitle">☁️ Lấy Tài Khoản Muse Từ hub.aptm.io.vn Về VPS Tạo Video</span>
+        <span id="hubImportPill" class="pill p-dim">Sẵn sàng</span>
+        <span id="hubImportBadge" class="badge pri">Đã kéo: 0 TK</span>
+      </div>
+      <div class="row">
+        <button id="btnHubCheck" class="sec" type="button">🔍 Kiểm tra kho Hub</button>
+        <button id="btnHubPull" class="ok" type="button">📥 Lấy TK từ Hub tạo Video</button>
+        <button id="btnHubSave" class="pur" type="button">💾 Lưu cấu hình Hub</button>
+      </div>
+    </div>
+
+    <div class="cfg-grid" style="grid-template-columns:1.3fr 1.2fr 1fr 0.7fr;">
+      <div class="cfg-field">
+        <label for="hubImpUrl">URL Master Hub</label>
+        <input id="hubImpUrl" type="text" value="https://hub.aptm.io.vn" placeholder="https://hub.aptm.io.vn">
+      </div>
+      <div class="cfg-field">
+        <label for="hubImpKey">Hub API Key (<code id="hubImpKeyMasked">--</code>)</label>
+        <input id="hubImpKey" type="password" placeholder="Để trống = giữ nguyên key hiện tại">
+      </div>
+      <div class="cfg-field">
+        <label for="hubImpClientId">Mã máy trạm (Client ID Allowlist)</label>
+        <input id="hubImpClientId" type="text" value="VPS-KT18" placeholder="VPS-KT18 (hoặc trống nếu dùng Admin Key)">
+      </div>
+      <div class="cfg-field">
+        <label for="hubImpLimit">Số TK lấy tối đa (0 = hết)</label>
+        <input id="hubImpLimit" type="number" min="0" max="10000" value="300">
+      </div>
+    </div>
+
+    <div class="row" style="justify-content:space-between;margin-bottom:8px;font-size:12px;color:var(--dim);gap:10px;">
+      <div class="row" style="gap:14px;">
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+          <input type="checkbox" id="hubImpAliveOnly" checked> Chỉ lấy TK đang sống trên Hub
+        </label>
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+          <input type="checkbox" id="hubImpReqVml" checked> Chỉ lấy TK có đủ <code>hatch_sess</code> + <code>hatch_vml</code>
+        </label>
+        <label id="hubImpEnableVideoWrap" style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+          <input type="checkbox" id="hubImpEnableVideo" checked> Bật ngay vào vai Video &amp; tự nâng <code>QLTK_VIDEO_MIN</code>
+        </label>
+      </div>
+      <a id="hubOpenLink" href="https://hub.aptm.io.vn" target="_blank" style="color:#38bdf8;text-decoration:none;font-weight:600;">Mở hub.aptm.io.vn ↗</a>
+    </div>
+
+    <div id="hubImportSummary" style="font-size:12px;color:#cbd5e1;background:#0b1120;border:1px solid #1e293b;border-radius:8px;padding:8px 10px;margin-bottom:8px;">
+      Bấm <b>🔍 Kiểm tra kho Hub</b> để xem số tài khoản sống chưa có trên VPS, hoặc bấm <b>📥 Lấy TK từ Hub tạo Video</b> để nạp thẳng vào cổng Video (tự bỏ trùng, giữ nguyên hạn mức dưỡng TK).
+    </div>
+    <div class="log-box" id="hubImportLogBox" style="max-height:110px;display:none;"></div>
+
+    <div id="manualCookieBox" style="display:none;border-top:1px solid #1e293b;margin-top:10px;padding-top:10px;">
+      <div class="row" style="justify-content:space-between;margin-bottom:6px;">
+        <span style="font-size:12px;font-weight:700;color:#e2e8f0;">📋 Hoặc Dán Cookie Muse Trực Tiếp (email|cookie mỗi dòng)</span>
+        <button id="btnImportManualCookies" class="ok" type="button">📥 Nạp Cookie vào Kho Video Riêng</button>
+      </div>
+      <textarea id="manualCookieTxt" rows="3" style="width:100%;background:var(--card2);color:var(--txt);border:1px solid var(--bd);border-radius:7px;padding:7px 10px;font-size:12px;font-family:ui-monospace,Consolas,monospace;" placeholder="user1@domain.com|hatch_sess=...; hatch_vml=..."></textarea>
+    </div>
+  </div>
+
+  <div class="two-col">
+    <div class="card" style="margin-bottom:0;">
+      <div class="card-hd">
+        <div class="card-title">📊 Tài khoản Muse Reg theo giờ hôm nay (<span id="todayLabel">--</span>)</div>
+        <span id="hourlySummary" class="pill p-pri">0 acc</span>
+      </div>
+      <div class="chart-bars" id="hourlyChart"></div>
+      <div style="margin-top:10px;display:flex;flex-wrap:wrap;gap:8px;justify-content:space-between;font-size:12px;color:var(--dim)" id="failSummaryBar"></div>
+    </div>
+
+    <div class="card" style="margin-bottom:0;">
+      <div class="card-hd">
+        <div class="card-title">🎛️ Điều Khiển Dưỡng TK &amp; ShopMailMMO</div>
+        <div class="row">
+          <button id="btnToggleReg" class="warn" type="button">⏸ Dừng Reg</button>
+          <button id="btnToggleVideo" class="sec" type="button">⏸ Tạm dừng Video</button>
+          <button id="btnRunQltk" class="sec" type="button">♻️ Bơm TK ngay</button>
+        </div>
+      </div>
+
+      <div class="cfg-grid">
+        <div class="cfg-field">
+          <label for="cfgTran24h">Video / TK / 24h</label>
+          <input id="cfgTran24h" type="number" min="1" max="50" value="2">
+        </div>
+        <div class="cfg-field">
+          <label for="cfgMoiTk">Video cùng lúc / TK</label>
+          <input id="cfgMoiTk" type="number" min="1" max="4" value="1">
+        </div>
+        <div class="cfg-field">
+          <label for="cfgNganSach">Trần tuần / TK</label>
+          <input id="cfgNganSach" type="number" min="0" max="60" value="14">
+        </div>
+        <div class="cfg-field" id="cfgQltkMinWrap">
+          <label for="cfgQltkMin">QLTK Video Min</label>
+          <input id="cfgQltkMin" type="number" min="10" max="10000" value="2000">
+        </div>
+      </div>
+      <div class="row" style="margin-bottom:12px;">
+        <button id="btnSaveCfg" class="ok" type="button">💾 Lưu cấu hình</button>
+        <button id="btnSaveRestartCfg" class="pur" type="button">💾 Lưu &amp; Restart cổng Video</button>
+        <span id="cfgInFlightHint" style="font-size:11.5px;color:var(--dim)"></span>
+      </div>
+
+      <div id="protonAuthSection" style="display:none;border-top:1px solid #1e293b;padding-top:10px;margin-bottom:10px;">
+        <div class="row" style="justify-content:space-between;margin-bottom:6px;">
+          <span style="font-size:12px;color:#e2e8f0;font-weight:700;">🛡️ Tài Khoản ProtonVPN Riêng Cho Auto-Reg (OpenVPN)</span>
+          <span id="protonStatusPill" class="pill p-warn">Chưa cài</span>
+        </div>
+        <div style="font-size:11.5px;color:var(--dim);margin-bottom:8px;">
+          Lấy <b>OpenVPN / IKEv2 Username &amp; Password</b> tại <code>account.protonvpn.com → Account → OpenVPN / IKEv2 username</code> (khác mật khẩu web). Hiện tại: <code id="protonUserMasked">chưa có</code>.
+        </div>
+        <div class="cfg-grid" style="grid-template-columns:1.2fr 1.2fr 0.7fr;margin-bottom:8px;">
+          <div class="cfg-field">
+            <label for="protonUser">OpenVPN Username</label>
+            <input id="protonUser" type="text" placeholder="Để trống = giữ nguyên">
+          </div>
+          <div class="cfg-field">
+            <label for="protonPass">OpenVPN Password</label>
+            <input id="protonPass" type="password" placeholder="Để trống = giữ nguyên">
+          </div>
+          <div class="cfg-field">
+            <label id="protonLanesLabel" for="protonLanes">Số làn Reg (1–3)</label>
+            <input id="protonLanes" type="number" min="1" max="3" value="2">
+          </div>
+        </div>
+        <div class="row">
+          <button id="btnSaveProtonAuth" class="ok" type="button">💾 Lưu ProtonVPN &amp; Số làn Reg</button>
+        </div>
+      </div>
+
+      <div id="mailSourcesSection" style="border-top:1px solid #1e293b;padding-top:10px;margin-bottom:10px;">
+        <div style="font-size:12px;color:#e2e8f0;font-weight:700;margin-bottom:8px;">
+          📧 Chọn Nguồn Thuê Gmail Tự Động Reg Tài Khoản Muse
+        </div>
+        <div class="row" style="gap:16px;margin-bottom:8px;font-size:12.5px;">
+          <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+            <input type="checkbox" id="cfgUseShopmail" checked> Dùng Gmail từ <b>ShopMailMMO.com</b>
+          </label>
+          <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+            <input type="checkbox" id="cfgUseOtpCodeSms"> Dùng Gmail từ <b>otpcodesms.com</b>
+          </label>
+        </div>
+        <div class="cfg-grid" style="grid-template-columns:1.3fr 1.1fr 1.3fr;margin-bottom:8px;">
+          <div class="cfg-field">
+            <label for="cfgOtpMode">Chế độ ưu tiên nguồn Gmail</label>
+            <select id="cfgOtpMode" style="width:100%">
+              <option value="auto">Tự động — chạy song song / dự phòng 2 nguồn</option>
+              <option value="shopmailmmo">Ưu tiên Gmail (ShopMailMMO)</option>
+              <option value="otpcodesms">Ưu tiên Gmail (otpcodesms.com)</option>
+            </select>
+          </div>
+          <div class="cfg-field">
+            <label for="cfgOcsVersion">Server Gmail ưu tiên (otpcodesms)</label>
+            <select id="cfgOcsVersion" style="width:100%">
+              <option value="v4">Server Gmail V4 (MUSE.AI · 650đ · 100 OTP/1h30p)</option>
+              <option value="v2">Server Gmail V2 (MUSE.AI · 750đ · 100 OTP/1h30p)</option>
+              <option value="v3">Server Gmail V3 (100 OTP/1h30p · hoàn 10p)</option>
+              <option value="v1">Server Gmail V1 (25p · có hủy sau 120s)</option>
+            </select>
+          </div>
+          <div class="cfg-field">
+            <label for="newOtpCodeSmsKey">API Key otpcodesms (<code id="ocsKeyMasked">--</code>)</label>
+            <input id="newOtpCodeSmsKey" type="password" placeholder="Để trống = giữ nguyên key hiện tại">
+          </div>
+        </div>
+        <div class="row" style="gap:14px;margin-bottom:8px;font-size:12px;color:var(--dim);background:#0b1120;border:1px solid #1e293b;border-radius:8px;padding:7px 10px;">
+          <span style="color:#e2e8f0;font-weight:700;">🖥️ Bật theo Server Gmail (tự xoay dự phòng nếu server ưu tiên hết kho):</span>
+          <label style="display:flex;align-items:center;gap:5px;cursor:pointer;"><input type="checkbox" id="cfgOcsSrvV4" checked> <b>Gmail V4</b> (650đ)</label>
+          <label style="display:flex;align-items:center;gap:5px;cursor:pointer;"><input type="checkbox" id="cfgOcsSrvV2" checked> <b>Gmail V2</b> (750đ)</label>
+          <label style="display:flex;align-items:center;gap:5px;cursor:pointer;"><input type="checkbox" id="cfgOcsSrvV3"> <b>Gmail V3</b></label>
+          <label style="display:flex;align-items:center;gap:5px;cursor:pointer;"><input type="checkbox" id="cfgOcsSrvV1"> <b>Gmail V1</b></label>
+        </div>
+        <div class="cfg-grid" style="grid-template-columns:1.1fr 0.7fr 1.2fr;margin-bottom:8px;">
+          <div class="cfg-field">
+            <label for="cfgOcsService">Mã dịch vụ Gmail (service)</label>
+            <input id="cfgOcsService" type="text" value="museai" placeholder="vd: museai, facebook...">
+          </div>
+          <div class="cfg-field">
+            <label for="cfgOcsQty">Gmail / lần thuê</label>
+            <input id="cfgOcsQty" type="number" min="1" max="10" value="3">
+          </div>
+          <div class="cfg-field">
+            <label for="cfgOcsBase">Base URL API</label>
+            <input id="cfgOcsBase" type="text" value="https://otpcodesms.com" placeholder="https://otpcodesms.com">
+          </div>
+        </div>
+        <div id="ocsServicePickerWrap" style="display:none;margin-bottom:8px;">
+          <select id="ocsServicePicker" style="width:100%"></select>
+        </div>
+        <div class="row">
+          <button id="btnLoadOcsServices" class="sec" type="button">🔍 Tải DS dịch vụ otpcodesms</button>
+          <button id="btnSaveMailSources" class="ok" type="button">💾 Lưu &amp; Áp dụng nguồn Gmail</button>
+        </div>
+      </div>
+
+      <div style="border-top:1px solid #1e293b;padding-top:10px;">
+        <div style="font-size:12px;color:var(--dim);margin-bottom:6px;">
+          <b>🔑 Đổi API Key ShopMailMMO</b> · Hiện tại: <code id="shopmailKeyMasked">--</code> (<span id="shopmailEmail">--</span>)
+        </div>
+        <div class="row">
+          <input id="newShopmailKey" type="password" placeholder="Dán API Key ShopMailMMO mới (tự kiểm tra sống trước khi lưu)..." style="flex:1;min-width:200px">
+          <button id="btnSaveShopmailKey" class="ok" type="button">Lưu Key</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-hd">
+      <div class="card-title">📅 Thống Kê Chi Tiết Theo Ngày (Reg · Chi Phí ShopMailMMO · Video)</div>
+      <span class="pill p-dim" id="dailyDaysBadge">0 ngày</span>
+    </div>
+    <div class="tbl-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Ngày</th>
+            <th class="num">Acc Muse Reg</th>
+            <th class="num">Gmail Thuê</th>
+            <th class="num">Acc / Gmail</th>
+            <th class="num">Hoàn / Hủy</th>
+            <th class="num">Tiền Thực Chi</th>
+            <th class="num">Giá TB / Acc</th>
+            <th class="num">Video Đã Tạo</th>
+          </tr>
+        </thead>
+        <tbody id="dailyTbody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="two-col">
+    <div class="card" style="margin-bottom:0;">
+      <div class="card-hd">
+        <div class="card-title">🆕 40 Tài Khoản Muse Vừa Reg Gần Nhất</div>
+        <input id="searchAccInput" placeholder="Lọc gmail / acc muse..." style="width:190px;padding:5px 9px;font-size:12px;">
+      </div>
+      <div class="tbl-wrap" style="max-height:270px;overflow-y:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th>Thời gian</th>
+              <th>Tài khoản Muse</th>
+              <th>Gmail nguồn</th>
+              <th>Mã mời</th>
+            </tr>
+          </thead>
+          <tbody id="recentAccTbody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom:0;">
+      <div class="card-hd">
+        <div class="card-title">⚙️ Dịch Vụ Hệ Thống &amp; Nhật Ký Reg</div>
+        <span id="sysResBadge" class="pill p-dim">--</span>
+      </div>
+      <div class="svc-grid" id="svcGrid" style="margin-bottom:10px;"></div>
+      <div class="log-box" id="regLogBox">Đang tải log...</div>
+    </div>
+  </div>
+</div>
+
+<div id="toast"></div>
+<script src="/app.js?v=5" defer></script>
+</body>
+</html>

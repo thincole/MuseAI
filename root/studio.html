@@ -1559,39 +1559,75 @@
               <span class="shopee-lbl" style="margin-left:8px;">Nguồn Proxy:</span>
               <select class="shopee-select" id="sp_proxy_provider" onchange="onProxyProviderChange(this.value)" style="font-weight:700; color:#38bdf8;">
                 <option value="manual">✍️ Nhập tay</option>
-                <option value="hma" selected>🛡️ OpenVPN riêng MuseAI</option>
+                <option value="hma" selected>🛡️ VPN riêng MuseAI (WireGuard / OpenVPN)</option>
               </select>
               <div id="sp_hma_proxy_wrap" style="display:none; flex-basis:100%; margin-top:4px; background:rgba(249,115,22,0.08); border:1px solid rgba(249,115,22,0.35); border-radius:8px; padding:10px 12px;">
-                <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px; margin-bottom:6px;">
-                  <span style="font-size:12px; color:#fdba74; font-weight:700;">🛡️ OpenVPN riêng cho MuseAI (tách route, không fake toàn máy)</span>
+                <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px; margin-bottom:8px;">
+                  <div style="display:inline-flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                    <span style="font-size:12px; color:#fdba74; font-weight:700;">🛡️ VPN riêng cho MuseAI (chung trần 6 VPN/máy với Reg MuseAcc):</span>
+                    <button type="button" id="btnVpnTabWg" class="shopee-btn" onclick="switchLocalVpnTab('wireguard')" style="background:#0f766e; color:#fff; font-size:11px; padding:3px 9px; font-weight:700; border:1px solid #14b8a6;">⚡ WireGuard (wireproxy)</button>
+                    <button type="button" id="btnVpnTabOvpn" class="shopee-btn" onclick="switchLocalVpnTab('openvpn')" style="background:#1e293b; color:#fde68a; font-size:11px; padding:3px 9px; font-weight:600; border:1px solid rgba(251,191,36,0.35);">🔒 OpenVPN (.ovpn)</button>
+                  </div>
                   <span id="sp_vpn_bins_badge" style="font-size:11px; color:var(--text-dim);"></span>
                 </div>
-                <input type="file" id="ovpnFileInput" accept=".ovpn,.conf,.txt" style="display:none;" onchange="onOvpnFileSelected(event)">
-                <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
-                  <select id="sp_ovpn_profile" class="shopee-select" style="font-size:11.5px; min-width:210px; color:#fde68a; font-weight:600;" onchange="onOvpnProfileSelectChange()" title="Tự quét các file .ovpn trong thư mục OpenVPN — mỗi máy chọn 1 nước khác nhau">
-                    <option value="">-- Chọn nước (.ovpn trong thư mục OpenVPN) --</option>
-                  </select>
-                  <button type="button" class="shopee-btn" onclick="document.getElementById('ovpnFileInput').click()" style="background:#1e293b; color:#fde68a; border:1px solid rgba(251,191,36,0.45); font-size:11px; padding:4px 9px; font-weight:600;" title="Hoặc chọn file .ovpn ở thư mục bất kỳ">📂 Nạp file khác</button>
-                  <span id="sp_ovpn_file_lbl" style="font-size:11px; color:#94a3b8; max-width:180px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">Chưa chọn file</span>
-                  <input type="text" id="sp_ovpn_user" class="shopee-input" placeholder="User OpenVPN" autocomplete="off" style="width:155px; font-size:11.5px;">
-                  <input type="password" id="sp_ovpn_pass" class="shopee-input" placeholder="Pass OpenVPN" autocomplete="off" style="width:135px; font-size:11.5px;">
-                  <label style="display:inline-flex; align-items:center; gap:4px; font-size:11px; color:#fed7aa; cursor:pointer; user-select:none;" title="Lần sau mở MuseAI trên máy này sẽ tự động nối lại đúng nước đã chọn">
-                    <input type="checkbox" id="sp_ovpn_auto_connect" checked> Tự bật khi mở app
-                  </label>
-                  <button type="button" class="shopee-btn" id="btnConnectOvpn" onclick="connectManagedOvpn()" style="background:#ea580c; color:#fff; font-size:11px; padding:4px 10px; font-weight:700;">▶ Kết nối OpenVPN riêng</button>
-                  <button type="button" class="shopee-btn" onclick="checkHmaLocalStatus(true)" style="background:#1e293b; color:#fdba74; border:1px solid rgba(249,115,22,0.5); font-size:11px; padding:4px 10px; font-weight:600;">🔍 Kiểm tra IP (VPN vs Máy)</button>
-                  <button type="button" class="shopee-btn" onclick="disableHmaLocalProxy()" style="background:#475569; color:#f8fafc; font-size:11px; padding:4px 10px; font-weight:600;">⏹ Tắt VPN riêng</button>
-                </div>
-                <div id="sp_ovpn_multi_wrap" style="display:none; margin-top:6px; padding:6px 8px; border-radius:7px; background:rgba(15,23,42,0.55); border:1px dashed rgba(249,115,22,0.35);">
-                  <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
-                    <span style="font-size:11px; font-weight:700; color:#fdba74; white-space:nowrap;" title="Mở song song nhiều tunnel OpenVPN khác nước để tự chia đều tài khoản ra nhiều IP (chống bóp luồng trên máy 100–250 luồng)">⚡ Đa luồng IP (Multi-Tunnel, tối đa 10 nước):</span>
-                    <div id="sp_ovpn_multi_pills" style="display:inline-flex; gap:6px; flex-wrap:wrap; align-items:center;"></div>
-                    <button type="button" class="shopee-btn" onclick="toggleAllMultiOvpn()" style="background:#334155; color:#fde68a; font-size:10.5px; padding:2px 7px; font-weight:600;" title="Chọn hoặc bỏ chọn tất cả các nước">✓ Tất cả</button>
-                    <span id="sp_ovpn_multi_hint" style="font-size:10.5px; color:#94a3b8;">(Bỏ tích = dùng 1 nước ở ô chọn trên)</span>
+
+                <!-- Tab WireGuard (wireproxy.exe dung chung thu muc E:\00- Reg MuseAcc\wg) -->
+                <div id="sp_vpn_tab_wg" style="display:block;">
+                  <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+                    <span style="font-size:11px; color:#99f6e4; font-weight:600;">Thư mục .conf:</span>
+                    <input type="text" id="sp_wg_dir" class="shopee-input" placeholder="E:\00- Reg MuseAcc\wg" style="width:225px; font-size:11.5px; color:#a7f3d0;">
+                    <span style="font-size:11px; color:#99f6e4; font-weight:600;">Số tunnel:</span>
+                    <select id="sp_wg_tunnel_count" class="shopee-select" onchange="this.dataset.dirty=1" style="font-size:11.5px; color:#fde68a; font-weight:700;" title="Tổng MuseAI + Reg MuseAcc luôn <= 6 VPN/máy (<= 3/TK ProtonVPN)">
+                      <option value="1">1 tunnel</option>
+                      <option value="2" selected>2 tunnel (khuyên dùng)</option>
+                      <option value="3">3 tunnel</option>
+                      <option value="4">4 tunnel</option>
+                      <option value="5">5 tunnel</option>
+                      <option value="6">6 tunnel (tối đa máy)</option>
+                    </select>
+                    <input type="text" id="sp_wg_countries" class="shopee-input" placeholder="Lọc nước (vd: JP,CA,HK — trống = tự chọn ngoài EU)" title="Để trống để tự chọn tối ưu ngoài EU và cân bằng 2 TK wg-* / wg2-*" style="width:240px; font-size:11.5px;">
+                    <label style="display:inline-flex; align-items:center; gap:4px; font-size:11px; color:#99f6e4; cursor:pointer; user-select:none;" title="Lần sau mở MuseAI sẽ tự nối lại WireGuard wireproxy">
+                      <input type="checkbox" id="sp_wg_auto_connect" checked> Tự bật khi mở app
+                    </label>
+                    <button type="button" class="shopee-btn" id="btnConnectWireproxy" onclick="connectManagedWireproxy()" style="background:#0d9488; color:#fff; font-size:11px; padding:4px 10px; font-weight:700;">⚡ Kết nối WireGuard</button>
+                    <button type="button" class="shopee-btn" onclick="checkHmaLocalStatus(true)" style="background:#1e293b; color:#99f6e4; border:1px solid rgba(20,184,166,0.5); font-size:11px; padding:4px 10px; font-weight:600;">🔍 Kiểm tra IP</button>
+                    <button type="button" class="shopee-btn" onclick="disableHmaLocalProxy()" style="background:#475569; color:#f8fafc; font-size:11px; padding:4px 10px; font-weight:600;">⏹ Tắt VPN riêng</button>
+                  </div>
+                  <div id="sp_wg_pool_hint" style="font-size:11px; color:#94a3b8; margin-top:5px;">
+                    Dùng thẳng <code>wireproxy.exe</code> + các file <code>wg-*.conf</code> (TK 1) &amp; <code>wg2-*.conf</code> (TK 2) trong <code>E:\00- Reg MuseAcc\wg</code> — không cần Admin, tự mượn qua Hub để không trùng PrivateKey và chia chung trần 6 VPN/máy.
                   </div>
                 </div>
+
+                <!-- Tab OpenVPN (.ovpn du phong) -->
+                <div id="sp_vpn_tab_ovpn" style="display:none;">
+                  <input type="file" id="ovpnFileInput" accept=".ovpn,.conf,.txt" style="display:none;" onchange="onOvpnFileSelected(event)">
+                  <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+                    <select id="sp_ovpn_profile" class="shopee-select" style="font-size:11.5px; min-width:210px; color:#fde68a; font-weight:600;" onchange="onOvpnProfileSelectChange()" title="Tự quét các file .ovpn trong thư mục OpenVPN — mỗi máy chọn 1 nước khác nhau">
+                      <option value="">-- Chọn nước (.ovpn trong thư mục OpenVPN) --</option>
+                    </select>
+                    <button type="button" class="shopee-btn" onclick="document.getElementById('ovpnFileInput').click()" style="background:#1e293b; color:#fde68a; border:1px solid rgba(251,191,36,0.45); font-size:11px; padding:4px 9px; font-weight:600;" title="Hoặc chọn file .ovpn ở thư mục bất kỳ">📂 Nạp file khác</button>
+                    <span id="sp_ovpn_file_lbl" style="font-size:11px; color:#94a3b8; max-width:180px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">Chưa chọn file</span>
+                    <input type="text" id="sp_ovpn_user" class="shopee-input" placeholder="User OpenVPN" autocomplete="off" style="width:155px; font-size:11.5px;">
+                    <input type="password" id="sp_ovpn_pass" class="shopee-input" placeholder="Pass OpenVPN" autocomplete="off" style="width:135px; font-size:11.5px;">
+                    <label style="display:inline-flex; align-items:center; gap:4px; font-size:11px; color:#fed7aa; cursor:pointer; user-select:none;" title="Lần sau mở MuseAI trên máy này sẽ tự động nối lại đúng nước đã chọn">
+                      <input type="checkbox" id="sp_ovpn_auto_connect" checked> Tự bật khi mở app
+                    </label>
+                    <button type="button" class="shopee-btn" id="btnConnectOvpn" onclick="connectManagedOvpn()" style="background:#ea580c; color:#fff; font-size:11px; padding:4px 10px; font-weight:700;">▶ Kết nối OpenVPN riêng</button>
+                    <button type="button" class="shopee-btn" onclick="checkHmaLocalStatus(true)" style="background:#1e293b; color:#fdba74; border:1px solid rgba(249,115,22,0.5); font-size:11px; padding:4px 10px; font-weight:600;">🔍 Kiểm tra IP (VPN vs Máy)</button>
+                    <button type="button" class="shopee-btn" onclick="disableHmaLocalProxy()" style="background:#475569; color:#f8fafc; font-size:11px; padding:4px 10px; font-weight:600;">⏹ Tắt VPN riêng</button>
+                  </div>
+                  <div id="sp_ovpn_multi_wrap" style="display:none; margin-top:6px; padding:6px 8px; border-radius:7px; background:rgba(15,23,42,0.55); border:1px dashed rgba(249,115,22,0.35);">
+                    <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                      <span style="font-size:11px; font-weight:700; color:#fdba74; white-space:nowrap;" title="Mở song song nhiều tunnel OpenVPN khác nước để tự chia đều tài khoản (tối đa 6 VPN/máy dùng chung với Reg MuseAcc)">⚡ Đa luồng IP (Multi-Tunnel, tối đa 6 nước — chung trần 6 VPN/máy):</span>
+                      <div id="sp_ovpn_multi_pills" style="display:inline-flex; gap:6px; flex-wrap:wrap; align-items:center;"></div>
+                      <button type="button" class="shopee-btn" onclick="toggleAllMultiOvpn()" style="background:#334155; color:#fde68a; font-size:10.5px; padding:2px 7px; font-weight:600;" title="Chọn tối đa 6 nước hoặc bỏ chọn tất cả">✓ Chọn 6</button>
+                      <span id="sp_ovpn_multi_hint" style="font-size:10.5px; color:#94a3b8;">(Bỏ tích = dùng 1 nước ở ô chọn trên)</span>
+                    </div>
+                  </div>
+                </div>
+
                 <div id="sp_hma_status_text" style="font-size:11.5px; color:var(--text-dim); margin-top:6px; line-height:1.45;">
-                  Chọn 1 nước (hoặc tích nhiều nước Multi-Tunnel tối đa 10 nước) trong thư mục <code>OpenVPN</code> — MuseAI tự chạy <code>openvpn.exe</code> ở chế độ cô lập và chia đều tài khoản qua các cầu nối <code>127.0.0.1:18888+</code>. Toàn bộ máy tính, Tailscale và DB giữ nguyên mạng gốc VN.
+                  Chọn chế độ <b>WireGuard (wireproxy)</b> từ <code>E:\00- Reg MuseAcc\wg</code> hoặc <b>OpenVPN</b> — tổng <code>MuseAI + Reg MuseAcc</code> tự động giữ tối đa 6 VPN/máy.
                 </div>
               </div>
               <div id="sp_manual_proxy_wrap" style="display:none; flex-basis:100%; margin-top:2px;">
@@ -1880,6 +1916,7 @@
                   <option value="chrome">🌐 Chrome truyền thống</option>
                 </select>
                 <button type="button" onclick="openVpsConfigModal()" title="Cấu hình & kiểm tra cổng VPS Muse (api.kt18.shop)" style="background:rgba(168,85,247,0.18);border:1px solid rgba(168,85,247,0.5);color:#e9d5ff;padding:3px 8px;border-radius:6px;font-size:11px;font-weight:700;cursor:pointer;">⚙️ VPS</button>
+                <button type="button" onclick="openVpsSyncModal()" title="Tải video 12s đã render sẵn trên VPS về máy tính (tự đối chiếu Size + SHA-256 rồi xoá trên VPS)" style="background:rgba(16,185,129,0.18);border:1px solid rgba(16,185,129,0.5);color:#a7f3d0;padding:3px 8px;border-radius:6px;font-size:11px;font-weight:700;cursor:pointer;">📥 Tải Video VPS</button>
                 <span id="sp_engine_mode_badge" style="font-size:11px;font-weight:600;color:#34d399;"></span>
               </div>
 
@@ -1911,6 +1948,13 @@
                 <select class="shopee-select" id="sp_jobs_per_account" onchange="onJobsPerAccountChange()" style="font-weight:bold;color:#c084fc;padding:4px 8px;background:#0d1117;border-color:#a855f7;">
                   <option value="1" selected>1 video / TK (Ổn định)</option>
                   <option value="2">2 video / TK (Tăng tốc)</option>
+                </select>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px;background:rgba(34,211,238,0.12);padding:5px 10px;border-radius:8px;border:1px solid rgba(34,211,238,0.35);" title="Giới hạn tối đa số video/tài khoản/ngày (đồng bộ trực tiếp với Hub, UTC+7). 2/ngày: nghỉ 5–6h giữ TK Free bền qua tuần. 15/ngày: chạy liền không giãn cách.">
+                <span style="font-size:12px;font-weight:700;color:#22d3ee;">📅 Video/TK/ngày:</span>
+                <select class="shopee-select" id="sp_daily_video_limit" onchange="onDailyVideoLimitChange()" style="font-weight:bold;color:#22d3ee;padding:4px 8px;background:#0d1117;border-color:#06b6d4;">
+                  <option value="2" selected>2 video/acc/ngày (5–6h)</option>
+                  <option value="15">15 video/acc/ngày (liền)</option>
                 </select>
               </div>
               <div style="display:flex;align-items:center;gap:6px;background:rgba(245,158,11,0.12);padding:5px 10px;border-radius:8px;border:1px solid rgba(245,158,11,0.35);" title="Thông minh: ưu tiên TK khỏe, có phiên Chrome ấm sẵn, proxy nhanh và vẫn quay vòng TK cũ. Chia đều: luân phiên hết kho TK. Dồn TK: bám chặt từng TK chạm limit 24h nhanh nhất.">
@@ -2190,6 +2234,84 @@
       <div style="display:flex;gap:10px;">
         <button class="btn-action primary" onclick="saveVpsConfigModal()" style="background:#7c3aed;border-color:#8b5cf6;">💾 Lưu & Áp Dụng</button>
         <button class="btn-action" onclick="closeVpsConfigModal()">Đóng</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- VPS Video Sync Download Modal (muse.aptm.io.vn -> Windows) -->
+<div class="modal-overlay" id="vpsSyncModal" onclick="closeVpsSyncModal(event)">
+  <div class="modal-content" onclick="event.stopPropagation()" style="max-width: 620px;">
+    <div style="padding:14px 20px;display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid var(--border);">
+      <div style="font-weight:700;font-size:16px;color:#34d399;display:flex;align-items:center;gap:8px;">
+        <span>📥</span> Đồng Bộ Tải Video 12s Từ VPS Về Máy Tính
+      </div>
+      <button onclick="closeVpsSyncModal()" style="background:none;border:none;color:#fff;font-size:20px;cursor:pointer;">✕</button>
+    </div>
+
+    <div style="padding:20px;display:flex;flex-direction:column;gap:12px;max-height:76vh;overflow-y:auto;">
+      <div id="vps_sync_remote_banner" style="font-size:12.5px;color:#cbd5e1;line-height:1.5;background:rgba(16,185,129,0.10);border:1px solid rgba(16,185,129,0.35);padding:10px 14px;border-radius:8px;">
+        Đang kiểm tra kho video chờ tải trên VPS...
+      </div>
+
+      <div style="display:grid;grid-template-columns:1.2fr 1fr;gap:10px;">
+        <div>
+          <label style="font-size:12px;font-weight:700;color:#cbd5e1;margin-bottom:4px;display:block;">🗂️ Quy tắc lưu thư mục về Windows:</label>
+          <select class="shopee-input" id="vps_sync_mode" onchange="_toggleVpsSyncModeUI()" style="width:100%;padding:7px 10px;font-size:12.5px;">
+            <option value="mirror_folder">Giữ đúng tên thư mục VPS (vd D:\MY_V1, D:\PH_V2)</option>
+            <option value="by_round">Gộp cố định theo Vòng 1 / Vòng 2</option>
+          </select>
+        </div>
+        <div id="vps_sync_root_wrap">
+          <label style="font-size:12px;font-weight:700;color:#cbd5e1;margin-bottom:4px;display:block;">📁 Ổ / Thư mục gốc lưu về PC:</label>
+          <input type="text" class="shopee-input" id="vps_sync_out_root" placeholder="D:\" style="width:100%;padding:7px 10px;font-size:13px;font-family:monospace;">
+        </div>
+      </div>
+
+      <div id="vps_sync_round_wrap" style="display:none;grid-template-columns:1fr 1fr;gap:10px;">
+        <div>
+          <label style="font-size:12px;font-weight:700;color:#cbd5e1;margin-bottom:4px;display:block;">📁 Thư mục lưu Vòng 1 (V1):</label>
+          <input type="text" class="shopee-input" id="vps_sync_out_v1" placeholder="D:\PH" style="width:100%;padding:7px 10px;font-size:13px;font-family:monospace;">
+        </div>
+        <div>
+          <label style="font-size:12px;font-weight:700;color:#cbd5e1;margin-bottom:4px;display:block;">📁 Thư mục lưu Vòng 2 (V2):</label>
+          <input type="text" class="shopee-input" id="vps_sync_out_v2" placeholder="D:\PH_V2" style="width:100%;padding:7px 10px;font-size:13px;font-family:monospace;">
+        </div>
+      </div>
+
+      <div style="display:grid;grid-template-columns:1.3fr 1fr 0.7fr;gap:10px;">
+        <div>
+          <label style="font-size:12px;font-weight:700;color:#cbd5e1;margin-bottom:4px;display:block;">🌐 URL Dashboard VPS:</label>
+          <input type="text" class="shopee-input" id="vps_sync_url" placeholder="https://muse.aptm.io.vn" style="width:100%;padding:7px 10px;font-size:12.5px;font-family:monospace;">
+        </div>
+        <div>
+          <label style="font-size:12px;font-weight:700;color:#cbd5e1;margin-bottom:4px;display:block;">🔑 Khoá truy cập:</label>
+          <input type="password" class="shopee-input" id="vps_sync_key" placeholder="Để trống nếu giữ nguyên" style="width:100%;padding:7px 10px;font-size:12.5px;font-family:monospace;">
+        </div>
+        <div>
+          <label style="font-size:12px;font-weight:700;color:#cbd5e1;margin-bottom:4px;display:block;">⚡ Luồng tải:</label>
+          <input type="number" class="shopee-input" id="vps_sync_workers" min="1" max="16" value="6" style="width:100%;padding:7px 10px;font-size:13px;">
+        </div>
+      </div>
+
+      <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;font-weight:600;color:#e2e8f0;cursor:pointer;">
+        <input type="checkbox" id="vps_sync_auto_delete" checked style="width:16px;height:16px;accent-color:#10b981;">
+        Tự động xoá file trên VPS sau khi tải xong &amp; xác minh khớp 100% Size + SHA-256
+      </label>
+
+      <div id="vps_sync_progress_box" style="font-size:12px;color:#93c5fd;background:#0b1120;border:1px solid #1e293b;border-radius:8px;padding:10px 12px;">
+        <div id="vps_sync_progress_txt" style="font-weight:700;margin-bottom:6px;">Sẵn sàng đồng bộ.</div>
+        <div id="vps_sync_log_box" style="font-family:monospace;font-size:11.5px;color:#cbd5e1;max-height:150px;overflow-y:auto;white-space:pre-wrap;line-height:1.45;"></div>
+      </div>
+    </div>
+
+    <div style="padding:14px 20px;display:flex;justify-content:space-between;align-items:center;gap:10px;border-top:1px solid var(--border);background:rgba(0,0,0,0.2);">
+      <a href="https://muse.aptm.io.vn" target="_blank" class="btn-action" style="text-decoration:none;color:#c084fc;border-color:rgba(168,85,247,0.45);background:rgba(168,85,247,0.14);">☁️ Mở muse.aptm.io.vn</a>
+      <div style="display:flex;gap:8px;">
+        <button class="btn-action" onclick="saveVpsSyncConfigModal()">💾 Lưu</button>
+        <button class="btn-action primary" id="btnStartVpsSync" onclick="startVpsSyncModal()" style="background:#059669;border-color:#10b981;">📥 Tải Về Ngay</button>
+        <button class="btn-action" id="btnStopVpsSync" onclick="stopVpsSyncModal()" style="display:none;background:#b45309;border-color:#f59e0b;color:#fff;">⏹ Dừng</button>
+        <button class="btn-action" onclick="closeVpsSyncModal()">Đóng</button>
       </div>
     </div>
   </div>
@@ -4523,6 +4645,27 @@
         const elJobs = document.getElementById("sp_jobs_per_account");
         if (elJobs) elJobs.value = String(parseInt(data.jobs_per_account) >= 2 ? 2 : 1);
       }
+      {
+        const elDaily = document.getElementById("sp_daily_video_limit");
+        if (elDaily) {
+          elDaily.querySelectorAll('option[data-custom="1"]').forEach(o => o.remove());
+          const dp = data.hub_daily_pacing;
+          let dVal = data.daily_video_limit !== undefined ? String(data.daily_video_limit) : "2";
+          if (dp && !dp.enabled) dVal = "off";
+          else if (dp && dp.max_videos_per_day !== undefined) dVal = String(dp.max_videos_per_day);
+          if (dVal === "2" || dVal === "15") {
+            elDaily.value = dVal;
+          } else {
+            const opt = document.createElement("option");
+            opt.value = dVal;
+            opt.dataset.custom = "1";
+            opt.textContent = dVal === "off" ? "Đang tắt giới hạn" : `${dVal} video/acc/ngày (tuỳ chỉnh)`;
+            elDaily.appendChild(opt);
+            elDaily.value = dVal;
+          }
+          elDaily.dataset.prev = elDaily.value;
+        }
+      }
       if (data.account_dispatch_mode !== undefined) {
         const elMode = document.getElementById("sp_account_dispatch_mode");
         const mVal = String(data.account_dispatch_mode || "").toLowerCase();
@@ -4843,7 +4986,7 @@
     }
     const modeTxt = (h.max_concurrency_setting || 0) > 0
       ? `Giới hạn cứng ${h.max_concurrency_setting} luồng (trần VPS ${h.tran})`
-      : `Tự động theo trần sống VPS (${h.tran} luồng${h.tu_dieu ? ", tự nâng tới 60" : ""})`;
+      : `Tự động theo trần sống VPS (${h.tran} luồng${h.tu_dieu ? ", tự nâng tới 120" : ""})`;
     const warnTxt = h.tat
       ? " · <b style='color:#f87171;'>⚠️ Cổng video VPS đang TAT</b>"
       : (h.dan_can ? " · <b style='color:#f59e0b;'>⚠️ Đàn TK VPS đang cạn tạm thời</b>" : "");
@@ -4975,6 +5118,165 @@
     }
   }
 
+  let _vpsSyncPollTimer = null;
+
+  function _renderVpsSyncState(d) {
+    const rem = d.remote;
+    const ban = document.getElementById("vps_sync_remote_banner");
+    if (ban && rem) {
+      if (!rem.ok) {
+        ban.style.borderColor = "rgba(239,68,68,0.45)";
+        ban.innerHTML = `🔴 <b>Không đọc được kho VPS:</b> ${_escHtml(rem.error || "Lỗi kết nối")}`;
+      } else {
+        const sto = rem.storage || {};
+        const st = rem.status || {};
+        const foldersTxt = (sto.by_folder || []).slice(0, 4).map(f => `${_escHtml(f.folder)}: ${f.count} vid (${f.mb}MB)`).join(" · ");
+        ban.style.borderColor = "rgba(16,185,129,0.45)";
+        ban.innerHTML = `🟢 <b>Kho VPS đang chờ tải: ${sto.file_count || 0} video</b> (${sto.total_gb >= 1 ? sto.total_gb + " GB" : (sto.total_mb || 0) + " MB"}) · Worker VPS: <b>${_escHtml(st.state || "stopped")}</b> (${st.completed_today || 0} vid hôm nay)${foldersTxt ? `<br><span style="font-size:11.5px;color:#94a3b8;">${foldersTxt}</span>` : ""}`;
+      }
+    }
+    const st = d.status || {};
+    const pTxt = document.getElementById("vps_sync_progress_txt");
+    const lBox = document.getElementById("vps_sync_log_box");
+    const btnStart = document.getElementById("btnStartVpsSync");
+    const btnStop = document.getElementById("btnStopVpsSync");
+    if (pTxt) {
+      const mb = ((st.bytes_downloaded || 0) / (1024 * 1024)).toFixed(1);
+      pTxt.textContent = st.running
+        ? `⏳ Đang tải: ${st.done_files || 0}/${st.total_files || 0} video (${mb} MB · ${st.speed_mbps || 0} MB/s) · Đã xoá VPS: ${st.deleted_remote || 0} · Lỗi: ${st.failed_files || 0}`
+        : `Trạng thái: Đã xong ${st.done_files || 0}/${st.total_files || 0} video (${mb} MB) · Đã xoá VPS: ${st.deleted_remote || 0} · Bỏ qua trùng: ${st.skipped_files || 0} · Lỗi: ${st.failed_files || 0}`;
+    }
+    if (lBox) {
+      lBox.textContent = (st.recent_logs || []).join("\n") || "Chưa có nhật ký tải.";
+      lBox.scrollTop = lBox.scrollHeight;
+    }
+    if (btnStart) btnStart.style.display = st.running ? "none" : "inline-flex";
+    if (btnStop) btnStop.style.display = st.running ? "inline-flex" : "none";
+  }
+
+  async function _pollVpsSyncModal(refreshRemote = false) {
+    try {
+      const r = await fetch(`/api/engine/vps/sync?refresh=${refreshRemote ? 1 : 0}`, { headers: getHeaders() });
+      if (!r.ok) return;
+      const d = await r.json();
+      _renderVpsSyncState(d);
+      if (!d.status?.running && _vpsSyncPollTimer) {
+        clearInterval(_vpsSyncPollTimer);
+        _vpsSyncPollTimer = null;
+        if (!refreshRemote) _pollVpsSyncModal(true);
+      }
+    } catch (_) {}
+  }
+
+  async function openVpsSyncModal() {
+    document.getElementById("vpsSyncModal")?.classList.add("active");
+    try {
+      const r = await fetch("/api/engine/vps/sync?refresh=1", { headers: getHeaders() });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.detail || "Không tải được cấu hình đồng bộ");
+      const c = d.config || {};
+      const elMode = document.getElementById("vps_sync_mode");
+      const elRoot = document.getElementById("vps_sync_out_root");
+      const elV1 = document.getElementById("vps_sync_out_v1");
+      const elV2 = document.getElementById("vps_sync_out_v2");
+      const elUrl = document.getElementById("vps_sync_url");
+      const elKey = document.getElementById("vps_sync_key");
+      const elWk = document.getElementById("vps_sync_workers");
+      const elDel = document.getElementById("vps_sync_auto_delete");
+      if (elMode) elMode.value = c.sync_mode || "mirror_folder";
+      if (elRoot) elRoot.value = c.out_root || "D:\\";
+      if (elV1) elV1.value = c.out_dir_v1 || "D:\\PH";
+      if (elV2) elV2.value = c.out_dir_v2 || "D:\\PH_V2";
+      _toggleVpsSyncModeUI();
+      if (elUrl) elUrl.value = c.dash_url || "https://muse.aptm.io.vn";
+      if (elKey) {
+        elKey.value = "";
+        elKey.placeholder = c.dash_key_set ? `Đã lưu: ${c.dash_key_masked}` : "Nhập khoá truy cập muse.aptm.io.vn";
+      }
+      if (elWk) elWk.value = String(c.workers || 6);
+      if (elDel) elDel.checked = c.delete_after_verify !== false;
+      _renderVpsSyncState(d);
+      if (d.status?.running && !_vpsSyncPollTimer) {
+        _vpsSyncPollTimer = setInterval(() => _pollVpsSyncModal(false), 2000);
+      }
+    } catch (e) {
+      const ban = document.getElementById("vps_sync_remote_banner");
+      if (ban) ban.innerHTML = `🔴 Lỗi: ${_escHtml(e.message)}`;
+    }
+  }
+
+  function closeVpsSyncModal(e) {
+    if (e && e.target && e.target.id !== "vpsSyncModal") return;
+    document.getElementById("vpsSyncModal")?.classList.remove("active");
+    if (_vpsSyncPollTimer) {
+      clearInterval(_vpsSyncPollTimer);
+      _vpsSyncPollTimer = null;
+    }
+  }
+
+  function _toggleVpsSyncModeUI() {
+    const mode = document.getElementById("vps_sync_mode")?.value || "mirror_folder";
+    const rw = document.getElementById("vps_sync_root_wrap");
+    const vw = document.getElementById("vps_sync_round_wrap");
+    if (rw) rw.style.display = mode === "mirror_folder" ? "block" : "none";
+    if (vw) vw.style.display = mode === "by_round" ? "grid" : "none";
+  }
+
+  function _collectVpsSyncPayload() {
+    const p = {
+      sync_mode: (document.getElementById("vps_sync_mode")?.value || "mirror_folder").trim(),
+      out_root: (document.getElementById("vps_sync_out_root")?.value || "D:\\").trim(),
+      out_dir_v1: (document.getElementById("vps_sync_out_v1")?.value || "").trim(),
+      out_dir_v2: (document.getElementById("vps_sync_out_v2")?.value || "").trim(),
+      dash_url: (document.getElementById("vps_sync_url")?.value || "").trim(),
+      workers: Math.max(1, Math.min(16, parseInt(document.getElementById("vps_sync_workers")?.value) || 6)),
+      delete_after_verify: !!document.getElementById("vps_sync_auto_delete")?.checked,
+    };
+    const k = (document.getElementById("vps_sync_key")?.value || "").trim();
+    if (k) p.dash_key = k;
+    return p;
+  }
+
+  async function saveVpsSyncConfigModal() {
+    try {
+      const r = await fetch("/api/engine/vps/sync/config", {
+        method: "POST",
+        headers: { ...getHeaders(), "Content-Type": "application/json" },
+        body: JSON.stringify(_collectVpsSyncPayload()),
+      });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.detail || "Lưu thất bại");
+      _renderVpsSyncState({ ...d, status: {} });
+      showToast("✅ Đã lưu cấu hình tải video từ VPS!", "success");
+    } catch (e) {
+      showToast("❌ " + e.message, "error");
+    }
+  }
+
+  async function startVpsSyncModal() {
+    try {
+      const r = await fetch("/api/engine/vps/sync/start", {
+        method: "POST",
+        headers: { ...getHeaders(), "Content-Type": "application/json" },
+        body: JSON.stringify(_collectVpsSyncPayload()),
+      });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.detail || "Không bắt đầu được tải");
+      showToast("📥 Đang tải video từ VPS về máy tính...", "success");
+      await _pollVpsSyncModal(false);
+      if (!_vpsSyncPollTimer) {
+        _vpsSyncPollTimer = setInterval(() => _pollVpsSyncModal(false), 2000);
+      }
+    } catch (e) {
+      showToast("❌ " + e.message, "error");
+    }
+  }
+
+  async function stopVpsSyncModal() {
+    await fetch("/api/engine/vps/sync/stop", { method: "POST", headers: getHeaders() }).catch(() => {});
+    showToast("⏹ Đã gửi lệnh dừng đồng bộ", "warning");
+  }
+
   async function onJobsPerAccountChange() {
     const v = getShopeeJobsPerAccount();
     const el = document.getElementById("sp_jobs_per_account");
@@ -4982,6 +5284,37 @@
     updateShopeeThreadsHint();
     await saveShopeeSettings();
     showToast(`🎬 Đã lưu số video cùng lúc / TK: ${v} video/TK`, "success");
+  }
+
+  async function onDailyVideoLimitChange() {
+    const el = document.getElementById("sp_daily_video_limit");
+    if (!el) return;
+    const prev = el.dataset.prev || "2";
+    const n = parseInt(el.value, 10);
+    if (n !== 2 && n !== 15) return;
+    try {
+      const resp = await fetch("/api/shopee/daily-video-limit", {
+        method: "POST",
+        headers: { ...getHeaders(), "Content-Type": "application/json" },
+        body: JSON.stringify({ max_videos_per_day: n }),
+      });
+      const res = await resp.json().catch(() => ({}));
+      if (!resp.ok || !res.success) {
+        throw new Error(res.detail || `HTTP ${resp.status}`);
+      }
+      el.querySelectorAll('option[data-custom="1"]').forEach(o => o.remove());
+      el.value = String(n);
+      el.dataset.prev = String(n);
+      const rec = res.recomputed;
+      const extra = rec && rec.unlocked > 0
+        ? ` · mở khoá ${rec.unlocked} TK`
+        : (rec && rec.locked > 0 ? ` · khoá ${rec.locked} TK đã đủ ${n}/ngày` : "");
+      const note = res.is_hub_client ? " (đồng bộ Hub)" : " (chỉ lưu local — chưa nối Hub)";
+      showToast(`📅 Đã lưu: ${n} video/acc/ngày${n === 2 ? " (nghỉ 5–6h)" : " (chạy liền)"}${extra}${note}`, "success");
+    } catch (e) {
+      el.value = prev;
+      showToast(`⚠️ Lỗi đổi hạn mức ngày: ${e.message || e}`, "error");
+    }
   }
 
   async function onDispatchModeChange() {
@@ -7776,13 +8109,18 @@
     ev.target.value = "";
   }
 
+  function _getMaxMultiOvpnTunnels() {
+    const m = lastHmaStatusData && Number(lastHmaStatusData.max_tunnels);
+    return (m && m > 0) ? Math.min(m, 6) : 6;
+  }
+
   function _getSelectedMultiOvpnProfiles() {
     const box = document.getElementById("sp_ovpn_multi_pills");
     if (!box) return [];
     const checked = Array.from(box.querySelectorAll("input[type='checkbox']:checked"))
       .map(el => (el.value || "").trim())
       .filter(Boolean);
-    return checked.slice(0, 10);
+    return checked.slice(0, _getMaxMultiOvpnTunnels());
   }
 
   function _updateMultiOvpnHint() {
@@ -7810,10 +8148,11 @@
       return;
     }
     wrap.style.display = "";
+    const maxT = _getMaxMultiOvpnTunnels();
     const prevChecked = new Set(_getSelectedMultiOvpnProfiles());
     const initSet = prevChecked.size > 0
       ? prevChecked
-      : new Set(Array.isArray(savedSelected) && savedSelected.length >= 2 ? savedSelected : []);
+      : new Set(Array.isArray(savedSelected) && savedSelected.length >= 2 ? savedSelected.slice(0, maxT) : []);
     box.innerHTML = "";
     for (const p of profiles) {
       const pname = p.name || "";
@@ -7828,10 +8167,11 @@
       chk.value = pname;
       chk.checked = initSet.has(pname);
       chk.onchange = () => {
+        const maxT = _getMaxMultiOvpnTunnels();
         const cur = _getSelectedMultiOvpnProfiles();
-        if (chk.checked && box.querySelectorAll("input[type='checkbox']:checked").length > 10) {
+        if (chk.checked && box.querySelectorAll("input[type='checkbox']:checked").length > maxT) {
           chk.checked = false;
-          showToast("Tối đa 10 tunnel OpenVPN song song trên 1 máy!", "warning");
+          showToast(`Tối đa ${maxT} tunnel OpenVPN song song trên 1 máy (chung trần 6 VPN với Reg MuseAcc)!`, "warning");
           return;
         }
         if (cur.length > 0) {
@@ -7852,10 +8192,12 @@
   function toggleAllMultiOvpn() {
     const box = document.getElementById("sp_ovpn_multi_pills");
     if (!box) return;
+    const maxT = _getMaxMultiOvpnTunnels();
     const chks = Array.from(box.querySelectorAll("input[type='checkbox']"));
-    const allChecked = chks.length > 0 && chks.every(c => c.checked);
-    chks.forEach((c, idx) => { c.checked = !allChecked && idx < 10; });
-    if (!allChecked) {
+    const checkedCount = chks.filter(c => c.checked).length;
+    const targetClear = checkedCount >= Math.min(chks.length, maxT) && checkedCount > 0;
+    chks.forEach((c, idx) => { c.checked = !targetClear && idx < maxT; });
+    if (!targetClear) {
       pendingOvpnContent = "";
       pendingOvpnName = "";
     }
@@ -7913,6 +8255,12 @@
         d.message || `✓ OpenVPN riêng MuseAI đã bật (${d.ovpn_filename || d.proxy} -> IP ${d.hma_ip})`,
         "success"
       );
+      if (d.budget_note) {
+        showToast(`🛡️ ${d.budget_note}`, "warning");
+      }
+      if (d.account_warning) {
+        showToast(`⚠️ ${d.account_warning}`, "warning");
+      }
       if (Array.isArray(d.failed_tunnels) && d.failed_tunnels.length > 0) {
         const failStr = d.failed_tunnels.map(f => `${f.profile}: ${f.error}`).join(" | ");
         showToast(`⚠️ Có ${d.failed_tunnels.length} tunnel lỗi (các tunnel khác vẫn chạy): ${failStr}`, "warning");
@@ -7997,24 +8345,128 @@
     }
   }
 
+  let _localVpnTabUserPicked = false;
+  function switchLocalVpnTab(mode, isUserClick = true) {
+    if (isUserClick) _localVpnTabUserPicked = true;
+    const isWg = mode !== "openvpn";
+    const wgDiv = document.getElementById("sp_vpn_tab_wg");
+    const ovDiv = document.getElementById("sp_vpn_tab_ovpn");
+    const btnWg = document.getElementById("btnVpnTabWg");
+    const btnOv = document.getElementById("btnVpnTabOvpn");
+    if (wgDiv) wgDiv.style.display = isWg ? "block" : "none";
+    if (ovDiv) ovDiv.style.display = isWg ? "none" : "block";
+    if (btnWg) {
+      btnWg.style.background = isWg ? "#0f766e" : "#1e293b";
+      btnWg.style.color = isWg ? "#fff" : "#99f6e4";
+      btnWg.style.fontWeight = isWg ? "700" : "600";
+    }
+    if (btnOv) {
+      btnOv.style.background = isWg ? "#1e293b" : "#c2410c";
+      btnOv.style.color = isWg ? "#fde68a" : "#fff";
+      btnOv.style.fontWeight = isWg ? "600" : "700";
+    }
+  }
+
+  async function connectManagedWireproxy() {
+    const dirEl = document.getElementById("sp_wg_dir");
+    const cntEl = document.getElementById("sp_wg_tunnel_count");
+    const ccEl = document.getElementById("sp_wg_countries");
+    const autoEl = document.getElementById("sp_wg_auto_connect");
+    const btn = document.getElementById("btnConnectWireproxy");
+    const btnAcc = document.getElementById("btnHmaLocalAcc");
+    const btnSp = document.getElementById("btnHmaLocalShopee");
+    const tunnel_count = Math.max(1, Math.min(6, Number(cntEl ? cntEl.value : 2) || 2));
+    const wg_dir = dirEl ? dirEl.value.trim() : "";
+    const countries = ccEl ? ccEl.value.trim() : "";
+    const auto_connect = autoEl ? !!autoEl.checked : true;
+    if (btn) { btn.disabled = true; btn.innerText = `⏳ Đang bật ${tunnel_count} tunnel WireGuard...`; }
+    if (btnAcc) { btnAcc.disabled = true; btnAcc.innerText = `⏳ Đang bật ${tunnel_count} WG...`; }
+    if (btnSp) { btnSp.disabled = true; btnSp.innerText = `⏳ Đang bật ${tunnel_count} WG...`; }
+    try {
+      const res = await fetch("/api/proxy/hma/wireproxy-connect", {
+        method: "POST",
+        headers: { ...getHeaders(), "Content-Type": "application/json" },
+        body: JSON.stringify({ tunnel_count, wg_dir, countries, auto_connect })
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(d.detail || `HTTP ${res.status}`);
+      const badgeTxt = (d.tunnel_count && d.tunnel_count > 1)
+        ? `${d.tunnel_count} WG`
+        : (d.hma_ip || "");
+      _updateHmaButtonsUI(true, true, badgeTxt);
+      showToast(d.message || `✓ Đã bật WireGuard wireproxy (${d.tunnel_count || 1} tunnel)`, "success");
+      if (d.budget_note) showToast(`🛡️ ${d.budget_note}`, "warning");
+      if (Array.isArray(d.failed_tunnels) && d.failed_tunnels.length > 0) {
+        const failStr = d.failed_tunnels.map(f => `${f.profile}: ${f.error}`).join(" | ");
+        showToast(`⚠️ Có ${d.failed_tunnels.length} tunnel lỗi (các tunnel khác vẫn chạy): ${failStr}`, "warning");
+      }
+      await fetchProxyStatus();
+      await loadAccounts();
+      await checkHmaLocalStatus(false);
+    } catch (e) {
+      showToast(`Lỗi kết nối WireGuard: ${e.message}`, "danger");
+      await checkHmaLocalStatus(false);
+    } finally {
+      if (btn) { btn.disabled = false; btn.innerText = "⚡ Kết nối WireGuard"; }
+      if (btnAcc) btnAcc.disabled = false;
+      if (btnSp) btnSp.disabled = false;
+      if (!hmaLocalRunning) _updateHmaButtonsUI(false, false, "");
+    }
+  }
+
   async function checkHmaLocalStatus(checkIp) {
     const infoEl = document.getElementById("sp_hma_status_text");
     const badgeEl = document.getElementById("sp_vpn_bins_badge");
-    if (infoEl && checkIp) infoEl.innerHTML = "⏳ Đang kiểm tra card VPN và so sánh IP gốc của máy với IP đi qua cầu nối 127.0.0.1:18888...";
+    if (infoEl && checkIp) infoEl.innerHTML = "⏳ Đang kiểm tra VPN và so sánh IP gốc của máy với IP đi qua cầu nối 127.0.0.1:18888+...";
     try {
       const res = await fetch(`/api/proxy/hma/status?check_ip=${checkIp ? "true" : "false"}`, { headers: getHeaders() });
       if (!res.ok) return null;
       const d = await res.json();
       lastHmaStatusData = d;
       const badgeLabel = (d.tunnel_count && d.tunnel_count > 1)
-        ? `${d.tunnel_count} IP`
+        ? `${d.tunnel_count} ${d.managed_wireproxy_running ? "WG" : "IP"}`
         : (d.hma_ip || "");
       _updateHmaButtonsUI(d.running, d.provider_active, badgeLabel);
+      if (!_localVpnTabUserPicked) {
+        switchLocalVpnTab(d.managed_wireproxy_running ? "wireguard" : (d.managed_ovpn_running ? "openvpn" : (d.vpn_preferred_mode || "wireguard")), false);
+      }
       if (badgeEl) {
+        const wpB = d.wireproxy_installed
+          ? `<span style="color:#2dd4bf;">WireGuard ✓ (${d.wg_conf_count || 0} .conf)</span>`
+          : `<span style="color:#94a3b8;">WireGuard ✗</span>`;
         const ovpnB = d.openvpn_installed ? `<span style="color:#34d399;">OpenVPN ✓</span>` : `<span style="color:#f87171;">OpenVPN ✗</span>`;
-        const admB = d.is_admin ? `<span style="color:#34d399;">Admin ✓</span>` : `<span style="color:#fbbf24;">Admin ✗</span>`;
-        const tunB = (d.tunnel_count && d.tunnel_count > 1) ? ` · <span style="color:#38bdf8;font-weight:700;">Multi-Tunnel ${d.tunnel_count} IP</span>` : "";
-        badgeEl.innerHTML = `${ovpnB} · ${admB}${tunB}`;
+        const tunB = (d.tunnel_count && d.tunnel_count > 0)
+          ? ` · <span style="color:#38bdf8;font-weight:700;">${d.managed_wireproxy_running ? "WG" : "OVPN"} ${d.tunnel_count} IP</span>`
+          : "";
+        const mb = d.machine_vpn_budget || null;
+        let budB = "";
+        if (mb && typeof mb.total_live === "number") {
+          const maxV = mb.max_vpns || 6;
+          const bCol = mb.total_live >= maxV ? "#fbbf24" : "#34d399";
+          const otherStr = mb.other_tools_summary ? ` · ${mb.other_tools_summary}` : "";
+          budB = ` · <span style="color:${bCol};font-weight:700;">Máy: ${mb.total_live}/${maxV} VPN${otherStr}</span>`;
+        }
+        badgeEl.innerHTML = `${wpB} · ${ovpnB}${tunB}${budB}`;
+      }
+      const wgDirEl = document.getElementById("sp_wg_dir");
+      if (wgDirEl && !wgDirEl.value && d.wg_dir) wgDirEl.value = d.wg_dir;
+      const wgCntEl = document.getElementById("sp_wg_tunnel_count");
+      if (wgCntEl && !wgCntEl.dataset.dirty && d.wg_tunnel_count_saved) {
+        wgCntEl.value = String(Math.max(1, Math.min(6, Number(d.wg_tunnel_count_saved) || 2)));
+      }
+      const wgCcEl = document.getElementById("sp_wg_countries");
+      if (wgCcEl && !wgCcEl.value && d.wg_countries_saved) wgCcEl.value = d.wg_countries_saved;
+      const wgAutoEl = document.getElementById("sp_wg_auto_connect");
+      if (wgAutoEl && typeof d.ovpn_auto_connect === "boolean") wgAutoEl.checked = d.ovpn_auto_connect;
+      const wgHintEl = document.getElementById("sp_wg_pool_hint");
+      if (wgHintEl) {
+        const ac = d.wg_acc_counts || {};
+        const acStr = Object.keys(ac).sort().map(k => `${k}: ${ac[k]}`).join(" · ");
+        if (d.wireproxy_installed && d.wg_conf_count > 0) {
+          wgHintEl.innerHTML = `<span style="color:#5eead4;">✓ Tìm thấy <b>${d.wg_conf_count}</b> file WireGuard (${_escHtml(acStr || "acc1")}) tại <code>${_escHtml(d.wg_dir || "")}</code> — tự chia đều 2 TK &amp; đồng bộ chống trùng PrivateKey qua Hub + trần 6 VPN/máy.</span>`;
+        } else {
+          wgHintEl.innerHTML = `<span style="color:#fbbf24;">⚠ Chưa thấy file .conf hoặc <code>wireproxy.exe</code> tại <code>${_escHtml(d.wg_dir || "E:\\00- Reg MuseAcc\\wg")}</code>. Kiểm tra lại đường dẫn thư mục <code>wg</code>.</span>`;
+        }
       }
       const ovpnSel = document.getElementById("sp_ovpn_profile");
       if (ovpnSel && Array.isArray(d.ovpn_profiles)) {
@@ -8062,15 +8514,20 @@
         infoEl.innerHTML = `<span style="color:#fbbf24;">ℹ ${d.reason || "Chưa có card mạng ảo VPN nào đang kết nối"}</span>${ads ? `<br><span style="color:var(--text-dim);">Card mạng hiện có: ${ads}</span>` : ""}`;
         return d;
       }
-      if (Array.isArray(d.tunnels) && d.tunnels.length > 1) {
+      if (Array.isArray(d.tunnels) && d.tunnels.length > 0 && (d.tunnels.length > 1 || d.managed_wireproxy_running)) {
         const rows = d.tunnels.map((t, i) => {
           const ipTag = t.public_ip
             ? `<b style="color:#34d399;">${_escHtml(t.public_ip)}</b>`
             : (t.error ? `<span style="color:#f87171;">${_escHtml(t.error)}</span>` : `<span style="color:#94a3b8;">(bấm Kiểm tra IP)</span>`);
-          return `Tunnel ${i + 1}: <b>${_escHtml(t.code || t.profile)}</b> (<code>${_escHtml(t.proxy)}</code>, IP ảo ${_escHtml(t.local_ip || "?")}) → ${ipTag}`;
+          const agTag = t.account_group ? ` <span style="color:#a7f3d0;">[${_escHtml(t.account_group)}]</span>` : "";
+          const lbl = t.proto === "wireguard" ? `${_escHtml(t.profile || t.code)}` : `${_escHtml(t.code || t.profile)}`;
+          return `Tunnel ${i + 1}: <b>${lbl}</b>${agTag} (<code>${_escHtml(t.proxy)}</code>) → ${ipTag}`;
         }).join("<br>");
         const hostLine = d.host_ip ? `<br>IP gốc máy: <b>${_escHtml(d.host_ip)}</b> <span style="color:#34d399;">(✓ tách riêng hoàn toàn khỏi ${d.tunnels.length} tunnel VPN)</span>` : "";
-        infoEl.innerHTML = `<span style="color:#38bdf8;font-weight:700;">⚡ Đang chạy Multi-Tunnel OpenVPN (${d.tunnels.length} IP chia đều TK):</span><br>${rows}${hostLine}`;
+        const modeTitle = d.managed_wireproxy_running
+          ? `⚡ Đang chạy WireGuard wireproxy (${d.tunnels.length} tunnel chia đều TK — không đổi IP máy)`
+          : `⚡ Đang chạy Multi-Tunnel OpenVPN (${d.tunnels.length} IP chia đều TK)`;
+        infoEl.innerHTML = `<span style="color:#38bdf8;font-weight:700;">${modeTitle}:</span><br>${rows}${hostLine}`;
         return d;
       }
       const ad = d.adapter || {};

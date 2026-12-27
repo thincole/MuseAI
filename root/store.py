@@ -529,6 +529,29 @@ class Store:
             return data
         return cache.get("data") if cache else None
 
+    def get_hub_daily_pacing(self, force: bool = False) -> dict | None:
+        if not self.is_hub_client():
+            return None
+        st = self._fetch_hub_status(force=force)
+        if not isinstance(st, dict) or not isinstance(st.get("daily_pacing"), dict):
+            return None
+        dp = dict(st["daily_pacing"])
+        dp["daily_rest_accounts"] = int(st.get("daily_rest_accounts") or 0)
+        dp["daily_done_today_accounts"] = int(st.get("daily_done_today_accounts") or 0)
+        return dp
+
+    def set_hub_daily_pacing(self, max_videos_per_day: int) -> tuple[bool, dict]:
+        n = int(max_videos_per_day)
+        if n not in (2, 15):
+            return False, {"detail": "Chỉ hỗ trợ preset 2 hoặc 15 video/acc/ngày."}
+        if not self.is_hub_client():
+            return False, {"detail": "Chế độ standalone không kết nối Hub."}
+        code, data = self._send_hub_req("POST", "/api/hub/daily-pacing", payload={"max_videos_per_day": n}, timeout=8.0)
+        if code == 200 and isinstance(data, dict) and data.get("success"):
+            self._HUB_STATUS_CACHE = None
+            return True, data
+        return False, (data if isinstance(data, dict) else {"detail": f"HTTP {code}"})
+
     def get_hub_proxy_pool(self, force: bool = False) -> tuple[bool, list[str]]:
         """Đồng bộ kho Proxy Trung Tâm từ Master Hub (cache 60s, không gây bão request khi 300 luồng chạy).
         Trả về (enabled, proxies). Nếu Hub tắt kho proxy hoặc không phải máy trạm Hub -> (False, [])."""
@@ -956,23 +979,32 @@ class Store:
 
     _QUOTA_STREAK: dict[str, int] = {}
 
-    def record_quota_exhausted(self, aid: str) -> int:
-        """Bậc thang cooldown khi chạm hạn ngạch video 24h (mặc định 2h -> 4h -> 6h).
+    def record_quota_exhausted(self, aid: str, is_weekly: bool = False) -> int:
+        """Bậc thang cooldown khi chạm hạn ngạch video.
+        - 24h: lần 1 -> 2 -> 3+ theo QUOTA_COOLDOWN_TIERS (mặc định 6h -> 12h -> 24h).
+        - 7 ngày (is_weekly=True): nghỉ thẳng tối thiểu tier cuối / 24h để tránh vòng lặp đánh thức vô ích.
         Trả về số giây nghỉ áp dụng. Tự xóa bậc khi TK tạo được 1 video thành công."""
         tiers = QUOTA_COOLDOWN_TIERS or (7200, 14400, 21600)
+        rest_sec = max(int(tiers[-1]), 24 * 3600) if is_weekly else int(tiers[0])
         if self.is_hub_client():
             with self._COND:
                 fb = self._HUB_PENDING_FB.setdefault(aid, {})
                 fb["quota_exhausted"] = True
+                if is_weekly:
+                    fb["weekly_quota_exhausted"] = True
                 # Gửi kèm cooldown_seconds dự phòng để tương thích ngược nếu Hub vẫn đang ở bản cũ (<=v1.3.5)
-                fb["cooldown_seconds"] = max(float(fb.get("cooldown_seconds") or 0.0), float(tiers[0]))
-                self._COOLDOWN_UNTIL[aid] = time.time() + tiers[0]
+                fb["cooldown_seconds"] = max(float(fb.get("cooldown_seconds") or 0.0), float(rest_sec))
+                self._COOLDOWN_UNTIL[aid] = max(self._COOLDOWN_UNTIL.get(aid, 0.0), time.time() + rest_sec)
                 self._COND.notify_all()
-            return tiers[0]
+            return rest_sec
         with self._COND:
-            n = self._QUOTA_STREAK.get(aid, 0) + 1
-            self._QUOTA_STREAK[aid] = n
-            sec = tiers[min(n - 1, len(tiers) - 1)]
+            if is_weekly:
+                self._QUOTA_STREAK[aid] = max(self._QUOTA_STREAK.get(aid, 0) + 1, len(tiers))
+                sec = rest_sec
+            else:
+                n = self._QUOTA_STREAK.get(aid, 0) + 1
+                self._QUOTA_STREAK[aid] = n
+                sec = tiers[min(n - 1, len(tiers) - 1)]
             self._COOLDOWN_UNTIL[aid] = max(self._COOLDOWN_UNTIL.get(aid, 0.0), time.time() + sec)
             self._COND.notify_all()
             return sec

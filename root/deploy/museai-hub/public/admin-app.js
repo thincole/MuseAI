@@ -6,6 +6,9 @@
 
   let curPage = 1;
   const remoteThreadDrafts = new Map();
+  let daDirty = false;
+  let daLastAllowed = [];
+  let daLastPairUrl = '';
 
   function el(tag, props, children) {
     const node = document.createElement(tag);
@@ -141,15 +144,33 @@
     const d = await api('/api/hub/status');
     const cfgSlots = document.getElementById('cfgSlots');
     const cfgMode = document.getElementById('cfgMode');
+    const cfgDailyLimit = document.getElementById('cfgDailyLimit');
     if (cfgSlots) cfgSlots.value = String(d.max_slots_per_account || 1);
     if (cfgMode) cfgMode.value = d.account_dispatch_mode || 'even';
+    if (cfgDailyLimit && d.daily_pacing) {
+      cfgDailyLimit.querySelectorAll('option[data-custom="1"]').forEach((o) => o.remove());
+      const dp = d.daily_pacing;
+      const curVal = dp.enabled ? String(dp.max_videos_per_day || 2) : 'off';
+      if (curVal === '2' || curVal === '15') {
+        cfgDailyLimit.value = curVal;
+      } else {
+        const opt = document.createElement('option');
+        opt.value = curVal;
+        opt.dataset.custom = '1';
+        opt.textContent = dp.enabled ? `${curVal} video/acc/ngày (tuỳ chỉnh)` : 'Đang tắt giới hạn';
+        cfgDailyLimit.appendChild(opt);
+        cfgDailyLimit.value = curVal;
+      }
+    }
 
     const cards = [
       ['Tổng TK', d.total_accounts, '#e2e8f0'],
+      ['Reg hôm nay', d.created_today_accounts ?? 0, '#22d3ee'],
       ['Sẵn sàng', d.alive_accounts, '#4ade80'],
       ['Slots rảnh / Tổng', `${d.available_slots} / ${d.total_slots}`, '#38bdf8'],
       ['Đang thuê', d.active_leases_count, '#a78bfa'],
       ['Nghỉ cooldown', d.cooldown_accounts ?? 0, '#fbbf24'],
+      ['Nghỉ / Đủ hạn ngày', `${d.daily_rest_accounts ?? 0} / ${d.daily_done_today_accounts ?? 0}`, '#22d3ee'],
       ['Hết cookie (401)', d.cookie_expired_accounts ?? 0, '#fb923c'],
       ['Chết thật', d.dead_accounts ?? 0, '#f87171'],
       ['Proxy Trung Tâm', d.hub_proxy_enabled ? `BẬT (${d.hub_proxy_count || 0})` : `TẮT (${d.hub_proxy_count || 0})`, d.hub_proxy_enabled ? '#34d399' : '#94a3b8'],
@@ -511,9 +532,155 @@
     b.className = 'pill ' + (en && cnt > 0 ? 'p-ok' : 'p-dim');
   }
 
+  function parseClientIdList(rawText) {
+    const tokens = String(rawText || '').split(/[\s,;]+/);
+    const out = [];
+    for (const tok of tokens) {
+      const cleaned = tok.trim().replace(/[^A-Za-z0-9._-]/g, '').slice(0, 64).toLowerCase();
+      if (cleaned && !out.includes(cleaned)) out.push(cleaned);
+    }
+    return out;
+  }
+
+  function setDaDirty(flag) {
+    daDirty = Boolean(flag);
+    const db = document.getElementById('daDirtyBadge');
+    if (db) db.style.display = daDirty ? 'inline-block' : 'none';
+  }
+
+  function renderDeviceAccessChips(allowedList, blockedList) {
+    const box = document.getElementById('daAllowedChips');
+    if (!box) return;
+    clearEl(box);
+    if (!allowedList.length) {
+      box.appendChild(el('span', { className: 'pill p-warn', textContent: 'Allowlist đang trống — mọi máy có API Key đều kết nối được' }));
+    } else {
+      for (const cid of allowedList) {
+        box.appendChild(el('span', { className: 'chip' }, [
+          `✅ ${cid}`,
+          el('button', {
+            type: 'button',
+            title: `Gỡ ${cid} khỏi ô nhập`,
+            dataset: { daRemoveAllow: cid },
+            textContent: '×',
+          }),
+        ]));
+      }
+    }
+    for (const cid of blockedList) {
+      box.appendChild(el('span', { className: 'chip blk' }, [
+        `⛔ ${cid}`,
+        el('button', {
+          type: 'button',
+          title: `Gỡ ${cid} khỏi danh sách chặn`,
+          dataset: { daRemoveBlock: cid },
+          textContent: '×',
+        }),
+      ]));
+    }
+  }
+
+  async function loadDeviceAccess(force) {
+    const card = document.getElementById('deviceAccessCard');
+    if (!card) return;
+    try {
+      const r = await fetch('/admin/security/device-access', {
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'fetch' },
+      });
+      if (r.status === 401) {
+        window.location.replace('/');
+        return;
+      }
+      if (r.status === 403) {
+        card.style.display = 'none';
+        return;
+      }
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d.detail || d.error || ('HTTP ' + r.status));
+      card.style.display = '';
+
+      const allowList = Array.isArray(d.allowed_client_ids) ? d.allowed_client_ids : [];
+      const blockList = Array.isArray(d.blocked_client_ids) ? d.blocked_client_ids : [];
+      daLastAllowed = allowList.slice();
+
+      const badge = document.getElementById('daStatusBadge');
+      if (badge) {
+        const allowTxt = allowList.length ? `${allowList.length} máy được phép` : 'Mở tất cả máy';
+        const modeTxt = d.enabled ? 'Strict Device: BẬT' : 'Strict Device: TẮT';
+        badge.textContent = `${modeTxt} · ${allowTxt}` + (blockList.length ? ` · chặn ${blockList.length}` : '');
+        badge.className = 'pill ' + (allowList.length ? 'p-ok' : 'p-warn');
+      }
+
+      const summary = document.getElementById('daTrustedSummary');
+      if (summary) {
+        const devs = Array.isArray(d.trusted_devices) ? d.trusted_devices.length : 0;
+        const macs = Array.isArray(d.allowed_macs) ? d.allowed_macs.length : 0;
+        summary.textContent = `Thiết bị trình duyệt đã ghép đôi: ${devs} · MAC LAN: ${macs}`;
+      }
+
+      const actId = document.activeElement ? document.activeElement.id : '';
+      const allowEl = document.getElementById('daAllowedClients');
+      const blockEl = document.getElementById('daBlockedClients');
+      if (force || (!daDirty && actId !== 'daAllowedClients' && actId !== 'daBlockedClients')) {
+        if (allowEl) allowEl.value = allowList.join(', ');
+        if (blockEl) blockEl.value = blockList.join(', ');
+        setDaDirty(false);
+        renderDeviceAccessChips(allowList, blockList);
+      }
+    } catch (e) {
+      const badge = document.getElementById('daStatusBadge');
+      if (badge) {
+        badge.textContent = 'Lỗi tải chính sách: ' + (e.message || e);
+        badge.className = 'pill p-err';
+      }
+    }
+  }
+
+  async function saveDeviceAccessLists(overrideAllow, overrideBlock) {
+    const allowEl = document.getElementById('daAllowedClients');
+    const blockEl = document.getElementById('daBlockedClients');
+    const allowList = Array.isArray(overrideAllow) ? overrideAllow : parseClientIdList(allowEl ? allowEl.value : '');
+    const blockList = Array.isArray(overrideBlock) ? overrideBlock : parseClientIdList(blockEl ? blockEl.value : '');
+
+    if (daLastAllowed.length > 0 && allowList.length === 0) {
+      if (!confirm('Để trống allowed_client_ids sẽ cho phép MỌI máy trạm có API Key kết nối vào Hub. Bạn chắc chắn muốn lưu?')) {
+        return false;
+      }
+    }
+    const overlap = allowList.filter((id) => blockList.includes(id));
+    if (overlap.length) {
+      toast(`Cảnh báo: ${overlap.join(', ')} đang nằm ở cả Allowlist lẫn Blocklist (Blocklist sẽ ưu tiên chặn!)`);
+    }
+    try {
+      const r = await api('/admin/security/device-access', {
+        method: 'POST',
+        body: JSON.stringify({
+          allowed_client_ids: allowList,
+          blocked_client_ids: blockList,
+        }),
+      });
+      const savedAllow = Array.isArray(r.allowed_client_ids) ? r.allowed_client_ids : allowList;
+      const savedBlock = Array.isArray(r.blocked_client_ids) ? r.blocked_client_ids : blockList;
+      daLastAllowed = savedAllow.slice();
+      if (allowEl) allowEl.value = savedAllow.join(', ');
+      if (blockEl) blockEl.value = savedBlock.join(', ');
+      setDaDirty(false);
+      renderDeviceAccessChips(savedAllow, savedBlock);
+      toast(savedAllow.length
+        ? `Đã lưu allowed_client_ids (${savedAllow.length}): ${savedAllow.join(', ')}`
+        : 'Đã lưu: allowed_client_ids trống (cho phép mọi máy có API Key)');
+      await Promise.all([loadDeviceAccess(true), loadStatus(), loadRemoteNodes()]);
+      return true;
+    } catch (e) {
+      toast('Lỗi lưu allowed_client_ids: ' + (e.message || e));
+      return false;
+    }
+  }
+
   async function refreshAll() {
     try {
-      await Promise.all([loadStatus(), loadRemoteNodes(), loadAutoHeal(), loadAccounts(curPage), loadHubProxies()]);
+      await Promise.all([loadStatus(), loadRemoteNodes(), loadAutoHeal(), loadAccounts(curPage), loadHubProxies(), loadDeviceAccess(false)]);
     } catch (e) {
       toast(e.message || String(e));
     }
@@ -592,8 +759,34 @@
       loadStatus().catch(() => {});
     } catch (e) { toast('Lỗi: ' + (e.message || e)); }
   }
+  const DAILY_PACING_PRESETS = {
+    2: { enabled: true, max_videos_per_day: 2, gap_min_hours: 5, gap_max_hours: 6, tz_offset_hours: 7 },
+    15: { enabled: true, max_videos_per_day: 15, gap_min_hours: 0, gap_max_hours: 0, tz_offset_hours: 7 },
+  };
+  async function saveDailyLimit() {
+    const sel = document.getElementById('cfgDailyLimit');
+    const n = parseInt(sel?.value || '', 10);
+    const preset = DAILY_PACING_PRESETS[n];
+    if (!preset) return;
+    try {
+      const r = await api('/admin/settings', {
+        method: 'POST',
+        body: JSON.stringify({ daily_pacing: preset }),
+      });
+      const rec = r?.daily_pacing_recomputed;
+      const extra = rec && rec.unlocked > 0
+        ? ` · mở khoá ${rec.unlocked} TK`
+        : (rec && rec.locked > 0 ? ` · khoá ${rec.locked} TK đã đủ ${n}/ngày` : '');
+      toast(`Đã lưu: ${n} video/acc/ngày${n === 2 ? ' (nghỉ 5–6h)' : ' (chạy liền)'}${extra}`);
+      loadStatus().catch(() => {});
+    } catch (e) {
+      toast('Lỗi: ' + (e.message || e));
+      loadStatus().catch(() => {});
+    }
+  }
   document.getElementById('cfgSlots')?.addEventListener('change', saveSettings);
   document.getElementById('cfgMode')?.addEventListener('change', saveSettings);
+  document.getElementById('cfgDailyLimit')?.addEventListener('change', saveDailyLimit);
 
   document.getElementById('btnClearQuality')?.addEventListener('click', async () => {
     try {
@@ -620,6 +813,80 @@
       toast(`Đã lưu ${r.count} proxy (${r.enabled ? 'ĐANG BẬT' : 'ĐANG TẮT'})`);
       await Promise.all([loadHubProxies(), loadStatus()]);
     } catch (e) { toast('Lỗi: ' + (e.message || e)); }
+  });
+
+  function onDeviceAccessInputChange() {
+    setDaDirty(true);
+    const allowEl = document.getElementById('daAllowedClients');
+    const blockEl = document.getElementById('daBlockedClients');
+    renderDeviceAccessChips(
+      parseClientIdList(allowEl ? allowEl.value : ''),
+      parseClientIdList(blockEl ? blockEl.value : '')
+    );
+  }
+  document.getElementById('daAllowedClients')?.addEventListener('input', onDeviceAccessInputChange);
+  document.getElementById('daBlockedClients')?.addEventListener('input', onDeviceAccessInputChange);
+
+  document.getElementById('btnSaveClientAllowlist')?.addEventListener('click', () => {
+    saveDeviceAccessLists();
+  });
+
+  async function quickAddClientIds() {
+    const inp = document.getElementById('daQuickAddClient');
+    const raw = inp ? inp.value : '';
+    const toAdd = parseClientIdList(raw);
+    if (!toAdd.length) return toast('Nhập ít nhất 1 Client ID hợp lệ (vd: vps-kt18)');
+    const allowEl = document.getElementById('daAllowedClients');
+    const cur = parseClientIdList(allowEl ? allowEl.value : '');
+    let added = 0;
+    for (const cid of toAdd) {
+      if (!cur.includes(cid)) {
+        cur.push(cid);
+        added += 1;
+      }
+    }
+    if (!added) {
+      toast(`Client ID đã có sẵn trong allowed_client_ids: ${toAdd.join(', ')}`);
+      if (inp) inp.value = '';
+      return;
+    }
+    const ok = await saveDeviceAccessLists(cur);
+    if (ok && inp) inp.value = '';
+  }
+  document.getElementById('btnQuickAddClient')?.addEventListener('click', quickAddClientIds);
+  document.getElementById('daQuickAddClient')?.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      quickAddClientIds();
+    }
+  });
+
+  document.getElementById('btnCreatePairLink')?.addEventListener('click', async () => {
+    const lblInp = document.getElementById('daPairLabel');
+    const label = (lblInp ? lblInp.value.trim() : '') || 'Browser Device';
+    try {
+      const r = await api('/admin/security/device-access/pair-token', {
+        method: 'POST',
+        body: JSON.stringify({ label, ttl_sec: 1800, max_uses: 1 }),
+      });
+      daLastPairUrl = String(r.pair_url || '');
+      const box = document.getElementById('daPairUrlBox');
+      if (box) {
+        box.style.display = 'block';
+        clearEl(box);
+        box.appendChild(el('div', { className: 'row', style: { justifyContent: 'space-between', gap: '8px' } }, [
+          el('div', null, [
+            el('div', { style: { color: '#4ade80', marginBottom: '3px' }, textContent: `✅ Link ghép đôi 1 lần cho "${r.label}" (hết hạn lúc ${fmtTs(r.expires_at)}):` }),
+            el('div', { style: { color: '#e2e8f0', wordBreak: 'break-all' }, textContent: daLastPairUrl }),
+          ]),
+          el('button', { type: 'button', className: 'sec', dataset: { daCopyPair: '1' }, textContent: '📋 Copy Link' }),
+        ]));
+      }
+      if (lblInp) lblInp.value = '';
+      toast(`Đã tạo link ghép đôi cho "${r.label}"`);
+    } catch (e) {
+      toast('Lỗi tạo link ghép đôi: ' + (e.message || e));
+    }
   });
 
   document.getElementById('btnImportBatch')?.addEventListener('click', async () => {
@@ -661,6 +928,32 @@
     if (!btn || btn.disabled) return;
     const ds = btn.dataset || {};
 
+    if (ds.daRemoveAllow) {
+      const allowEl = document.getElementById('daAllowedClients');
+      const next = parseClientIdList(allowEl ? allowEl.value : '').filter((id) => id !== ds.daRemoveAllow);
+      if (allowEl) allowEl.value = next.join(', ');
+      onDeviceAccessInputChange();
+      toast(`Đã bỏ "${ds.daRemoveAllow}" khỏi ô nhập — bấm "Lưu Allowlist / Blocklist" để áp dụng`);
+      return;
+    }
+    if (ds.daRemoveBlock) {
+      const blockEl = document.getElementById('daBlockedClients');
+      const next = parseClientIdList(blockEl ? blockEl.value : '').filter((id) => id !== ds.daRemoveBlock);
+      if (blockEl) blockEl.value = next.join(', ');
+      onDeviceAccessInputChange();
+      toast(`Đã bỏ "${ds.daRemoveBlock}" khỏi Blocklist — bấm "Lưu Allowlist / Blocklist" để áp dụng`);
+      return;
+    }
+    if (ds.daCopyPair) {
+      if (!daLastPairUrl) return;
+      try {
+        await navigator.clipboard.writeText(daLastPairUrl);
+        toast('Đã copy link ghép đôi vào clipboard');
+      } catch (_) {
+        toast('Không tự copy được — hãy bôi đen link phía trên để copy');
+      }
+      return;
+    }
     if (ds.fleetCid && ds.fleetAct) {
       const extra = ds.fleetForce === '1' ? { force: true } : {};
       return sendFleetCmd(ds.fleetCid, ds.fleetAct, extra);
